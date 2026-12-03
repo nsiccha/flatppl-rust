@@ -1094,6 +1094,10 @@ pub(crate) fn lower_sample(
     id: NodeId,
     args: &[NodeId],
 ) -> Result<Value, EmitError> {
+    e.with_sample_builder(|e| lower_sample_inner(e, id, args))
+}
+
+fn lower_sample_inner(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, EmitError> {
     if e.restrict_enzyme_compatible() {
         return Err(EmitError::at(
             id,

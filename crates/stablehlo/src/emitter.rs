@@ -260,6 +260,9 @@ pub struct Emitter<'m> {
     /// sample seeds it — a draw with no key set is an internal invariant
     /// violation (see [`Emitter::cur_key`]).
     cur_key: Option<Value>,
+    /// A distribution builder owns its key and IID shape. Lowering a parameter
+    /// may visit another draw or a scan, whose sampling context is independent.
+    building_sample: bool,
     /// The advanced key each `builtin_sample` node produced, keyed by that
     /// node's [`NodeId`] — the tensor-side realization of spec §07's
     /// `(value, new_rngstate)` pair's second slot. Read by
@@ -336,6 +339,7 @@ impl<'m> Emitter<'m> {
             body: String::new(),
             solve_helpers: BTreeMap::new(),
             cur_key: None,
+            building_sample: false,
             sample_keys: HashMap::new(),
             final_scan_keys: HashMap::new(),
             scan_demand: None,
@@ -440,6 +444,19 @@ impl<'m> Emitter<'m> {
     /// makes advances from this key.
     pub(crate) fn set_cur_key(&mut self, k: Value) {
         self.cur_key = Some(k);
+    }
+
+    /// Keep a sampler's ambient state separate from source nodes its builder
+    /// lowers. The outermost sample still leaves its advanced key for @sample.
+    pub(crate) fn with_sample_builder(
+        &mut self,
+        build: impl FnOnce(&mut Self) -> Result<Value, EmitError>,
+    ) -> Result<Value, EmitError> {
+        let previous = self.building_sample;
+        self.building_sample = true;
+        let result = build(self);
+        self.building_sample = previous;
+        result
     }
 
     /// The current threaded rng key. Panics if no key has been set — a draw
@@ -4915,7 +4932,21 @@ impl<'m> Emitter<'m> {
         if let Some(v) = self.memo.get(&id) {
             return Ok(v.clone());
         }
-        let value = self.lower_node_uncached(id)?;
+        let value = if self.building_sample {
+            // A parameter may lower independent draws, including a scan that
+            // publishes its final key. Keep their recorded keys and values,
+            // but restore the enclosing builder's current key and IID shape.
+            let key = self.cur_key.take();
+            let batch = self.batch_shape.take();
+            self.building_sample = false;
+            let result = self.lower_node_uncached(id);
+            self.building_sample = true;
+            self.cur_key = key;
+            self.batch_shape = batch;
+            result?
+        } else {
+            self.lower_node_uncached(id)?
+        };
         self.memo.insert(id, value.clone());
         Ok(value)
     }
