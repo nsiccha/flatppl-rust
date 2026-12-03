@@ -308,11 +308,13 @@ fn cholesky_factor_chart(n: u32, domain: String, point: &str) -> Result<Chart, S
 
 impl Domain {
     /// A set of arrays rather than scalars: a (restored) nested power, a §03
-    /// vector set, or the fork's `corrcholesky(n)`.
+    /// vector set or positional product, or the fork's `corrcholesky(n)`.
+    /// Products of record sets are handled as records before this check.
     fn is_array_set(&self) -> bool {
         matches!(
             self,
             Self::CartPow { .. }
+                | Self::CartProd { .. }
                 | Self::StdSimplex { .. }
                 | Self::Ordered { .. }
                 | Self::ZeroSum { .. }

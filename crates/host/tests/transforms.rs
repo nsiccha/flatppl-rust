@@ -176,6 +176,47 @@ fn powers_of_array_sets_chart_each_element() -> Result<(), Box<dyn std::error::E
 }
 
 #[test]
+fn powers_of_coordinate_products_chart_each_element() -> Result<(), Box<dyn std::error::Error>> {
+    let mut context = Context::default();
+    let options = EmitOptions::default();
+    for (set, free_shape) in [
+        ("cartpow(cartprod(reals, posreals), 3)", json!([3, 2])),
+        (
+            "cartpow(cartprod(stdsimplex(3), cartpow(posreals, 2)), [2, 3])",
+            json!([2, 3, 4]),
+        ),
+        (
+            "cartpow(cartprod(cartpow(complexes, 2), cartpow(posreals, 2)), 4)",
+            json!([4, 6]),
+        ),
+        (
+            "cartpow(cartpow(cartprod(reals, posreals, unitinterval), 2), 3)",
+            json!([3, 2, 3]),
+        ),
+    ] {
+        let query = context.parse(
+            &format!("p = elementof({set})\ninputs = p\noutputs = 0.0"),
+            None,
+            None,
+        )?;
+        let original = serde_json::to_value(query.compile(&options)?)?;
+        let maps = context.transform(&query, true)?;
+        let free = serde_json::to_value(maps.unconstrained.compile(&options)?)?;
+        let forward = serde_json::to_value(maps.constrain.compile(&options)?)?;
+        let inverse = serde_json::to_value(maps.unconstrain.compile(&options)?)?;
+        let input = &original["inputs"][0]["value"];
+        let coordinates = &free["inputs"][0]["value"];
+        assert_eq!(coordinates["shape"], free_shape, "{set}");
+        assert_eq!(&forward["inputs"][0]["value"], coordinates, "{set}");
+        assert_eq!(&forward["output"], input, "{set}");
+        assert_eq!(&inverse["inputs"][0]["value"], input, "{set}");
+        assert_eq!(&inverse["output"], coordinates, "{set}");
+        assert_eq!(free["output"], original["output"], "{set}");
+    }
+    Ok(())
+}
+
+#[test]
 fn complex_record_fields_add_a_trailing_real_coordinate_pair()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut context = Context::default();

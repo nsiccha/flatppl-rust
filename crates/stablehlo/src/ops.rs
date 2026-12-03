@@ -1154,7 +1154,8 @@ fn lower_array(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, Em
         ));
     }
     let count = size.iter().try_fold(1_u64, |n, &d| n.checked_mul(d as u64));
-    if !matches!(&data.ty, MlirTy::Ranked(dims) if dims.as_slice() == [count] && count.is_some()) {
+    if !matches!(e.cell_ty(&data), MlirTy::Ranked(dims) if dims.as_slice() == [count] && count.is_some())
+    {
         return Err(EmitError::at(
             id,
             "array data length must equal the product of its sizes",
@@ -1164,12 +1165,15 @@ fn lower_array(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, Em
         .iter()
         .map(|&axis| Some(size[axis as usize - 1] as u64))
         .collect();
-    let reshaped = e.reshape(&data, MlirTy::Ranked(shape));
-    let mut permutation = vec![0; order.len()];
+    let reshaped = e.reshape_cell(&data, MlirTy::Ranked(shape));
+    // The written order permutes the cell; enclosing broadcast axes stay put.
+    let batch = e.batch_rank(&data);
+    let mut permutation = (0..(batch + order.len()) as u64).collect::<Vec<_>>();
     for (position, &axis) in order.iter().enumerate() {
-        permutation[axis as usize - 1] = position as u64;
+        permutation[batch + axis as usize - 1] = (batch + position) as u64;
     }
-    Ok(e.transpose(&reshaped, &permutation))
+    let result = e.transpose(&reshaped, &permutation);
+    Ok(e.axes_view(&result, e.axes_of(&reshaped)))
 }
 
 /// Lower §07 "Array and table operations"'s `rowstack(vs)` / `colstack(vs)`,
