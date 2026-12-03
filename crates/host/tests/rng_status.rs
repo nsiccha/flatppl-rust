@@ -1,4 +1,4 @@
-use flatppl_host::{BatchSpec, Context, EmitOptions};
+use flatppl_host::{BatchSpec, Context, Dtype, EmitOptions};
 
 #[test]
 fn dependent_draws_keep_their_own_keys_in_both_output_orders() {
@@ -13,6 +13,7 @@ fn dependent_draws_keep_their_own_keys_in_both_output_orders() {
             let query = Context::default().parse(&source, None, None).unwrap();
             let hlo = query
                 .compile(&EmitOptions {
+                    dtype: Dtype::F64,
                     restrict_enzyme_compatible: false,
                     check_parameters,
                     ..Default::default()
