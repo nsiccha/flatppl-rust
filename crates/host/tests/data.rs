@@ -772,6 +772,72 @@ fn an_unselected_json_integer_beyond_int64_reads() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
+/// Mixing JSON integer and decimal spellings must not overflow or round the
+/// integer before its declared set is selected, in either element order.
+#[test]
+fn mixed_json_numbers_preserve_int64_values() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = directory("mixed-int64");
+    let path = dir.join("query.flatppl");
+    let compile = |json: &str| -> Result<String, Box<dyn std::error::Error>> {
+        std::fs::write(dir.join("data.json"), json)?;
+        Ok(Context::default()
+            .parse(
+                "data = load_data(\"data.json\", cartpow(integers, 2))\noutputs = data",
+                None,
+                path.to_str(),
+            )?
+            .compile(&EmitOptions {
+                dtype: Dtype::F64,
+                ..EmitOptions::default()
+            })?
+            .stablehlo)
+    };
+    for value in [
+        i64::MIN,
+        -(1i64 << 53) - 1,
+        -(1i64 << 53),
+        -1,
+        0,
+        1,
+        1i64 << 53,
+        (1i64 << 53) + 1,
+        i64::MAX,
+    ] {
+        for (mixed, integers) in [
+            (format!("[{value}, 1.0]"), format!("[{value}, 1]")),
+            (format!("[1.0, {value}]"), format!("[1, {value}]")),
+        ] {
+            let expected = compile(&integers)?;
+            assert!(integer_constants(&expected).contains(&(i128::from(value), 64)));
+            assert_eq!(compile(&mixed)?, expected, "{mixed}");
+        }
+    }
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn json_objects_keep_the_last_value_of_repeated_keys() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = directory("repeated-keys");
+    std::fs::write(
+        dir.join("data.json"),
+        r#"{"z":[9,8],"a":[1,2],"m":false,"z":[3,4],"a":[5,6]}"#,
+    )?;
+    let mut context = Context::default();
+    let loaded = context.parse(
+        "data = load_data(\"data.json\", cartprod(a = cartpow(integers, 2), z = cartpow(integers, 2)))\noutputs = (data.a, data.z)",
+        None,
+        dir.join("query.flatppl").to_str(),
+    )?;
+    let written = context.parse("outputs = ([5, 6], [3, 4])", None, None)?;
+    assert_eq!(
+        loaded.compile(&EmitOptions::default())?.stablehlo,
+        written.compile(&EmitOptions::default())?.stablehlo
+    );
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
 /// Every integer constant in an emitted module, with its element width, so a
 /// test can check each value fits the type it is written at.
 fn integer_constants(stablehlo: &str) -> Vec<(i128, u32)> {
