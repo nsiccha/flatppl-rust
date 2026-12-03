@@ -926,21 +926,7 @@ impl Emitter<'_> {
                 let t_new = ks.pop().expect("end time");
                 let y_new = ks.pop().expect("5th-order state");
                 // ks = k1..k7. Error estimate in Boost's order.
-                let mut error: Option<Value> = None;
-                for (&w, kj) in E.iter().zip(&ks) {
-                    if w == 0.0 {
-                        continue;
-                    }
-                    let w = e.scalar(w);
-                    let hw = e.mul(&h, &w);
-                    let term = e.mul(&hw, kj);
-                    error = Some(match error {
-                        Some(sum) => e.add(&sum, &term),
-                        None => term,
-                    });
-                }
-                let error = error.expect("nonzero error weights");
-                let error = e.abs(&error);
+                let error = e.ode_error_estimate(&h, &ks);
                 let y_abs = e.abs(y);
                 let k_abs = e.abs(k);
                 let h_abs = e.abs(&h);
@@ -954,21 +940,7 @@ impl Emitter<'_> {
                 // The coupled norm runs over the sensitivities too, each scaled
                 // by its own magnitude and slope, as Boost scales any state.
                 if let Some((_, [s, s_slope])) = &sensitivities {
-                    let mut error: Option<Value> = None;
-                    for (&w, kj) in E.iter().zip(&sks) {
-                        if w == 0.0 {
-                            continue;
-                        }
-                        let w = e.scalar(w);
-                        let hw = e.mul(&h, &w);
-                        let term = e.mul(&hw, kj);
-                        error = Some(match error {
-                            Some(sum) => e.add(&sum, &term),
-                            None => term,
-                        });
-                    }
-                    let error = error.expect("nonzero error weights");
-                    let error = e.abs(&error);
+                    let error = e.ode_error_estimate(&h, &sks);
                     let s_abs = e.abs(s);
                     let slope_abs = e.abs(s_slope);
                     let slope = e.mul(&h_abs, &slope_abs);
@@ -1042,6 +1014,25 @@ impl Emitter<'_> {
             },
         )?;
         Ok(Step::from_values(&results[..len], coupled))
+    }
+
+    /// Componentwise local-error magnitudes for either the state or its
+    /// sensitivities. Keep Boost's summation order and omit zero weights.
+    fn ode_error_estimate(&mut self, h: &Value, stages: &[Value]) -> Value {
+        let mut error: Option<Value> = None;
+        for (&w, stage) in E.iter().zip(stages) {
+            if w == 0.0 {
+                continue;
+            }
+            let w = self.scalar(w);
+            let hw = self.mul(h, &w);
+            let term = self.mul(&hw, stage);
+            error = Some(match error {
+                Some(sum) => self.add(&sum, &term),
+                None => term,
+            });
+        }
+        self.abs(&error.expect("nonzero error weights"))
     }
 
     /// The step-size controller's view of the error norm `err`: the same value,
