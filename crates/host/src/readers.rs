@@ -3,6 +3,8 @@
 //! `flatppl-data`. Decoding infers no FlatPPL shape. The declared value set
 //! selects and checks the value ([`crate::data`]).
 
+use std::collections::BTreeMap;
+
 use flatppl_data::safetensors::{self, TensorValues};
 use flatppl_data::{ColumnValues, Table};
 use serde::de::{Deserializer, MapAccess, SeqAccess, Visitor};
@@ -95,8 +97,12 @@ impl ListBuilder {
             (Leaves::Bool(v), Datum::Bool(b)) => v.push(b),
             (Leaves::Int(v), Datum::Int(i)) => v.push(i),
             (Leaves::Number(v), Datum::Number(x)) => v.push(x),
-            (Leaves::Number(v), Datum::Int(i)) if i.abs() <= EXACT_INT => v.push(i as f64),
-            (Leaves::Int(v), Datum::Number(x)) if v.iter().all(|i| i.abs() <= EXACT_INT) => {
+            (Leaves::Number(v), Datum::Int(i)) if (-EXACT_INT..=EXACT_INT).contains(&i) => {
+                v.push(i as f64);
+            }
+            (Leaves::Int(v), Datum::Number(x))
+                if v.iter().all(|i| (-EXACT_INT..=EXACT_INT).contains(i)) =>
+            {
                 let mut numbers: Vec<f64> = v.iter().map(|&i| i as f64).collect();
                 numbers.push(x);
                 *self = ListBuilder::Leaves(Leaves::Number(numbers));
@@ -180,15 +186,14 @@ impl<'de> Visitor<'de> for JsonDatum {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Datum, A::Error> {
         // Fields in key order, a repeated key keeping its last value, as a
         // JSON object document reads.
-        let mut fields: Vec<(String, Datum)> = Vec::new();
+        // A tree keeps insertion logarithmic even when keys arrive in reverse
+        // order; inserting into a sorted vector would shift every earlier field.
+        let mut fields = BTreeMap::new();
         while let Some(key) = map.next_key::<String>()? {
             let value = map.next_value_seed(JsonSeed)?;
-            match fields.binary_search_by(|(k, _)| k.as_str().cmp(&key)) {
-                Ok(at) => fields[at].1 = value,
-                Err(at) => fields.insert(at, (key, value)),
-            }
+            fields.insert(key, value);
         }
-        Ok(Datum::Map(fields))
+        Ok(Datum::Map(fields.into_iter().collect()))
     }
 }
 
