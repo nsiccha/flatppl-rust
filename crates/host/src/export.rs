@@ -247,7 +247,9 @@ pub fn emit_query(
     let mut pass = 0;
     let returned = emitter.lower_outputs_with_ode_sensitivities(&result_nodes, |emitter| {
         if chart_density && pass > 0 {
-            bind_inputs(emitter, &module, &roots, &mut paths, &values, &declared, &inputs);
+            bind_inputs(
+                emitter, &module, &roots, &mut paths, &values, &declared, &inputs,
+            );
         }
         pass += 1;
         results
