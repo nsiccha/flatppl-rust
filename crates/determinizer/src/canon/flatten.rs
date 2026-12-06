@@ -47,7 +47,7 @@ pub(crate) fn flatten_structural(m: &mut Module) -> bool {
                     rebuild_with_children(m, id, &replacements)
                 });
             } else if let Some(replacement) =
-                project(m, id, &promoted).or_else(|| project_packed(m, id))
+                project(m, id, &promoted).or_else(|| project_packed(m, id, &promoted))
             {
                 mapped[id.index()] = Some(replacement);
             } else {
@@ -118,27 +118,29 @@ pub(crate) fn project(m: &Module, id: NodeId, promoted: &HashSet<Symbol>) -> Opt
     }
 }
 
-/// `get0` of a packed vector at a literal index: the element as a new literal,
-/// as [`project`] gives the element of the `vector` call.
-fn project_packed(m: &mut Module, id: NodeId) -> Option<NodeId> {
+/// `get` (1-based) or `get0` of a packed vector at a literal index: the element
+/// as a new literal, as [`project`] gives the element of the `vector` call,
+/// through the same alias chain.
+fn project_packed(m: &mut Module, id: NodeId, promoted: &HashSet<Symbol>) -> Option<NodeId> {
     let Node::Call(c) = m.node(id) else {
         return None;
     };
     let CallHead::Builtin(sym) = c.head else {
         return None;
     };
-    if m.resolve(sym) != "get0" || c.args.len() != 2 {
+    if !matches!(sym, BuiltinId::Get | BuiltinId::Get0) || c.args.len() != 2 {
         return None;
     }
     let (container, idx) = (c.args[0], c.args[1]);
-    let Node::Lit(Scalar::Int(i)) = m.node(idx) else {
+    let Node::Lit(Scalar::Int(index)) = m.node(idx) else {
         return None;
     };
+    let index = index.checked_sub(i64::from(sym == BuiltinId::Get))?;
+    let container = authored_container(m, container, promoted);
     if !matches!(m.node(container), Node::Packed(_)) {
         return None;
     }
-    let i = usize::try_from(*i).ok()?;
-    m.literal_element(container, i)
+    m.literal_element(container, usize::try_from(index).ok()?)
 }
 
 /// Resolve a compile-time object tuple without changing canonical RNG tuple

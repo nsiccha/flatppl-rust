@@ -178,6 +178,31 @@ fn packed_vectors_lower_as_their_literal_vectors() {
     }
 }
 
+/// A literal index into a fixed vector resolves to its element in either
+/// spelling, 1-based `get` through a name included: an interval bound read
+/// from fixed data is then a written number, as a chart needs it.
+#[test]
+fn literal_indices_into_packed_vectors_resolve_to_their_elements() {
+    let source = "limits=[1.0,4.0]\nx=elementof(interval(limits[1],limits[2]))\ninputs=x\noutputs=x";
+    for pack in [false, true] {
+        let mut module = infer(source, pack);
+        flatppl_determinizer::resolve_fixed_values(&mut module);
+        let x = module.intern("x");
+        let rhs = module.binding(module.binding_by_name(x).unwrap()).rhs;
+        let Node::Call(call) = module.node(rhs) else {
+            panic!("x is not a call");
+        };
+        assert!(
+            matches!(
+                module.valueset_of(call.args[0]),
+                Some(flatppl_core::ValueSet::Interval(lo, hi)) if *lo == 1.0 && *hi == 4.0
+            ),
+            "pack={pack}: {:?}",
+            module.valueset_of(call.args[0])
+        );
+    }
+}
+
 /// Loaded observations are fixed data in the packed spelling. A rule that asks
 /// for fixed observations takes them as it takes the written vector: eighty
 /// distinct predictor rows are more groups than runtime observations may have.
