@@ -7,7 +7,9 @@
 //! refuse empty partitions and repeated vector selectors. A reversed record
 //! partition additionally supports one affine Gaussian edge.
 
-use crate::density::{expect_builtin_call, resolve_ref};
+use crate::density::resolve_ref;
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
 use flatppl_core::{
     Call, CallHead, Inputs, Module, NamedArg, NamedKind, Node, NodeId, Ref, RefNs, Scalar, Symbol,
 };
@@ -39,7 +41,7 @@ use std::collections::HashSet;
 ///   `jointchain(marginal, kernel) ≢ joint` (§06 "Structural disintegration").
 pub fn split_disintegrate(m: &mut Module, disint_node: NodeId) -> Option<(NodeId, NodeId)> {
     // 1. Recognize `disintegrate(selector, M)` with exactly two arguments.
-    let c = expect_builtin_call(m, disint_node, "disintegrate")?;
+    let c = graph::expect_call(m, disint_node, BuiltinId::Disintegrate)?;
     if c.args.len() != 2 {
         return None;
     }
@@ -54,7 +56,7 @@ pub fn split_disintegrate(m: &mut Module, disint_node: NodeId) -> Option<(NodeId
             let Node::Call(mut call) = m.node(kernel).clone() else {
                 return None;
             };
-            let selected = expect_builtin_call(m, call.args[0], "record")?
+            let selected = graph::expect_call(m, call.args[0], BuiltinId::Record)?
                 .named
                 .first()?
                 .value;
@@ -86,13 +88,13 @@ fn split_law_record(
 ) -> Option<(NodeId, NodeId)> {
     // Resolve `M` through its alias chain to `lawof(record(field…))`.
     let (measure_resolved, _) = resolve_ref(m, measure);
-    let lawof = expect_builtin_call(m, measure_resolved, "lawof")?;
+    let lawof = graph::expect_call(m, measure_resolved, BuiltinId::Lawof)?;
     if lawof.args.len() != 1 {
         return None;
     }
     let record_arg = lawof.args[0];
     let (record_resolved, _) = resolve_ref(m, record_arg);
-    let record = expect_builtin_call(m, record_resolved, "record")?;
+    let record = graph::expect_call(m, record_resolved, BuiltinId::Record)?;
     if !record.args.is_empty() {
         // A record with positional args is not a field-keyed product.
         return None;
@@ -196,7 +198,7 @@ fn split_law_record(
     }
 
     // Build the kernel: `kernelof(record(<selected fields>), %specinputs(…))`.
-    let record_sym = m.intern("record");
+    let record_sym = flatppl_core::BuiltinId::Record;
     let kernel_body = m.alloc(Node::Call(Call {
         head: CallHead::Builtin(record_sym),
         args: Vec::<NodeId>::new().into(),
@@ -211,7 +213,7 @@ fn split_law_record(
             .into(),
         inputs: None,
     }));
-    let kernelof_sym = m.intern("kernelof");
+    let kernelof_sym = flatppl_core::BuiltinId::Kernelof;
     let kernel = m.alloc(Node::Call(Call {
         head: CallHead::Builtin(kernelof_sym),
         args: vec![kernel_body].into(),
@@ -235,7 +237,7 @@ fn split_law_record(
             .into(),
         inputs: None,
     }));
-    let lawof_sym = m.intern("lawof");
+    let lawof_sym = flatppl_core::BuiltinId::Lawof;
     let marginal = m.alloc(Node::Call(Call {
         head: CallHead::Builtin(lawof_sym),
         args: vec![marginal_body].into(),
@@ -249,23 +251,23 @@ fn split_law_record(
 /// Indexed explicit DAGs retain their vector complement as one ordered input.
 fn split_law_vector(m: &mut Module, selector: NodeId, measure: NodeId) -> Option<(NodeId, NodeId)> {
     let measure = crate::density::resolve_ref_chain(m, measure).0;
-    let law = expect_builtin_call(m, measure, "lawof")?;
+    let law = graph::expect_call(m, measure, BuiltinId::Lawof)?;
     let vector = crate::density::resolve_ref_chain(m, *law.args.first()?).0;
-    let values = expect_builtin_call(m, vector, "vector")?.args.to_vec();
+    let values = graph::expect_call(m, vector, BuiltinId::Vector)?
+        .args
+        .to_vec();
     let (indices, scalar) = match m.node(selector) {
         Node::Lit(Scalar::Int(index)) => (vec![*index], true),
-        Node::Call(call) if matches!(call.head, CallHead::Builtin(op) if m.resolve(op) == "vector") => {
-            (
-                call.args
-                    .iter()
-                    .map(|id| match m.node(*id) {
-                        Node::Lit(Scalar::Int(index)) => Some(*index),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>()?,
-                false,
-            )
-        }
+        Node::Call(call) if matches!(call.head, CallHead::Builtin(BuiltinId::Vector)) => (
+            call.args
+                .iter()
+                .map(|id| match m.node(*id) {
+                    Node::Lit(Scalar::Int(index)) => Some(*index),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?,
+            false,
+        ),
         _ => return None,
     };
     if indices.is_empty()
@@ -284,11 +286,11 @@ fn split_law_vector(m: &mut Module, selector: NodeId, measure: NodeId) -> Option
         .map(|i| format!("component_{i}").into())
         .collect();
     let record = crate::density::build_record(m, &fields);
-    let record_law = crate::density::build_call(m, "lawof", &[record]);
+    let record_law = graph::call(m, BuiltinId::Lawof, &[record]);
     let (named_kernel, _) = split_law_record(m, &selected, record_law)?;
     let boundary = m.auto_inputs_of(named_kernel)?.to_vec();
-    let named_body = expect_builtin_call(m, named_kernel, "kernelof")?.args[0];
-    let named_fields = &expect_builtin_call(m, named_body, "record")?.named;
+    let named_body = graph::expect_call(m, named_kernel, BuiltinId::Kernelof)?.args[0];
+    let named_fields = &graph::expect_call(m, named_body, BuiltinId::Record)?.named;
     let selected_values: Vec<_> = selected
         .iter()
         .map(|label| {
@@ -301,7 +303,7 @@ fn split_law_vector(m: &mut Module, selector: NodeId, measure: NodeId) -> Option
     let body = if scalar {
         selected_values[0]
     } else {
-        crate::density::build_call(m, "vector", &selected_values)
+        graph::call(m, BuiltinId::Vector, &selected_values)
     };
     let complement: Vec<_> = values
         .iter()
@@ -309,8 +311,8 @@ fn split_law_vector(m: &mut Module, selector: NodeId, measure: NodeId) -> Option
         .filter(|(i, _)| !indices.contains(&(*i as i64 + 1)))
         .map(|(_, value)| *value)
         .collect();
-    let marginal_body = crate::density::build_call(m, "vector", &complement);
-    let marginal = crate::density::build_call(m, "lawof", &[marginal_body]);
+    let marginal_body = graph::call(m, BuiltinId::Vector, &complement);
+    let marginal = graph::call(m, BuiltinId::Lawof, &[marginal_body]);
     let label = m.intern("complement");
     let reference = Ref {
         ns: RefNs::Local,
@@ -322,15 +324,12 @@ fn split_law_vector(m: &mut Module, selector: NodeId, measure: NodeId) -> Option
         .enumerate()
         .map(|(i, (_, target))| {
             let index = m.alloc(Node::Lit(Scalar::Int(i as i64 + 1)));
-            (
-                *target,
-                crate::density::build_call(m, "get", &[point, index]),
-            )
+            (*target, graph::call(m, BuiltinId::Get, &[point, index]))
         })
         .collect();
     let body =
         crate::kernel::substitute_admitted(m, body, &bound, crate::kernel::Substitute::All, true);
-    let kernelof = m.intern("kernelof");
+    let kernelof = flatppl_core::BuiltinId::Kernelof;
     let kernel = m.alloc(Node::Call(Call {
         head: CallHead::Builtin(kernelof),
         args: Box::new([body]),
@@ -499,7 +498,7 @@ pub fn rewrite_restrict(m: &mut Module, restrict_node: NodeId) -> Option<NodeId>
     //    positionals would mislower the malformed call) or `restrict(M, a = …, b
     //    = …)` (keyword-splat form: 1 positional arg + at least one `%kwarg`).
     let (measure, x_arg) = {
-        let c = expect_builtin_call(m, restrict_node, "restrict")?;
+        let c = graph::expect_call(m, restrict_node, BuiltinId::Restrict)?;
         if c.args.len() == 2 && c.named.is_empty() {
             (c.args[0], XArg::Explicit(c.args[1]))
         } else if c.args.len() == 1 && !c.named.is_empty() {
@@ -523,7 +522,7 @@ pub fn rewrite_restrict(m: &mut Module, restrict_node: NodeId) -> Option<NodeId>
     let x = match x_arg {
         XArg::Explicit(x) => x,
         XArg::Splat(fields) => {
-            let record_sym = m.intern("record");
+            let record_sym = flatppl_core::BuiltinId::Record;
             m.alloc(Node::Call(Call {
                 head: CallHead::Builtin(record_sym),
                 args: Vec::<NodeId>::new().into(),
@@ -551,14 +550,14 @@ pub fn rewrite_restrict(m: &mut Module, restrict_node: NodeId) -> Option<NodeId>
     // 4. Build `bayesupdate(likelihoodof(kernel, x), marginal)`. `likelihoodof`
     //    scores the kernel at the observed values `x` (the original arg1 node,
     //    verbatim); `bayesupdate` reweights the marginal by that likelihood.
-    let likelihoodof_sym = m.intern("likelihoodof");
+    let likelihoodof_sym = flatppl_core::BuiltinId::Likelihoodof;
     let likelihood = m.alloc(Node::Call(Call {
         head: CallHead::Builtin(likelihoodof_sym),
         args: vec![kernel, x].into(),
         named: Vec::<NamedArg>::new().into(),
         inputs: None,
     }));
-    let bayesupdate_sym = m.intern("bayesupdate");
+    let bayesupdate_sym = flatppl_core::BuiltinId::Bayesupdate;
     let posterior = m.alloc(Node::Call(Call {
         head: CallHead::Builtin(bayesupdate_sym),
         args: vec![likelihood, marginal].into(),
@@ -573,7 +572,7 @@ pub fn rewrite_restrict(m: &mut Module, restrict_node: NodeId) -> Option<NodeId>
 /// builtin call, carries positional args, or has a non-`%field` named entry —
 /// the caller refuses (the observed `x` must be a clean field-keyed record).
 fn record_field_names(m: &Module, id: NodeId) -> Option<Vec<Box<str>>> {
-    let rec = expect_builtin_call(m, id, "record")?;
+    let rec = graph::expect_call(m, id, BuiltinId::Record)?;
     if !rec.args.is_empty() {
         return None;
     }
@@ -599,7 +598,7 @@ fn selector_names(m: &Module, node: NodeId) -> Option<Vec<Box<str>>> {
             let CallHead::Builtin(op) = c.head else {
                 return None;
             };
-            if m.resolve(op) != "vector" {
+            if op != BuiltinId::Vector {
                 return None;
             }
             let names: Option<Vec<Box<str>>> = c
@@ -620,7 +619,9 @@ fn selector_names(m: &Module, node: NodeId) -> Option<Vec<Box<str>>> {
 #[cfg(test)]
 mod tests {
     use super::split_disintegrate;
-    use flatppl_core::{Call, CallHead, Inputs, Module, NamedKind, Node, NodeId, Ref, RefNs};
+    use flatppl_core::{
+        BuiltinId, Call, CallHead, Inputs, Module, NamedKind, Node, NodeId, Ref, RefNs,
+    };
 
     fn parse_infer(src: &str) -> Module {
         let mut m = flatppl_syntax::parse(src).unwrap();
@@ -634,7 +635,7 @@ mod tests {
         for (_, b) in m.bindings() {
             if let Node::Call(c) = m.node(b.rhs)
                 && let CallHead::Builtin(op) = c.head
-                && m.resolve(op) == "disintegrate"
+                && op == BuiltinId::Disintegrate
             {
                 return b.rhs;
             }

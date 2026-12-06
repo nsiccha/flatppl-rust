@@ -3,6 +3,9 @@
 //! helper call never construct this fallback body.
 
 use super::*;
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
+use flatppl_core::member::members::PyhfHelpers;
 use flatppl_core::{Axis, ScalarType};
 
 /// Share only the closed reference callable, never its arguments or results.
@@ -11,15 +14,19 @@ use flatppl_core::{Axis, ScalarType};
 pub(super) fn lower_call(
     m: &mut Module,
     args: &[NodeId],
-    member: &str,
+    member_id: PyhfHelpers,
     broadcast: bool,
     functions: &mut HashMap<String, NodeId>,
 ) -> Option<NodeId> {
+    let member = member_id.name();
     // Direct collection calls bind whole arrays. Explicit broadcast binds
     // one array-valued cell per application and retains its outer axes.
-    if !matches!(member, "normsys_factor" | "histosys_shift") {
+    if !matches!(
+        member_id,
+        PyhfHelpers::NormsysFactor | PyhfHelpers::HistosysShift
+    ) {
         return if broadcast {
-            lower_member_broadcast(m, args, "pyhf-helpers", member)
+            lower_member_broadcast(m, args, MemberId::PyhfHelpers(member_id))
         } else {
             lower_function(m, args, member)
         };
@@ -44,7 +51,7 @@ pub(super) fn lower_call(
             cells.push(cell);
         }
         let body = lower_function(m, &cells, member)?;
-        let head = CallHead::Builtin(m.intern("functionof"));
+        let head = CallHead::Builtin(flatppl_core::BuiltinId::Functionof);
         let function = m.alloc(Node::Call(Call {
             head,
             args: vec![body].into(),
@@ -57,14 +64,13 @@ pub(super) fn lower_call(
     let mut mapped_args = Vec::with_capacity(args.len() + 1);
     mapped_args.push(function);
     mapped_args.extend_from_slice(args);
-    Some(build_call(m, "broadcast", &mapped_args))
+    Some(graph::call(m, BuiltinId::Broadcast, &mapped_args))
 }
 
 /// Resolve the ordinary call forms before creating the closed reference body.
 pub(super) fn ordered_args(m: &mut Module, call: &Call, member: &str) -> Option<Vec<NodeId>> {
     let names = flatppl_infer::builtin_catalogue().module_param_names("pyhf-helpers", member)?;
-    let offset =
-        usize::from(matches!(call.head, CallHead::Builtin(s) if m.resolve(s) == "broadcast"));
+    let offset = usize::from(matches!(call.head, CallHead::Builtin(BuiltinId::Broadcast)));
     let names: Vec<_> = names.iter().map(|name| m.intern(name)).collect();
     crate::kernel::bind_call_args(m, &names, &call.args[offset..], &call.named, false)
 }
@@ -92,10 +98,14 @@ pub(super) fn lower_function(m: &mut Module, args: &[NodeId], member: &str) -> O
             let products = aggregate(m, "prod", factors, &[sample, modifier, bin], &[sample, bin]);
             let add = m.intern("add");
             let add = m.alloc(Node::Const(add));
-            let shifted = build_call(m, "broadcast", &[add, nominal, sums]);
+            let shifted = graph::call(m, BuiltinId::Broadcast, &[add, nominal, sums]);
             let mul = m.intern("mul");
             let mul = m.alloc(Node::Const(mul));
-            Some(build_call(m, "broadcast", &[mul, shifted, products]))
+            Some(graph::call(
+                m,
+                BuiltinId::Broadcast,
+                &[mul, shifted, products],
+            ))
         }
         "expected_counts" => {
             let [samples] = arity::<1>(args)?;
@@ -127,11 +137,11 @@ fn aggregate(
 ) -> NodeId {
     let mut indices = vec![input];
     indices.extend_from_slice(axes);
-    let body = build_call(m, "get", &indices);
+    let body = graph::call(m, BuiltinId::Get, &indices);
     let one = lit(m, 1.0);
     let body = divide(m, body, one);
-    let output = build_call(m, "vector", output);
+    let output = graph::call(m, BuiltinId::Vector, output);
     let reducer = m.intern(reducer);
     let reducer = m.alloc(Node::Const(reducer));
-    build_call(m, "aggregate", &[reducer, output, body])
+    graph::call(m, BuiltinId::Aggregate, &[reducer, output, body])
 }

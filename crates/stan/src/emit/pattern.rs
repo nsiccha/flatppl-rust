@@ -4,7 +4,7 @@
 
 use super::{Emitter, Ex, Flat, P_ATOM, P_POSTFIX};
 use crate::refuse::Result;
-use flatppl_core::{Node, NodeId, Scalar, Type};
+use flatppl_core::{Node, NodeId, RefNs, Scalar, Type};
 use std::collections::HashMap;
 
 /// A parsed table pattern. Operators become their FlatPPL call names.
@@ -19,6 +19,12 @@ pub(crate) enum Pat {
 #[derive(Clone, Debug)]
 pub(crate) enum Bound {
     Node(NodeId),
+    /// `link(x)[i]` matched a scalar link pattern. Its operand is `x[i]`.
+    Indexed {
+        result: NodeId,
+        value: NodeId,
+        index: NodeId,
+    },
     /// A literal the pattern implies (`unitinterval` as `interval(0, 1)`).
     Lit(&'static str),
     /// An expression already printed.
@@ -118,6 +124,39 @@ impl Parser {
 }
 
 impl<'m> Emitter<'m> {
+    pub(super) fn linked_input(&self, node: NodeId) -> Option<(&'static str, Ex)> {
+        let Node::Ref(r) = self.m.node(node) else {
+            return None;
+        };
+        let ctx = self.fctx.as_ref()?;
+        if r.ns == RefNs::Local || (r.ns == RefNs::SelfMod && ctx.self_inputs.contains(&r.name)) {
+            ctx.linked_inputs.get(&r.name).cloned()
+        } else {
+            None
+        }
+    }
+
+    /// The inverse link that maps each predictor to a probability or rate.
+    pub(super) fn elementwise_link(
+        &self,
+        node: NodeId,
+    ) -> Option<(&'static str, &'static str, NodeId)> {
+        let r = self.resolve(node);
+        let call = self.call(r)?;
+        let [f, x] = call.args[..] else { return None };
+        if self.head(r) != Some("broadcast") || !call.named.is_empty() {
+            return None;
+        }
+        let Node::Const(f) = self.m.node(f) else {
+            return None;
+        };
+        match self.name(*f) {
+            "invlogit" => Some(("invlogit", "inv_logit", x)),
+            "exp" => Some(("exp", "exp", x)),
+            _ => None,
+        }
+    }
+
     /// Match the arguments of a law call `name(args…)` against a pattern whose
     /// head is `name`.
     pub(super) fn match_call(
@@ -140,7 +179,7 @@ impl<'m> Emitter<'m> {
         match pat {
             Pat::Var(v) => match binds.get(v) {
                 Some(Bound::Node(b)) => self.m.structural_eq(*b, node),
-                Some(Bound::Lit(_) | Bound::Expr(_)) => false,
+                Some(_) => false,
                 None => {
                     binds.insert(v.clone(), Bound::Node(node));
                     true
@@ -152,7 +191,36 @@ impl<'m> Emitter<'m> {
                 _ => false,
             },
             Pat::Call(name, pargs) => {
+                // The user law receives one cell of the linked array. Keep that
+                // cell's predictor, including its index, for a matching Stan law.
                 let r = self.resolve(node);
+                if let [Pat::Var(v)] = &pargs[..]
+                    && !binds.contains_key(v)
+                {
+                    if let Some((link, predictor)) = self.linked_input(node)
+                        && link == name
+                    {
+                        binds.insert(v.clone(), Bound::Expr(predictor));
+                        return true;
+                    }
+                    if self.head(r) == Some("get")
+                        && let [a, index] = self.call(r).unwrap().args[..]
+                        && self.shape(a).is_some_and(|s| s.rank == 1)
+                        && self.shape(index).is_some_and(|s| s.int && s.rank <= 1)
+                        && let Some((link, _, value)) = self.elementwise_link(a)
+                        && link == name
+                    {
+                        binds.insert(
+                            v.clone(),
+                            Bound::Indexed {
+                                result: r,
+                                value,
+                                index,
+                            },
+                        );
+                        return true;
+                    }
+                }
                 // A set constant in its interval form.
                 if name == "interval"
                     && let Node::Const(c) = self.m.node(r)
@@ -223,6 +291,11 @@ impl<'m> Emitter<'m> {
                 matches!(prev, None | Some('(' | ',')) && matches!(next, None | Some(')' | ','));
             let e = match binds.get(var) {
                 Some(Bound::Node(n)) => self.expr(*n)?,
+                Some(Bound::Indexed {
+                    result,
+                    value,
+                    index,
+                }) => self.get(*result, *value, &[*index])?,
                 Some(Bound::Lit(l)) => Ex::atom(*l),
                 Some(Bound::Expr(e)) => e.clone(),
                 None => panic!("template variable `{var}` unbound"),

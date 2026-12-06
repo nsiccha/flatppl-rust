@@ -97,6 +97,22 @@ pub fn resolve_alias_chains(m: &mut Module) -> bool {
     changed
 }
 
+/// Resolve fixed scalar arithmetic and structural projections without lowering
+/// measures. Hosts use this on metadata copies to read concrete supports.
+/// Language derivative boundaries must be expanded before calling this pass.
+pub fn resolve_fixed_values(m: &mut Module) {
+    loop {
+        let changed = fold::const_fold(m)
+            | fold::resolve_alias_refs(m)
+            | inline::inline_user_calls(m)
+            | flatten::flatten_structural(m);
+        if !changed {
+            break;
+        }
+        let _ = flatppl_infer::infer(m);
+    }
+}
+
 /// Prepare an already-determinized module for FlatPPL or FlatPIR serialization.
 ///
 /// Name repeated closed numeric expressions to preserve their DAG sharing. Lift

@@ -1,13 +1,15 @@
 # flatppl-cli — the `flatppl` command-line driver
 
 The `flatppl` binary: a thin surface over the library crates. Conversion logic lives in
-[`flatppl-syntax`](../syntax) / [`flatppl-flatpir`](../flatpir) (FlatPPL ↔ FlatPIR) and
-[`flatppl-hs3`](../hs3) (HS3 / pyhf import); inference in [`flatppl-infer`](../infer).
+[`flatppl-syntax`](../syntax) / [`flatppl-flatpir`](../flatpir) (FlatPPL ↔ FlatPIR),
+[`flatppl-hs3`](../hs3) (HS3 import) and [`flatppl-pyhf`](../pyhf) (pyhf import); inference in
+[`flatppl-infer`](../infer).
 
 ```sh
 flatppl convert model.flatppl model.flatpir     # FlatPPL → FlatPIR
 flatppl convert model.flatpir model.flatppl     # FlatPIR → FlatPPL (--syntax minimal for lowered form)
 flatppl convert --from hs3  model.json m.flatppl  # import native HS3
+flatppl convert --from hs3 --check model.json    # check HS3 0.3, without writing a model
 flatppl convert --from pyhf ws.json    m.flatppl  # import a pyhf workspace
 flatppl infer model.flatppl typed.flatpir       # type/phase-annotated FlatPIR (--level phase|type|…|shape)
 flatppl pack model.flatppl model.flatppl.zip    # include imports and data

@@ -10,11 +10,12 @@ impl Emitter<'_> {
         args: &[NodeId],
         broadcast: bool,
     ) -> Option<Result<Value, EmitError>> {
-        let (module, member) = flatppl_determinizer::standard_function(self.m, callee)?;
-        if module != "splines" || member.starts_with("thinplate_") {
-            return None;
-        }
-        Some(self.emit_spline_call(id, &member, args, broadcast))
+        let member = match self.member(callee)? {
+            MemberId::Splines(Splines::ThinplateBasis | Splines::ThinplatePenalty) => return None,
+            MemberId::Splines(member) => member,
+            _ => return None,
+        };
+        Some(self.emit_spline_call(id, member.name(), args, broadcast))
     }
 
     fn emit_spline_call(

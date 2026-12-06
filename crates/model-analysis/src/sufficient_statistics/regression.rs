@@ -7,9 +7,11 @@ use super::{
     Expr, Reducer, call, data_only, local_ref, map, materialize, num, op, operation,
     per_cell_with_invariants, resolve,
 };
+use flatppl_core::member::members;
 use flatppl_core::{
     Binding, Dim, Module, Node, NodeId, Scalar, ScalarType, Symbol, Type, ValueSet,
 };
+use flatppl_core::{ConstRef, MemberId};
 
 fn data_shape(ty: &Type) -> Option<Vec<usize>> {
     let Type::Array { shape, elem } = ty else {
@@ -358,7 +360,11 @@ fn regression_factor(m: &Module, id: NodeId, reducer: &Reducer) -> Option<Regres
     let [kernel, record, observed] = *density.args else {
         return None;
     };
-    if !matches!(m.node(kernel), Node::Const(name) if m.resolve(*name) == "NormalGLM") {
+    if m.const_ref(kernel)
+        != Some(ConstRef::Member(MemberId::Regression(
+            members::Regression::NormalGLM,
+        )))
+    {
         return None;
     }
     let record = call(m, resolve(m, record, &reducer.boundary), "record")?;

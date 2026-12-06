@@ -1,10 +1,9 @@
 data {
   int<lower=0> N;
-  int<lower=0> N_w;
   real z;
   int<lower=0> T;
   vector[N] y_obs;
-  vector[N_w] w;
+  vector[T - 1] w;
 }
 parameters {
   real mu;

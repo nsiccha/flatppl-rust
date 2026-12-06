@@ -96,7 +96,7 @@ fn emit_rows(
     if scalar {
         return result;
     }
-    let head = CallHead::Builtin(b.sym("functionof"));
+    let head = CallHead::Builtin(flatppl_core::BuiltinId::Functionof);
     let kernel = b.m.alloc(Node::Call(Call {
         head,
         args: Box::new([result]),

@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use super::{
     Expr, Factor, Reducer, call, map, materialize, op, per_cell, resolve, resolve_record_field,
 };
+use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{
     Call, CallHead, Dim, Inputs, Module, Node, NodeId, Ref, Scalar, ScalarType, Type, ValueSet,
 };
@@ -178,7 +179,7 @@ pub(super) fn factor(m: &mut Module, id: NodeId, r: &Reducer) -> Option<Factor> 
             .map(|((name, local), _)| (*name, *local))
             .collect::<Vec<_>>();
         let args = used.iter().map(|(_, value)| **value).collect::<Vec<_>>();
-        let head = m.intern("functionof");
+        let head = flatppl_core::BuiltinId::Functionof;
         let function = m.alloc(Node::Call(Call {
             head: CallHead::Builtin(head),
             args: vec![point].into(),
@@ -224,9 +225,9 @@ pub(super) fn gather_parts(
         let [head, array, indices] = *c.args else {
             return None;
         };
-        let origin = match m.node(head) {
-            Node::Const(s) if m.resolve(*s) == "get" => 1,
-            Node::Const(s) if m.resolve(*s) == "get0" => 0,
+        let origin = match m.const_ref(head) {
+            Some(ConstRef::Builtin(BuiltinId::Get)) => 1,
+            Some(ConstRef::Builtin(BuiltinId::Get0)) => 0,
             _ => return None,
         };
         let wrapped = call(m, resolve(m, array, &r.boundary), "vector")?;

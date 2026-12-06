@@ -1,4 +1,4 @@
-use flatppl_autodiff::{determinize_query, vjp};
+use flatppl_autodiff::{determinize_query, jvp, vjp};
 use flatppl_core::Module;
 use flatppl_infer::{ModuleBundle, Severity};
 
@@ -42,4 +42,66 @@ fn terminal_markov_scan_requires_its_observation_itinerary() {
     let interior = model(499, 1, "steps - 1");
     assert!(vjp(&shifted, INPUTS).is_err());
     assert!(vjp(&interior, INPUTS).is_err());
+}
+
+fn weighted_shift_model(width: usize, steps: usize, update: &str) -> Module {
+    let source = format!(
+        "
+initial = elementof(cartpow(reals, {width}))
+items = elementof(cartpow(reals, {steps}))
+weights = elementof(cartpow(reals, {width}))
+step(s, u, w) = {update}
+states = scan(step, initial, items, weights)
+inputs = (initial, items, weights)
+outputs = rowstack(states)
+"
+    );
+    let mut m = flatppl_syntax::parse(&source).unwrap();
+    assert!(
+        flatppl_infer::infer(&mut m)
+            .iter()
+            .all(|d| d.severity != Severity::Error)
+    );
+    determinize_query(&m, &ModuleBundle::new()).unwrap()
+}
+
+const SHIFT_INPUTS: &[&str] = &["initial", "items", "weights"];
+
+#[test]
+fn weighted_shift_products_keep_the_scan_with_active_inputs() {
+    for (width, steps, update) in [
+        (
+            3,
+            161,
+            "cat(s[1 .+ indicesof(zeros(2))], [u * sum(s .* w)])",
+        ),
+        (4, 1, "cat(s[[2,3,4]], [sum(w .* s) * u])"),
+        (1, 7, "[u * sum(s .* w)]"),
+    ] {
+        let m = weighted_shift_model(width, steps, update);
+        for product in [jvp, vjp] {
+            let derived = product(&m, SHIFT_INPUTS).unwrap();
+            let text = flatppl_syntax::print(&derived);
+            assert!(text.matches("scan(").count() >= 2, "{text}");
+            let mut reparsed = flatppl_syntax::parse(&text).unwrap();
+            let diagnostics = flatppl_infer::infer(&mut reparsed);
+            assert!(
+                diagnostics.iter().all(|d| d.severity != Severity::Error),
+                "{diagnostics:?}\n{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn weighted_shift_preserves_other_updates() {
+    // Both changes require the ordinary per-step array derivative.
+    for update in [
+        "cat(s[[1,1]], [u * sum(s .* w)])",
+        "cat(s[[2,3]], [u * sum(s .* w) + 1.0])",
+    ] {
+        let m = weighted_shift_model(3, 3, update);
+        let derived = vjp(&m, SHIFT_INPUTS).unwrap();
+        assert!(flatppl_syntax::print(&derived).contains("_ad_state"));
+    }
 }

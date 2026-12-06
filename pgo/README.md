@@ -1,6 +1,8 @@
 # PGO corpus
 
-Release builds of `flatppl` use profile-guided optimization on pushes to main and on manual runs of `.github/workflows/build.yml`. Pull requests build only the plain binary. `build.sh <target>` does the PGO build for one target:
+CI checks profile-guided optimization (PGO) on pushes to main and on manual runs. On pull requests, Linux and macOS run the training and held-out cases once with the plain release binary using `pgo/build.sh <target> --check-cases`.
+
+To build a PGO CLI from source, install `llvm-tools` with `rustup component add llvm-tools`. Run `pgo/build.sh <target>` from the repository. The binary is in `target-pgo/use/<target>/release/`.
 
 1. It builds a plain release binary.
 2. It builds an instrumented binary and runs the training cases on it, six times each.

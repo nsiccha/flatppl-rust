@@ -1,8 +1,9 @@
 //! Loop-preserving AD for a fixed real scan with scalar affine state.
 
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
 use std::collections::{HashMap, HashSet};
 
-use flatppl_core::graph::{build_call, expect_builtin_call};
 use flatppl_core::{
     BindingId, Call, CallHead, Dim, Inputs, Module, NamedArg, NamedKind, Node, NodeId, Ref, RefNs,
     Scalar, Type,
@@ -39,7 +40,7 @@ pub(super) fn square_scan(
     inputs: &HashSet<BindingId>,
     node: NodeId,
 ) -> Option<NodeId> {
-    let original = expect_builtin_call(module, node, "scan")?;
+    let original = graph::expect_call(module, node, BuiltinId::Scan)?;
     let [function, initial, sequence, parameters] = *original.args.as_ref() else {
         return None;
     };
@@ -56,7 +57,10 @@ pub(super) fn square_scan(
     if formals.iter().any(|reference| reference.ns != RefNs::Local) {
         return None;
     }
-    let [radicand] = *expect_builtin_call(module, body, "sqrt")?.args.as_ref() else {
+    let [radicand] = *graph::expect_call(module, body, BuiltinId::Sqrt)?
+        .args
+        .as_ref()
+    else {
         return None;
     };
     let has_square = |id| product(module, id, |id| square_of(module, id, state)).is_some();
@@ -77,9 +81,9 @@ pub(super) fn square_scan(
     )?;
     callbacks::annotate_equivalent(module, offsets, &expected)?;
     let offsets = callbacks::lift_broadcast(module, inputs, offsets).unwrap_or(offsets);
-    let initial = build_call(module, "abs2", &[initial]);
-    let variance = scan(module, initial, offsets, scale, false);
-    let result = tensor::broadcast(module, "sqrt", &[variance]);
+    let initial = graph::call(module, BuiltinId::Abs2, &[initial]);
+    let variance = scan(module, initial, offsets, scale);
+    let result = tensor::broadcast(module, BuiltinId::Sqrt, &[variance]);
     callbacks::annotate_equivalent(module, result, &expected)
 }
 
@@ -111,9 +115,9 @@ fn offsets(
                     value,
                 });
                 let key = module.alloc(Node::Lit(Scalar::Str(module.resolve(*name).into())));
-                actual.push(build_call(module, "get", &[parameters, key]));
+                actual.push(graph::call(module, BuiltinId::Get, &[parameters, key]));
             }
-            let head = CallHead::Builtin(module.intern("record"));
+            let head = CallHead::Builtin(flatppl_core::BuiltinId::Record);
             module.alloc(Node::Call(Call {
                 head,
                 args: Box::new([]),
@@ -134,7 +138,7 @@ fn offsets(
     let body = recurrence::substitute(module, inputs, base, &bindings, &mut HashMap::new(), 0)?;
     let lifted = function_of(module, body, &formals);
     let args: Vec<_> = std::iter::once(lifted).chain(actual).collect();
-    Some(build_call(module, "broadcast", &args))
+    Some(graph::call(module, BuiltinId::Broadcast, &args))
 }
 
 pub(super) fn placeholder(module: &mut Module, name: &str) -> (flatppl_core::Symbol, Ref) {
@@ -154,7 +158,10 @@ fn sum(
     node: NodeId,
     on_right: impl Fn(NodeId) -> bool,
 ) -> Option<(NodeId, NodeId)> {
-    let [a, b] = *expect_builtin_call(module, node, "add")?.args.as_ref() else {
+    let [a, b] = *graph::expect_call(module, node, BuiltinId::Add)?
+        .args
+        .as_ref()
+    else {
         return None;
     };
     if on_right(b) {
@@ -169,7 +176,10 @@ fn product(
     node: NodeId,
     on_left: impl Fn(NodeId) -> bool,
 ) -> Option<(NodeId, NodeId)> {
-    let [a, b] = *expect_builtin_call(module, node, "mul")?.args.as_ref() else {
+    let [a, b] = *graph::expect_call(module, node, BuiltinId::Mul)?
+        .args
+        .as_ref()
+    else {
         return None;
     };
     if on_left(a) {
@@ -184,10 +194,10 @@ fn is_ref(module: &Module, node: NodeId, formal: Ref) -> bool {
 }
 
 fn square_of(module: &Module, node: NodeId, formal: Ref) -> bool {
-    if let Some(call) = expect_builtin_call(module, node, "abs2") {
+    if let Some(call) = graph::expect_call(module, node, BuiltinId::Abs2) {
         return matches!(call.args.as_ref(), &[base] if is_ref(module, base, formal));
     }
-    expect_builtin_call(module, node, "pow").is_some_and(|call| {
+    graph::expect_call(module, node, BuiltinId::Pow).is_some_and(|call| {
         matches!(call.args.as_ref(), &[base, power]
           if is_ref(module, base, formal)
              && matches!(module.node(power), Node::Lit(Scalar::Int(2) | Scalar::Real(2.0))))
@@ -214,20 +224,14 @@ pub(super) fn scan(
     initial: NodeId,
     sequence: NodeId,
     scale: NodeId,
-    guarded: bool,
 ) -> NodeId {
     let formals = ["state", "offset", "scale"].map(|name| placeholder(module, name));
     let [state, offset, coefficient] =
         formals.map(|(_, reference)| module.alloc(Node::Ref(reference)));
-    let weight = build_call(module, "mul", &[state, coefficient]);
-    let weight = if guarded {
-        tensor::zero_when_masked(module, state, weight, false)
-    } else {
-        weight
-    };
-    let body = build_call(module, "add", &[weight, offset]);
+    let weight = graph::call(module, BuiltinId::Mul, &[state, coefficient]);
+    let body = graph::call(module, BuiltinId::Add, &[weight, offset]);
     let step = function_of(module, body, &formals);
-    build_call(module, "scan", &[step, initial, sequence, scale])
+    graph::call(module, BuiltinId::Scan, &[step, initial, sequence, scale])
 }
 
 pub(super) fn function_of(
@@ -235,7 +239,7 @@ pub(super) fn function_of(
     body: NodeId,
     formals: &[(flatppl_core::Symbol, Ref)],
 ) -> NodeId {
-    let head = CallHead::Builtin(module.intern("functionof"));
+    let head = CallHead::Builtin(flatppl_core::BuiltinId::Functionof);
     module.alloc(Node::Call(Call {
         head,
         args: Box::new([body]),
@@ -245,15 +249,15 @@ pub(super) fn function_of(
 }
 
 pub(super) fn lag(module: &mut Module, initial: NodeId, states: NodeId, length: u32) -> NodeId {
-    let first = build_call(module, "vector", &[initial]);
+    let first = graph::call(module, BuiltinId::Vector, &[initial]);
     if length == 1 {
         return first;
     }
     let length = tensor::int(module, i64::from(length - 1));
-    let indices = build_call(module, "ones", &[length]);
-    let indices = build_call(module, "indicesof", &[indices]);
-    let previous = build_call(module, "get", &[states, indices]);
-    build_call(module, "cat", &[first, previous])
+    let indices = graph::call(module, BuiltinId::Ones, &[length]);
+    let indices = graph::call(module, BuiltinId::Indicesof, &[indices]);
+    let previous = graph::call(module, BuiltinId::Get, &[states, indices]);
+    graph::call(module, BuiltinId::Cat, &[first, previous])
 }
 
 /// Project the prediction of a record scan that copies its current item to
@@ -263,7 +267,7 @@ pub(super) fn residual_projection(
     inputs: &HashSet<BindingId>,
     node: NodeId,
 ) -> Option<NodeId> {
-    let [projection, sequence] = positional(module, node, "broadcast")? else {
+    let [projection, sequence] = positional(module, node, BuiltinId::Broadcast)? else {
         return None;
     };
     let (view, formals) = recurrence::callback(module, inputs, *projection)?;
@@ -272,7 +276,8 @@ pub(super) fn residual_projection(
     };
     let output = field_key(module, view, view_state)?;
     let sequence = callbacks::resolve_unpromoted(module, inputs, *sequence)?;
-    let [callback, initial, items, parameters] = *positional(module, sequence, "scan")? else {
+    let [callback, initial, items, parameters] = *positional(module, sequence, BuiltinId::Scan)?
+    else {
         return None;
     };
     let &[Dim::Static(length)] = tensor::real_shape(module, items)? else {
@@ -289,7 +294,7 @@ pub(super) fn residual_projection(
     if formals.iter().any(|formal| formal.ns != RefNs::Local) {
         return None;
     }
-    let record = expect_builtin_call(module, body, "record")?;
+    let record = graph::expect_call(module, body, BuiltinId::Record)?;
     let fields = &record.named;
     if !record.args.is_empty() || fields.len() != 3 {
         return None;
@@ -303,7 +308,7 @@ pub(super) fn residual_projection(
         .find(|field| is_ref(module, field.value, item))?
         .name;
     let residual = fields.iter().find_map(|field| {
-        let [observation, fitted] = *positional(module, field.value, "sub")? else {
+        let [observation, fitted] = *positional(module, field.value, BuiltinId::Sub)? else {
             return None;
         };
         (module.resolve(field.name) != output
@@ -333,14 +338,15 @@ pub(super) fn residual_projection(
     let first_item = record_field(module, initial, lag);
     let first_residual = record_field(module, initial, residual);
     let lagged_items = self::lag(module, first_item, items, length);
-    let lagged_part = tensor::broadcast(module, "mul", &[lag_weight, lagged_items]);
-    let drive = tensor::broadcast(module, "add", &[location, lagged_part]);
-    let offsets = build_call(module, "sub", &[items, drive]);
-    let neg_weight = build_call(module, "neg", &[residual_weight]);
-    let errors = scan(module, first_residual, offsets, neg_weight, false);
+    let lagged_part = tensor::broadcast(module, BuiltinId::Mul, &[lag_weight, lagged_items]);
+    let drive = tensor::broadcast(module, BuiltinId::Add, &[location, lagged_part]);
+    let offsets = graph::call(module, BuiltinId::Sub, &[items, drive]);
+    let neg_weight = graph::call(module, BuiltinId::Neg, &[residual_weight]);
+    let errors = scan(module, first_residual, offsets, neg_weight);
     let lagged_errors = self::lag(module, first_residual, errors, length);
-    let residual_part = tensor::broadcast(module, "mul", &[residual_weight, lagged_errors]);
-    let prediction = build_call(module, "add", &[drive, residual_part]);
+    let residual_part =
+        tensor::broadcast(module, BuiltinId::Mul, &[residual_weight, lagged_errors]);
+    let prediction = graph::call(module, BuiltinId::Add, &[drive, residual_part]);
     callbacks::annotate_equivalent(module, prediction, &expected)
 }
 
@@ -359,7 +365,7 @@ fn term_and_weight(
 }
 
 fn field_key(module: &Module, node: NodeId, state: Ref) -> Option<&str> {
-    let [source, selector] = *positional(module, node, "get")? else {
+    let [source, selector] = *positional(module, node, BuiltinId::Get)? else {
         return None;
     };
     let Node::Lit(Scalar::Str(name)) = module.node(selector) else {
@@ -371,10 +377,10 @@ fn field_key(module: &Module, node: NodeId, state: Ref) -> Option<&str> {
 
 fn record_field(module: &mut Module, record: NodeId, field: flatppl_core::Symbol) -> NodeId {
     let key = module.alloc(Node::Lit(Scalar::Str(module.resolve(field).into())));
-    build_call(module, "get", &[record, key])
+    graph::call(module, BuiltinId::Get, &[record, key])
 }
 
-fn positional<'a>(module: &'a Module, node: NodeId, head: &str) -> Option<&'a [NodeId]> {
-    let call = expect_builtin_call(module, node, head)?;
+fn positional(module: &Module, node: NodeId, head: BuiltinId) -> Option<&[NodeId]> {
+    let call = graph::expect_call(module, node, head)?;
     call.named.is_empty().then_some(&call.args)
 }

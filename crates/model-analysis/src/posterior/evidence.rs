@@ -5,7 +5,7 @@ use super::{
 };
 use crate::sufficient_statistics::{self as stats, ProofCache};
 use flatppl_core::graph::{build_record, special_functions_alias};
-use flatppl_core::{Call, CallHead, Module, Node, NodeId, Ref, RefNs, Scalar, Symbol};
+use flatppl_core::{Call, CallHead, Module, Node, NodeId, Scalar, Symbol};
 use std::collections::HashSet;
 
 mod beta;
@@ -178,11 +178,13 @@ fn safe(m: &mut Module, valid: NodeId, value: NodeId, fallback: f64) -> NodeId {
 
 fn special_logbeta(m: &mut Module) -> NodeId {
     let alias = special_functions_alias(m);
-    let name = m.intern("logbeta");
-    m.alloc(Node::Ref(Ref {
-        ns: RefNs::Module(alias),
-        name,
-    }))
+    flatppl_core::graph::member_ref(
+        m,
+        alias,
+        flatppl_core::MemberId::SpecialFunctions(
+            flatppl_core::member::members::SpecialFunctions::Logbeta,
+        ),
+    )
 }
 
 fn log_beta(m: &mut Module, function: NodeId, x: NodeId, y: NodeId) -> NodeId {

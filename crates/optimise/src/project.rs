@@ -43,6 +43,11 @@ fn interval_bound(terms: &[Term], id: usize) -> Option<i64> {
 }
 
 fn trigger(m: &Module, profile: Profile) -> bool {
+    // A broadcast law with a link reaches the StableHLO link rules, though no
+    // head below names it.
+    if matches!(profile, Profile::StableHlo { .. }) && !crate::lowered::linked_nodes(m).is_empty() {
+        return true;
+    }
     (0..m.node_count()).any(|i| {
         let Node::Call(c) = m.node(NodeId::from_usize(i)) else {
             return false;
@@ -375,6 +380,9 @@ struct Project<'a> {
     fixed_poisson: bool,
     glm_operands: HashSet<NodeId>,
     glm_shaped: HashSet<usize>,
+    /// StableHLO projects only the calls of a law with a link parameter by
+    /// their lowered heads, which its link rules read.
+    linked: HashSet<NodeId>,
 }
 
 impl<'a> Project<'a> {
@@ -395,6 +403,11 @@ impl<'a> Project<'a> {
             concats: vec![],
             poisson: vec![],
             glm_shaped: HashSet::new(),
+            linked: if matches!(profile, Profile::StableHlo { .. }) && stage == Stage::Lowered {
+                crate::lowered::linked_nodes(m)
+            } else {
+                HashSet::new()
+            },
             glm_operands: (0..m.node_count())
                 .map(NodeId::from_usize)
                 .filter(|&id| glm_node(m, id, profile))
@@ -415,9 +428,11 @@ impl<'a> Project<'a> {
         matches!(self.profile, Profile::StableHlo { .. })
     }
 
-    /// The portable rules of the lowered stage, on a determinized module.
-    fn lowered(&self) -> bool {
-        self.profile == Profile::Portable && self.stage == Stage::Lowered
+    /// Whether `id` projects by its lowered head: every call on the portable
+    /// lowered stage, and on StableHLO the calls of a law with a link.
+    fn lowered_head(&self, id: NodeId) -> bool {
+        (self.profile == Profile::Portable && self.stage == Stage::Lowered)
+            || self.linked.contains(&id)
     }
 
     /// A read of a named data value or of one of its record fields by name.
@@ -610,18 +625,16 @@ impl<'a> Project<'a> {
             let CallHead::User(fun) = c.head else {
                 return None;
             };
-            let Node::Ref(r) = m.node(fun) else {
-                return None;
-            };
-            let RefNs::Module(alias) = r.ns else {
-                return None;
-            };
-            let load = m.binding(m.binding_by_name(alias)?).rhs;
-            let load = flatppl_core::graph::expect_builtin_call(m, load, "standard_module")?;
-            if m.resolve(r.name) == "log_ndtr"
-                && matches!(load.args.as_ref(),[n,v]
-                if matches!(m.node(*n),Node::Lit(Scalar::Str(s)) if &**s=="special-functions") &&
-                    matches!(m.node(*v),Node::Lit(Scalar::Str(s)) if &**s=="0.1"))
+            if matches!(
+                m.node(fun),
+                Node::Ref(flatppl_core::Ref {
+                    ns: RefNs::Module(_),
+                    ..
+                })
+            ) && flatppl_core::graph::callee_member(m, fun)
+                == Some(flatppl_core::MemberId::SpecialFunctions(
+                    flatppl_core::member::members::SpecialFunctions::LogNdtr,
+                ))
             {
                 return Some("special-functions.log_ndtr".to_owned());
             }
@@ -743,7 +756,7 @@ impl<'a> Project<'a> {
             }
             Node::Call(c)
                 if allowed
-                    && self.lowered()
+                    && self.lowered_head(id)
                     && let Some((head, operands)) = crate::lowered::head(m, c) =>
             {
                 let args = operands
@@ -764,11 +777,16 @@ impl<'a> Project<'a> {
         };
         // Distinct physical numeric operations may accumulate adjoints in different orders.
         // Keep a separate occurrence opaque, even when its operands are identical.
-        let term = if matches!(term, Term::Call(_, _)) && self.indices.contains_key(&term) {
-            Term::Leaf(id.index())
-        } else {
-            term
-        };
+        // A predicate has no adjoint, so its occurrences share one term, which the
+        // link rules rewrite once.
+        let predicate =
+            matches!(&term, Term::Call(head, _) if head == "iszero" || head == "broadcast.iszero");
+        let term =
+            if matches!(term, Term::Call(_, _)) && !predicate && self.indices.contains_key(&term) {
+                Term::Leaf(id.index())
+            } else {
+                term
+            };
         if let Some(&i) = self.indices.get(&term) {
             self.by_node.insert(id, i);
             return Some(i);
@@ -890,6 +908,11 @@ impl<'a> Project<'a> {
                     [FactArg::Str(head), FactArg::Expr(source)],
                 ));
             }
+            if let Some(matrix) = concat::restacked_matrix(m, id, |n| self.cuts.resolve(m, n)) {
+                let matrix = self.project(matrix, depth + 1)?;
+                self.facts
+                    .push(fact("restacked-matrix", i, [FactArg::Expr(matrix)]));
+            }
             if let Some(witness)=gaussian::witness(m,id) && let Node::Call(call)=m.node(id) &&
                 // A promoted record or kernel replaces the structure from which
                 // these fields were read. Individual fields still project as inputs.
@@ -978,11 +1001,13 @@ impl<'a> Project<'a> {
                     match head.as_str() {
                         "special-functions.log_ndtr" => {
                             let module = flatppl_core::graph::special_functions_alias(m);
-                            let name = m.intern("log_ndtr");
-                            let fun = m.alloc(Node::Ref(flatppl_core::Ref {
-                                ns: RefNs::Module(module),
-                                name,
-                            }));
+                            let fun = flatppl_core::graph::member_ref(
+                                m,
+                                module,
+                                flatppl_core::MemberId::SpecialFunctions(
+                                    flatppl_core::member::members::SpecialFunctions::LogNdtr,
+                                ),
+                            );
                             m.alloc(Node::Call(Call {
                                 head: CallHead::User(fun),
                                 args: args.into(),
@@ -994,15 +1019,16 @@ impl<'a> Project<'a> {
                         head if let Some(member) = head.strip_prefix("regression.") => {
                             let module = flatppl_core::graph::standard_module_alias(
                                 m,
-                                "regression",
-                                "0.1",
+                                flatppl_core::StdModule::Regression,
                                 "__regression",
                             );
-                            let name = m.intern(member);
-                            let fun = m.alloc(Node::Ref(flatppl_core::Ref {
-                                ns: RefNs::Module(module),
-                                name,
-                            }));
+                            let regression = flatppl_core::StdModule::Regression;
+                            let member = flatppl_core::MemberId::from_names(
+                                regression.name(),
+                                regression.version(),
+                                member,
+                            )?;
+                            let fun = flatppl_core::graph::member_ref(m, module, member);
                             m.alloc(Node::Call(Call {
                                 head: CallHead::User(fun),
                                 args: args.into(),

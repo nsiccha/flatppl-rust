@@ -1,8 +1,9 @@
 //! Cotangents for records with fixed-shape real leaves.
 
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
 use std::collections::HashMap;
 
-use flatppl_core::graph::{build_call, expect_builtin_call};
 use flatppl_core::{
     Call, CallHead, Dim, Module, NamedArg, NamedKind, Node, NodeId, Scalar, ScalarType, Symbol,
     Type,
@@ -15,7 +16,12 @@ type Fields = [(Symbol, Type)];
 pub(super) fn is_differentiable(ty: &Type) -> bool {
     match ty {
         Type::Record(fields) => fields_are_differentiable(fields),
-        Type::Tuple(items) => !items.is_empty() && items.iter().all(is_differentiable),
+        Type::Tuple(items) => {
+            items.iter().any(is_differentiable)
+                && items
+                    .iter()
+                    .all(|ty| is_differentiable(ty) || is_passive(ty))
+        }
         Type::Table {
             nrows: Dim::Static(_),
             ..
@@ -41,6 +47,7 @@ pub(super) fn is_passive(ty: &Type) -> bool {
     match ty {
         Type::Scalar(ScalarType::Integer | ScalarType::Boolean) => true,
         Type::Array { elem, .. } => is_passive(elem),
+        Type::Tuple(items) => !items.is_empty() && items.iter().all(is_passive),
         Type::Record(fields)
         | Type::Table {
             columns: fields, ..
@@ -50,28 +57,9 @@ pub(super) fn is_passive(ty: &Type) -> bool {
 }
 
 pub(super) fn tangent_type(ty: &Type) -> Option<Type> {
-    match ty {
-        Type::Record(fields) if is_differentiable(ty) => Some(Type::Record(
-            active_fields(fields)
-                .map(|(name, ty)| (*name, tangent_type(ty).unwrap()))
-                .collect(),
-        )),
-        Type::Table { columns, nrows } if is_differentiable(ty) => Some(Type::Table {
-            columns: active_fields(columns)
-                .map(|(name, ty)| (*name, tangent_type(ty).unwrap()))
-                .collect(),
-            nrows: *nrows,
-        }),
-        Type::Tuple(items) => {
-            let mut items: Vec<_> = items.iter().filter_map(tangent_type).collect();
-            match items.len() {
-                0 => None,
-                1 => items.pop(),
-                _ => Some(Type::Tuple(items.into())),
-            }
-        }
-        _ => is_differentiable(ty).then(|| ty.clone()),
-    }
+    is_differentiable(ty)
+        .then(|| ty.tangent_components())
+        .flatten()
 }
 
 pub(super) fn active_fields(fields: &Fields) -> impl Iterator<Item = &(Symbol, Type)> {
@@ -142,7 +130,7 @@ pub(super) fn fill(
     value: NodeId,
     primal: NodeId,
     fields: &Fields,
-    head: &str,
+    head: BuiltinId,
 ) -> Option<NodeId> {
     let fields: Vec<_> = active_fields(fields)
         .map(|(name, ty)| {
@@ -164,7 +152,7 @@ pub(super) fn seed_set(emitter: &mut Emitter, primal: NodeId, fields: &Fields) -
             })
         })
         .collect::<Option<_>>()?;
-    let head = emitter.module.intern("cartprod");
+    let head = flatppl_core::BuiltinId::Cartprod;
     Some(emitter.module.alloc(Node::Call(Call {
         head: CallHead::Builtin(head),
         args: Box::new([]),
@@ -177,7 +165,7 @@ pub(super) fn add(
     emitter: &mut Emitter,
     fields: &Fields,
     records: &[NodeId],
-    head: &str,
+    head: BuiltinId,
 ) -> NodeId {
     let terms: Vec<_> = active_fields(fields)
         .map(|(name, ty)| {
@@ -196,9 +184,9 @@ pub(super) fn pick(
     primal: NodeId,
     adjoint: NodeId,
     slot: usize,
-    head: &str,
+    head: BuiltinId,
 ) -> Option<NodeId> {
-    let constructor = expect_builtin_call(&emitter.module, primal, head)?;
+    let constructor = graph::expect_call(&emitter.module, primal, head)?;
     let name = constructor.named.get(slot)?.name;
     Some(project(&mut emitter.module, adjoint, name))
 }
@@ -208,9 +196,9 @@ pub(super) fn construct_tangent(
     primal: NodeId,
     members: &[NodeId],
     tangents: impl Iterator<Item = Option<NodeId>>,
-    head: &str,
+    head: BuiltinId,
 ) -> Result<NodeId, Error> {
-    let constructor = expect_builtin_call(&emitter.module, primal, head)
+    let constructor = graph::expect_call(&emitter.module, primal, head)
         .ok_or_else(|| Error::new(Some(primal), "missing record or table constructor"))?;
     let derivative_fields: Vec<_> = constructor
         .named
@@ -303,7 +291,11 @@ impl Cotangent {
                 Ok((*name, value))
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        Ok(build_named(&mut emitter.module, "record", &members))
+        Ok(build_named(
+            &mut emitter.module,
+            BuiltinId::Record,
+            &members,
+        ))
     }
 }
 
@@ -384,7 +376,7 @@ pub(super) fn scatter(
     fields: &Fields,
     selectors: &[NodeId],
     base: i64,
-    head: &str,
+    head: BuiltinId,
 ) -> Option<NodeId> {
     let (&selector, rest) = selectors.split_first()?;
     let (chosen, _) = selected_field(&emitter.module, fields, selector)?;
@@ -422,18 +414,22 @@ pub(super) fn selected_field<'a>(
 }
 
 pub(super) fn project(module: &mut Module, record: NodeId, name: Symbol) -> NodeId {
-    if let Some(constructor) = expect_builtin_call(module, record, "record")
-        .or_else(|| expect_builtin_call(module, record, "table"))
+    if let Some(constructor) = graph::expect_call(module, record, BuiltinId::Record)
+        .or_else(|| graph::expect_call(module, record, BuiltinId::Table))
         && let Some(field) = constructor.named.iter().find(|field| field.name == name)
     {
         return field.value;
     }
     let key = module.alloc(Node::Lit(Scalar::Str(module.resolve(name).into())));
-    build_call(module, "get", &[record, key])
+    graph::call(module, BuiltinId::Get, &[record, key])
 }
 
-pub(super) fn build_named(module: &mut Module, head: &str, fields: &[(Symbol, NodeId)]) -> NodeId {
-    let head = module.intern(head);
+pub(super) fn build_named(
+    module: &mut Module,
+    head: BuiltinId,
+    fields: &[(Symbol, NodeId)],
+) -> NodeId {
+    let head = CallHead::Builtin(head);
     let named = fields
         .iter()
         .map(|&(name, value)| NamedArg {
@@ -443,7 +439,7 @@ pub(super) fn build_named(module: &mut Module, head: &str, fields: &[(Symbol, No
         })
         .collect();
     module.alloc(Node::Call(Call {
-        head: CallHead::Builtin(head),
+        head,
         args: Box::new([]),
         named,
         inputs: None,

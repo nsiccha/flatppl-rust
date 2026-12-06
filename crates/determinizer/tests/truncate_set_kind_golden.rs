@@ -37,9 +37,10 @@ fn lp(src: &str) -> String {
 fn record_variate_truncated_by_a_scalar_set_refuses() {
     // The live case, in both set spellings: a set-constructor call and a §03 named
     // set. Both lowered to an always-false gate before this guard.
-    for set in ["interval(0.0, inf)", "posreals"] {
+    for set in ["interval(0.0, inf)", "interval(lo, inf)", "posreals"] {
         let reason = refusal(&format!(
-            "mb = Normal(mu = 0.0, sigma = 1.0)\n\
+            "lo = 0.0\n\
+             mb = Normal(mu = 0.0, sigma = 1.0)\n\
              x = draw(mb)\n\
              m = truncate(lawof(record(x = x)), {set})\n\
              lp = logdensityof(m, record(x = 0.5))"
@@ -127,7 +128,7 @@ fn an_unprovable_set_kind_still_lowers() {
     // kind, so none of them refuses — against variates a PROVEN kind would refuse.
     let record_variate = |set: &str| {
         format!(
-            "lo = 0.0\n\
+            "lo = elementof(reals)\n\
              mb = Normal(mu = 0.0, sigma = 1.0)\n\
              x = draw(mb)\n\
              m = truncate(lawof(record(x = x)), {set})\n\
@@ -135,7 +136,7 @@ fn an_unprovable_set_kind_still_lowers() {
         )
     };
     for (label, src) in [
-        // Non-literal bounds: inference reads no value-set off the `interval` at all.
+        // A runtime bound leaves the interval's value-set unknown.
         ("non-literal interval", record_variate("interval(lo, inf)")),
         // §03: `anything` "signals that no specific type constraint is imposed".
         ("anything", record_variate("anything")),

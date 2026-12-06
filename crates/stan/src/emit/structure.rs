@@ -14,6 +14,36 @@ use std::collections::{HashMap, HashSet};
 /// The loop index a per-element argument of a broadcast law is rendered with.
 pub(super) const LOOP: &str = "\u{1}";
 
+const REGRESSION_FINITE: &str = r#"int flatppl_regression_finite(real x) {
+  return !(is_inf(x) || is_nan(x));
+}
+int flatppl_regression_finite(vector x) {
+  for (i in 1:num_elements(x))
+    if (!flatppl_regression_finite(x[i])) return 0;
+  return 1;
+}
+int flatppl_regression_finite(matrix x) {
+  for (i in 1:rows(x))
+    for (j in 1:cols(x))
+      if (!flatppl_regression_finite(x[i, j])) return 0;
+  return 1;
+}
+int flatppl_regression_finite(array[] matrix x) {
+  for (i in 1:size(x))
+    if (!flatppl_regression_finite(x[i])) return 0;
+  return 1;
+}
+int flatppl_regression_finite(array[] vector x) {
+  for (i in 1:size(x))
+    if (!flatppl_regression_finite(x[i])) return 0;
+  return 1;
+}
+int flatppl_regression_finite(array[] real x) {
+  for (i in 1:size(x))
+    if (!flatppl_regression_finite(x[i])) return 0;
+  return 1;
+}"#;
+
 /// A law as a Stan sampling statement right-hand side.
 pub(super) struct Law {
     /// `stan(args)` for one statement over the whole variate.
@@ -40,6 +70,8 @@ pub(super) struct Law {
     /// The `distributions.ron` guard with its arguments filled: `{y}` stays.
     /// The second form indexes per element ([`LOOP`]).
     pub guard: Option<(String, String)>,
+    /// Domain checks evaluated at this law's use, whole or per broadcast element.
+    validation: Option<(String, String)>,
     /// The `distributions.ron` variate bounds as written (`0`, `{n} - 1`):
     /// with `guard`, the support a Dirac atom beside this law is tested
     /// against.
@@ -52,7 +84,7 @@ pub(super) struct Law {
     pub ceil_arg: Option<usize>,
     /// Statements the law adds after its `~` line (`target += lgamma(K + 1);`).
     pub extra: Vec<String>,
-    /// The restriction lives in the variate's declaration (`ordered[K]`):
+    /// The restriction lives in the variate's declaration (e.g. `ordered[K]`):
     /// the law is exact only on a parameter declared from its sets.
     pub declared: bool,
     /// A row with `normalized: false` (`ContinuedPoisson`): its statement is
@@ -176,9 +208,19 @@ impl Law {
     /// `y ~ call T[…];`, or `target += D_lpdf(y | args);` for an
     /// unnormalized row. `call` is the bare `stan(args)` (`call_text`); its
     /// name and arguments come from the row, not from a printed suffix.
-    pub(super) fn statement(&self, at: NodeId, y: &str, call: &str) -> Result<String> {
+    pub(super) fn statement(
+        &self,
+        at: NodeId,
+        y: &str,
+        call: &str,
+        index: Option<&str>,
+    ) -> Result<String> {
         if !self.unnormalized {
-            return Ok(format!("{y} ~ {};", self.truncate(call.to_string())));
+            let statement = format!("{y} ~ {};", self.truncate(call.to_string()));
+            return Ok(match self.validation_at(index) {
+                Some(check) => format!("if ({check}) {{\n  {statement}\n}}"),
+                None => statement,
+            });
         }
         // An unnormalized row has no CDF, so it is never truncated here.
         let args = call
@@ -197,6 +239,13 @@ impl Law {
             format!("target += {name}_lpdf({y});")
         } else {
             format!("target += {name}_lpdf({y} | {args});")
+        })
+    }
+
+    fn validation_at(&self, index: Option<&str>) -> Option<String> {
+        self.validation.as_ref().map(|(whole, each)| match index {
+            Some(i) => each.replace(LOOP, i),
+            None => whole.clone(),
         })
     }
 }
@@ -318,13 +367,21 @@ impl<'m> Emitter<'m> {
             Some("sub") if self.reads_log_density(rhs) => {
                 Err(Refusal::not_yet(Some(rhs), "a difference of log densities"))
             }
-            // `restrict(J, x)` along observed leaves is the posterior of the
-            // split (§06 "Measure restriction", selector form).
+            // Selector disintegration for observed leaves, complement
+            // disintegration for fixed ancestors (§06 "Measure restriction").
             Some("restrict") => {
                 let (split, x) = self.restrict_split(rhs)?;
                 let fields = self.record_prior_fields(split.complement.clone())?;
                 // The fields keep the joint's sets.
                 let joint = self.call(rhs).unwrap().args[0];
+                if split.ancestors {
+                    let pairs = split.selected.iter().map(|&(f, v)| (Some(f), v)).collect();
+                    let obs = self.record_observations(pairs, x)?;
+                    self.observe(obs)?;
+                    self.declare_params(joint, &fields)?;
+                    self.bind_derived_draws(&fields)?;
+                    return self.prior_statements(&fields);
+                }
                 self.declare_params(joint, &fields)?;
                 self.bind_derived_draws(&fields)?;
                 let obs = self.split_observations(rhs, &split, x, true)?;
@@ -488,7 +545,7 @@ impl<'m> Emitter<'m> {
         let Some(t) = self.decls.get(stan).cloned() else {
             return Ok(None);
         };
-        let (mut ordered, mut positive) = (false, false);
+        let (mut ordered, mut positive, mut zerosum) = (false, false, false);
         let (mut lowers, mut uppers) = (Vec::new(), Vec::new());
         for &s in &f.sets {
             let mut e = self.resolve(s);
@@ -497,6 +554,7 @@ impl<'m> Emitter<'m> {
             }
             match (self.head(e), self.m.node(e)) {
                 (Some("ordered"), _) => ordered = true,
+                (Some("zerosum"), _) => zerosum = true,
                 (Some("interval"), _) => {
                     let (lo, hi) = self.interval(e)?;
                     lowers.extend(lo);
@@ -519,7 +577,7 @@ impl<'m> Emitter<'m> {
             return Ok(None);
         }
         let input_ordered = matches!(t.base, "ordered" | "positive_ordered");
-        if ordered != input_ordered {
+        if ordered != input_ordered || zerosum != (t.base == "sum_to_zero_vector") {
             return Ok(None);
         }
         // A bound the declaration states (or `positive_ordered`'s 0) is carried.
@@ -688,6 +746,10 @@ impl<'m> Emitter<'m> {
             (None, None) => None,
         };
         self.point_fields = fields.iter().map(|f| f.field).collect();
+        if split.as_ref().is_some_and(|(sp, _)| sp.ancestors) {
+            self.observe(obs.unwrap())?;
+            return self.prior_statements(&fields);
+        }
         self.prior_statements(&fields)?;
         match obs {
             Some(o) => self.observe(o),
@@ -756,6 +818,9 @@ impl<'m> Emitter<'m> {
                         ));
                     };
                     lines = vec![g];
+                }
+                if let Some(law) = f.law {
+                    lines = self.positive_truncation_guard(&lhs, law, lines);
                 }
             }
             self.prior.extend(lines);
@@ -1876,6 +1941,7 @@ impl<'m> Emitter<'m> {
             {
                 lines = vec![g];
             }
+            lines = self.positive_truncation_guard(&lhs, o.law, lines);
             let site = self.normal_site(&lhs, o.value, o.law, conditioned.len());
             factors.push((lines, site));
             if let Some(draw) = o.draw
@@ -1928,6 +1994,55 @@ impl<'m> Emitter<'m> {
         hi: Option<&str>,
         body: Vec<String>,
     ) -> Option<String> {
+        self.guarded_lower(data, lo, hi, false, body)
+    }
+
+    /// `posreals` is open at zero; `interval(0, inf)` includes zero.
+    fn positive_truncation_guard(
+        &mut self,
+        lhs: &str,
+        measure: NodeId,
+        lines: Vec<String>,
+    ) -> Vec<String> {
+        // Integer restrictions already use the inclusive lower bound 1.
+        if self.decls.get(lhs).is_some_and(StanType::is_int)
+            || !self.strict_positive_truncation(measure)
+        {
+            return lines;
+        }
+        match self.guarded_lower(lhs, Some("0"), None, true, lines.clone()) {
+            Some(guard) => vec![guard],
+            None => lines,
+        }
+    }
+
+    fn strict_positive_truncation(&self, measure: NodeId) -> bool {
+        let m = self.resolve(measure);
+        match self.head(m) {
+            Some("iid" | "normalize") => {
+                self.strict_positive_truncation(self.call(m).unwrap().args[0])
+            }
+            Some("truncate") => {
+                let c = self.call(m).unwrap();
+                let mut set = self.resolve(c.args[1]);
+                while self.head(set) == Some("cartpow") {
+                    set = self.resolve(self.call(set).unwrap().args[0]);
+                }
+                matches!(self.m.node(set), Node::Const(c) if self.name(*c) == "posreals")
+                    || self.strict_positive_truncation(c.args[0])
+            }
+            _ => false,
+        }
+    }
+
+    fn guarded_lower(
+        &mut self,
+        data: &str,
+        lo: Option<&str>,
+        hi: Option<&str>,
+        open_lower: bool,
+        body: Vec<String>,
+    ) -> Option<String> {
         if lo.is_none() && hi.is_none() {
             return None;
         }
@@ -1945,10 +2060,11 @@ impl<'m> Emitter<'m> {
             };
             let mut parts = Vec::new();
             if let Some(l) = lo {
+                let cmp = if open_lower { "<=" } else { "<" };
                 parts.push(if vector(lo) {
-                    format!("min({v} - {l}) < 0")
+                    format!("min({v} - {l}) {cmp} 0")
                 } else {
-                    format!("{small} < {l}")
+                    format!("{small} {cmp} {l}")
                 });
             }
             if let Some(h) = hi {
@@ -2089,7 +2205,7 @@ impl<'m> Emitter<'m> {
             return Ok(vec![]);
         }
         let flat = self.flat_order(lhs);
-        let (law, per_element) = match self.head(m) {
+        let (mut law, per_element) = match self.head(m) {
             Some("Lebesgue") => return Ok(vec![]),
             Some("iid")
                 if self.head(self.resolve(self.call(m).unwrap().args[0])) == Some("iid") =>
@@ -2131,7 +2247,7 @@ impl<'m> Emitter<'m> {
                         self.declared_variate(lhs, &law, m)?;
                         let y = format!("{lhs}[{}]", k + 1);
                         let mut lines =
-                            vec![law.statement(m, &law.lhs(&y), &law.call_text(None))?];
+                            vec![law.statement(m, &law.lhs(&y), &law.call_text(None), None)?];
                         lines.extend(law.extra.iter().cloned());
                         out.extend(self.unchecked_guard(&y, false, &law, lines)?);
                     }
@@ -2140,8 +2256,37 @@ impl<'m> Emitter<'m> {
             },
             _ => (self.law(m, false)?, false),
         };
+        let per_element = per_element || law.call != law.indexed;
+        self.relies_on_bounds |= law.support.is_some();
         self.declared_variate(lhs, &law, m)?;
         self.integer_data(m, &law, lhs)?;
+        // A Cartesian restriction of independent, non-identical components
+        // divides by each component's own mass. Render the scalar mass so the
+        // normal tail helper keeps its accuracy for parameter-dependent ends.
+        if per_element
+            && lhs_rank == 1
+            && let Some((lo, hi)) = law.trunc.clone()
+        {
+            let i = self.fresh_index();
+            let row = format!("{lhs}[{i}]");
+            let lp = self.law_density(m, &law, &row, Some(&i))?;
+            let call = law.call_text(Some(&i));
+            let shared = std::mem::replace(&mut law.call, call);
+            let mass = self.interval_lmass(&law, lo.as_deref(), hi.as_deref());
+            law.call = shared;
+            let mass = self.nonzero_normalizer(mass);
+            let n = self.extent_of(lhs);
+            let line = format!("for ({i} in 1:{n}) {{\n  target += {lp} - {mass};\n}}");
+            self.used.remove(&i);
+            let (lo, hi) = law.within(lo.as_deref(), hi.as_deref());
+            let lines = vec![line];
+            return Ok(
+                match self.guarded(lhs, lo.as_deref(), hi.as_deref(), lines.clone()) {
+                    Some(guard) => vec![guard],
+                    None => lines,
+                },
+            );
+        }
         if let Some(lines) = self.interval_mass(lhs, &law, lhs_rank, per_element)? {
             return Ok(lines);
         }
@@ -2164,7 +2309,7 @@ impl<'m> Emitter<'m> {
             let index = per_element.then_some(i.as_str());
             let row = format!("{lhs}[{i}]");
             let variate = self.variate_text(&law, lhs, &row, 1);
-            let statement = law.statement(m, &law.lhs(&variate), &law.call_text(index))?;
+            let statement = law.statement(m, &law.lhs(&variate), &law.call_text(index), index)?;
             // A row guard of a vector law (`Multinomial`: each row sums to n)
             // tests each row, inside the loop.
             let per_row = law.multivariate && law.guard.is_some();
@@ -2222,7 +2367,7 @@ impl<'m> Emitter<'m> {
             }
             _ => (self.variate_text(&law, lhs, lhs, 0), law.call_text(None)),
         };
-        let mut out = vec![law.statement(m, &law.lhs(&target), &rhs)?];
+        let mut out = vec![law.statement(m, &law.lhs(&target), &rhs, None)?];
         out.extend(law.extra.iter().cloned());
         let out = self.unchecked_guard(lhs, lhs_rank > 0, &law, out)?;
         Ok(self.support_guarded(lhs, &law, out))
@@ -2518,10 +2663,14 @@ impl<'m> Emitter<'m> {
         let (name, args) = (&call[..open], &call[open + 1..call.len() - 1]);
         let suffix = if law.discrete { "_lpmf" } else { "_lpdf" };
         let y = law.lhs(&self.variate_text(law, y, y, 0));
-        Ok(if args.is_empty() {
+        let density = if args.is_empty() {
             format!("{name}{suffix}({y})")
         } else {
             format!("{name}{suffix}({y} | {args})")
+        };
+        Ok(match law.validation_at(index) {
+            Some(check) => format!("({check} ? {density} : negative_infinity())"),
+            None => density,
         })
     }
 
@@ -2581,17 +2730,26 @@ impl<'m> Emitter<'m> {
             lp
         };
         let point = x.at(P_ATOM);
-        Ok(
-            match Self::outside_test(
-                &point,
-                false,
-                law.within(lo.as_deref(), hi.as_deref()).0.as_deref(),
-                law.within(lo.as_deref(), hi.as_deref()).1.as_deref(),
-            ) {
-                Some(out) => format!("({out} ? negative_infinity() : {lp})"),
-                None => lp,
-            },
-        )
+        let strict = !law.discrete && self.strict_positive_truncation(m);
+        let (lo, hi) = law.within(lo.as_deref(), hi.as_deref());
+        let outside = Self::outside_test(
+            &point,
+            false,
+            lo.as_deref().filter(|&lo| !(strict && lo == "0")),
+            hi.as_deref(),
+        );
+        let outside = if strict {
+            Some(match outside {
+                Some(out) => format!("{point} <= 0 || {out}"),
+                None => format!("{point} <= 0"),
+            })
+        } else {
+            outside
+        };
+        Ok(match outside {
+            Some(out) => format!("({out} ? negative_infinity() : {lp})"),
+            None => lp,
+        })
     }
 
     /// A parameter declared by the sets a record-level `truncate` gives it:
@@ -2606,7 +2764,7 @@ impl<'m> Emitter<'m> {
         hints: &[Option<NodeId>],
     ) -> Result<StanType> {
         let mut t = self.declare_ty(ty, None, true, f.node, stan, hints)?;
-        let (mut ordered, mut positive) = (false, false);
+        let (mut ordered, mut positive, mut zerosum) = (false, false, false);
         let mut lowers: Vec<String> = Vec::new();
         let mut uppers: Vec<String> = Vec::new();
         for &s in &f.sets {
@@ -2616,6 +2774,7 @@ impl<'m> Emitter<'m> {
             }
             match (self.head(e), self.m.node(e)) {
                 (Some("ordered"), _) => ordered = true,
+                (Some("zerosum"), _) => zerosum = true,
                 (Some("interval"), _) => {
                     let (lo, hi) = self.interval(e)?;
                     lowers.extend(lo);
@@ -2635,6 +2794,17 @@ impl<'m> Emitter<'m> {
         }
         lowers.dedup();
         uppers.dedup();
+        if zerosum {
+            if ordered || positive || !lowers.is_empty() || !uppers.is_empty() {
+                return Err(Refusal::not_yet(
+                    Some(f.node),
+                    "a zero-sum parameter with additional restrictions",
+                ));
+            }
+            t.base = "sum_to_zero_vector";
+            t.bounds = Default::default();
+            return Ok(t);
+        }
         if ordered {
             // Stan has no bounded ordered type.
             if !lowers.is_empty() || !uppers.is_empty() {
@@ -2766,10 +2936,13 @@ impl<'m> Emitter<'m> {
                             .or_else(|| b.named.first().map(|n| n.value))
                     });
                 match set {
-                    Some(set) => match self.ordered_iid(m, c.args[0], set)? {
-                        Some(law) => Ok(law),
-                        None => Err(Refusal::not_yet(Some(m), "the law `tilt` in this form")),
-                    },
+                    Some(set) => {
+                        if let Some(law) = self.ordered_iid(m, c.args[0], set)? {
+                            return Ok(law);
+                        }
+                        self.zerosum_normal(c.args[0], set)?
+                            .ok_or_else(|| Refusal::not_yet(Some(m), "the law `tilt` in this form"))
+                    }
                     None => Err(Refusal::not_yet(Some(m), "the law `tilt` in this form")),
                 }
             }
@@ -3262,6 +3435,39 @@ impl<'m> Emitter<'m> {
         Ok(Some(law))
     }
 
+    /// On the chart x = (u, -sum(u)), the quadratic form is I + 11',
+    /// whose determinant is K. The ambient IID Normal density integrates to
+    /// 1 / (sigma * sqrt(2*pi*K)) in these K-1 coordinate dimensions.
+    fn zerosum_normal(&mut self, measure: NodeId, set: NodeId) -> Result<Option<Law>> {
+        let (iid, set) = (self.resolve(measure), self.resolve(set));
+        if self.head(iid) != Some("iid") || self.head(set) != Some("zerosum") {
+            return Ok(None);
+        }
+        let ic = self.call(iid).unwrap();
+        let (d, k) = (self.resolve(ic.args[0]), ic.args[1]);
+        let k_set = self.call(set).unwrap().args[0];
+        let (Some(kl), Some(ks)) = (self.lin_int(k), self.lin_int(k_set)) else {
+            return Ok(None);
+        };
+        if kl != ks || self.head(d) != Some("Normal") {
+            return Ok(None);
+        }
+        let args = self.law_args("Normal", d)?;
+        if self.literal_number(args[0]) != Some(0.0)
+            || !self.shape(args[1]).is_some_and(|s| s.rank == 0)
+        {
+            return Ok(None);
+        }
+        let mut law = self.law(d, false)?;
+        let sigma = self.real(args[1])?.s;
+        let n = self.real(k)?.s;
+        law.extra.push(format!(
+            "target += log({sigma}) + 0.5 * log(2 * pi() * {n});"
+        ));
+        law.declared = true;
+        Ok(Some(law))
+    }
+
     /// `ordered(K)`, `posreals`, `nonnegreals` or `cartpow` of a positive set:
     /// a set the parameter's declared type carries (see `declare_from_sets`).
     fn declarable_set(&self, s: NodeId) -> bool {
@@ -3273,8 +3479,8 @@ impl<'m> Emitter<'m> {
             || matches!(self.m.node(e), Node::Const(c) if matches!(self.name(*c), "posreals" | "nonnegreals"))
     }
 
-    /// The sets a prior law's truncation chain restricts its variate to, when
-    /// one is `ordered`: they declare the parameter.
+    /// The sets that declare the parameter: a chain containing `ordered`, or
+    /// the `zerosum` base of a tilt.
     pub(super) fn law_sets(&self, law: NodeId) -> Vec<NodeId> {
         let mut sets = Vec::new();
         let mut m = self.resolve(law);
@@ -3297,10 +3503,10 @@ impl<'m> Emitter<'m> {
                 _ => break,
             }
         }
-        let ordered = sets
+        let declared = sets
             .iter()
-            .any(|&s| self.head(self.resolve(s)) == Some("ordered"));
-        if ordered { sets } else { vec![] }
+            .any(|&s| matches!(self.head(self.resolve(s)), Some("ordered" | "zerosum")));
+        if declared { sets } else { vec![] }
     }
 
     /// A positional `joint` of scalar laws over a vector variate (§06
@@ -3398,9 +3604,31 @@ impl<'m> Emitter<'m> {
 
     fn truncated(&mut self, t: NodeId) -> Result<Law> {
         let c = self.call(t).unwrap();
-        let (inner, set) = (c.args[0], self.resolve(c.args[1]));
-        let mut law = self.law(inner, false)?;
-        if law.multivariate {
+        let (inner, mut set) = (c.args[0], self.resolve(c.args[1]));
+        if self.head(set) == Some("cartpow")
+            && !matches!(self.ty(inner), Some(Type::Measure { domain, .. })
+                if matches!(domain.as_ref(), Type::Array { shape, elem }
+                    if shape.len() == 1 && matches!(elem.as_ref(), Type::Scalar(_))))
+        {
+            return Err(Refusal::not_yet(
+                Some(t),
+                "a Cartesian truncation beyond a scalar vector",
+            ));
+        }
+        while self.head(set) == Some("cartpow") {
+            set = self.resolve(self.call(set).unwrap().args[0]);
+        }
+        let inner = self.resolve(inner);
+        let inner = if self.head(inner) == Some("iid") {
+            self.call(inner).unwrap().args[0]
+        } else {
+            inner
+        };
+        let previous = std::mem::replace(&mut self.needs_cdf, true);
+        let law = self.law_any(inner);
+        self.needs_cdf = previous;
+        let mut law = law?;
+        if law.multivariate || law.declared {
             return Err(Refusal::not_yet(Some(t), "truncate of a multivariate law"));
         }
         if !law.lcdf {
@@ -4066,6 +4294,9 @@ impl<'m> Emitter<'m> {
     /// integer-typed (integers by type, not value).
     pub(super) fn integer_ends(&self, s: NodeId) -> bool {
         let s = self.resolve(s);
+        if self.head(s) == Some("cartpow") {
+            return self.integer_ends(self.call(s).unwrap().args[0]);
+        }
         if self.head(s) != Some("interval") {
             return true;
         }
@@ -4091,6 +4322,11 @@ impl<'m> Emitter<'m> {
                 "reals" => Ok((None, None)),
                 other => Err(Refusal::not_yet(Some(s), format!("the set `{other}`"))),
             },
+            // A Cartesian power restricts every scalar component to the same
+            // interval; multivariate truncation is refused by `truncated`.
+            _ if self.head(s) == Some("cartpow") => {
+                self.interval(self.resolve(self.call(s).unwrap().args[0]))
+            }
             _ if self.head(s) == Some("interval") => {
                 let c = self.call(s).unwrap();
                 let mut ends = Vec::new();
@@ -4153,8 +4389,12 @@ impl<'m> Emitter<'m> {
             let pat = pattern::parse(&row.pattern);
             let mut binds = HashMap::new();
             if self.match_call(&pat, args, &mut binds) {
-                found = Some((row, pat, binds));
-                break;
+                if !self.needs_cdf || row.lcdf {
+                    found = Some((row, pat, binds));
+                    break;
+                }
+                // Keep the usual diagnostic if no matching row has a CDF.
+                found.get_or_insert((row, pat, binds));
             }
         }
         let Some((row, pat, binds)) = found else {
@@ -4163,7 +4403,97 @@ impl<'m> Emitter<'m> {
                 format!("the law `{name}` in this form"),
             ));
         };
-        self.law_from_row(m, name, row, pat, binds, broadcast)
+        let mut law = self.law_from_row(m, name, row, pat, binds, broadcast)?;
+        if module.is_none()
+            && let Some(arguments) = self.written_regression_arguments(name, args, broadcast)
+        {
+            let params = arguments
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>();
+            let binds = arguments
+                .into_iter()
+                .map(|(name, node)| (name, pattern::Bound::Node(node)))
+                .collect();
+            law.validation = self.regression_validation(&params, &binds, &HashMap::new())?;
+        }
+        Ok(law)
+    }
+
+    /// The exact §09 identities, even when extraction keeps the written law.
+    /// Other scalar probability/rate expressions keep their own domains.
+    fn written_regression_arguments(
+        &self,
+        name: &str,
+        args: &[NodeId],
+        broadcast: bool,
+    ) -> Option<Vec<(String, NodeId)>> {
+        if !broadcast {
+            return None;
+        }
+        let (eta, sigma) = match (name, args) {
+            ("Normal", &[eta, sigma]) if self.shape(sigma)?.rank == 0 => (eta, Some(sigma)),
+            ("Bernoulli", &[p]) => {
+                let ("invlogit", _, eta) = self.elementwise_link(p)? else {
+                    return None;
+                };
+                (eta, None)
+            }
+            ("Poisson", &[rate]) => {
+                let ("exp", _, eta) = self.elementwise_link(rate)? else {
+                    return None;
+                };
+                (eta, None)
+            }
+            _ => return None,
+        };
+        let product = |node: NodeId| {
+            let node = self.resolve(node);
+            let [x, beta] = self.call(node)?.args[..] else {
+                return None;
+            };
+            (self.head(node) == Some("mul")
+                && self.shape(x)?.rank == 2
+                && self.shape(beta)?.rank == 1)
+                .then_some((x, beta))
+        };
+        let (alpha, x, beta) = if let Some((x, beta)) = product(eta) {
+            (None, x, beta)
+        } else {
+            let eta = self.resolve(eta);
+            let call = self.call(eta)?;
+            let terms = if self.head(eta) == Some("add") {
+                call.args.as_ref()
+            } else if self.head(eta) == Some("broadcast")
+                && matches!(self.m.node(*call.args.first()?), Node::Const(f) if self.name(*f) == "add")
+            {
+                &call.args[1..]
+            } else {
+                return None;
+            };
+            let [a, b] = terms else {
+                return None;
+            };
+            if let Some((x, beta)) = product(*b)
+                && self.shape(*a)?.rank == 0
+            {
+                (Some(*a), x, beta)
+            } else if let Some((x, beta)) = product(*a)
+                && self.shape(*b)?.rank == 0
+            {
+                (Some(*b), x, beta)
+            } else {
+                return None;
+            }
+        };
+        let mut arguments = vec![("x".into(), x), ("beta".into(), beta)];
+        if let Some(alpha) = alpha {
+            arguments.push(("alpha".into(), alpha));
+        }
+        if let Some(sigma) = sigma {
+            arguments.push(("sigma".into(), sigma));
+        }
+        Some(arguments)
     }
 
     /// Stan's GLM functions read the design matrix as data. A regression law
@@ -4190,6 +4520,13 @@ impl<'m> Emitter<'m> {
         if self.m.phase_of(self.resolve(x)) == Some(Phase::Fixed) {
             return Ok(None);
         }
+        let params = flatppl_infer::distribution_param_names(member).unwrap_or_default();
+        let binds = params
+            .iter()
+            .zip(args)
+            .map(|(name, &node)| (name.clone(), pattern::Bound::Node(node)))
+            .collect();
+        let validation = self.regression_validation(&params, &binds, &HashMap::new())?;
         let Some(row) = tables::law_rows_by_head(law, None)
             .into_iter()
             .find(|row| row.id == id)
@@ -4219,7 +4556,74 @@ impl<'m> Emitter<'m> {
             binds.insert("a".to_string(), pattern::Bound::Expr(eta));
         }
         let pat = pattern::parse(&row.pattern);
-        self.law_from_row(m, law, row, pat, binds, true).map(Some)
+        let mut law = self.law_from_row(m, law, row, pat, binds, true)?;
+        law.validation = validation;
+        Ok(Some(law))
+    }
+
+    /// §09 requires finite regression operands even when no observations, or
+    /// a perfectly classified infinite logit, would bypass Stan Math's checks.
+    fn regression_validation(
+        &mut self,
+        params: &[String],
+        binds: &HashMap<String, pattern::Bound>,
+        per: &HashMap<String, bool>,
+    ) -> Result<Option<(String, String)>> {
+        let mut whole = Vec::new();
+        let mut each = Vec::new();
+        for name in params {
+            let Some(bound) = binds.get(name) else {
+                continue;
+            };
+            match bound {
+                pattern::Bound::Node(node)
+                    if self.shape(*node).is_some_and(|s| s.int)
+                        || self.literal_number(*node).is_some_and(f64::is_finite) =>
+                {
+                    continue;
+                }
+                pattern::Bound::Lit(value) if value.parse::<f64>().is_ok_and(f64::is_finite) => {
+                    continue;
+                }
+                _ => {}
+            }
+            self.add_functions(REGRESSION_FINITE);
+            let validator = format!("flatppl_regression_check_{name}");
+            self.add_functions(&format!(
+                "int {validator}(int finite) {{\n  if (!finite) reject(\"FlatPPL regression argument {name} must be finite\");\n  return 1;\n}}"
+            ));
+            let template = format!("flatppl_regression_finite({{{name}}})");
+            let is_per = |v: &str| per.get(v).copied().unwrap_or(false);
+            let check = self.fill(&template, binds, &is_per, None)?;
+            let value = self.fill(&format!("{{{name}}}"), binds, &is_per, None)?;
+            let fixed = self.is_data(&value)
+                || matches!(bound, pattern::Bound::Node(node)
+                    if self.m.phase_of(self.resolve(*node)) == Some(Phase::Fixed));
+            if self.fctx.is_none() && fixed {
+                let suffix = format!("= {check};");
+                let local =
+                    if let Some(line) = self.tdata.iter().find(|line| line.ends_with(&suffix)) {
+                        line.strip_prefix("int ")
+                            .unwrap()
+                            .split_whitespace()
+                            .next()
+                            .unwrap()
+                            .to_string()
+                    } else {
+                        let local = self.fresh(&format!("regression_{name}_finite"));
+                        self.tdata.push(format!("int {local} {suffix}"));
+                        local
+                    };
+                let checked = format!("{validator}({local})");
+                whole.push(checked.clone());
+                each.push(checked);
+            } else {
+                whole.push(format!("{validator}({check})"));
+                let indexed = self.fill(&template, binds, &is_per, Some(LOOP))?;
+                each.push(format!("{validator}({indexed})"));
+            }
+        }
+        Ok((!whole.is_empty()).then(|| (whole.join(" && "), each.join(" && "))))
     }
 
     /// A law called with one record argument, its fields as the keyword
@@ -4401,7 +4805,7 @@ impl<'m> Emitter<'m> {
         }
         let mut per: HashMap<String, bool> = HashMap::new();
         for (v, b) in &binds {
-            if let pattern::Bound::Node(n) = b {
+            if let pattern::Bound::Node(n) | pattern::Bound::Indexed { result: n, .. } = b {
                 let rank = self.shape(*n).map(|s| s.rank).unwrap_or(0);
                 per.insert(
                     v.clone(),
@@ -4409,6 +4813,11 @@ impl<'m> Emitter<'m> {
                 );
             }
         }
+        let validation = if row.module.as_deref() == Some("regression 0.1") {
+            self.regression_validation(&row.params, &binds, &per)?
+        } else {
+            None
+        };
         // A real container argument (`real_container_args`) takes an integer
         // array as `to_vector(…)` or `to_matrix(…)`, by its declared rank; a
         // real one prints as it is, and is not printed here, so its data
@@ -4456,7 +4865,9 @@ impl<'m> Emitter<'m> {
             {
                 1
             }
-            pattern::Bound::Node(n) => me.shape(*n).map(|s| s.rank).unwrap_or(0),
+            pattern::Bound::Node(n) | pattern::Bound::Indexed { result: n, .. } => {
+                me.shape(*n).map(|s| s.rank).unwrap_or(0)
+            }
             _ => 0,
         };
         let whole_scalar = binds.values().all(|b| rank_of(self, b) == 0);
@@ -4514,6 +4925,7 @@ impl<'m> Emitter<'m> {
             discrete: row.suffix == "lpmf",
             support: None,
             guard,
+            validation,
             bounds: variate_bounds(&row.variate),
             tail: row.tail.clone(),
             floor_arg: (!row.floor.is_empty())

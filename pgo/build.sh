@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds a PGO release `flatppl` for one target and checks it against a plain
-# release build of the same tree. Usage: pgo/build.sh <target-triple>
+# release build of the same tree. Usage: pgo/build.sh <target-triple> [--check-cases]
 # The plain binary lands in target/, the PGO binary in target-pgo/use/.
 set -euo pipefail
 target=${1:?target triple}
@@ -23,12 +23,15 @@ build() { # <target-dir> <rustflags>
 }
 # Runs every case of a manifest once. Outputs go to $work/out/<case>.
 run_cases() { # <manifest> <binary>
-    local name rest args
+    local name rest args index
     rm -rf "$work/out"
     while read -r name rest; do
         [[ -z $name || $name == \#* ]] && continue
         mkdir -p "$work/out/$name"
-        read -ra args <<< "${rest//\{out\}/$work/out/$name}"
+        read -ra args <<< "$rest"
+        for index in "${!args[@]}"; do
+            args[index]=${args[index]//\{out\}/"$work/out/$name"}
+        done
         if ! (cd "$repo/pgo" && "$2" "${args[@]}") \
             > "$work/out/$name/stdout" 2> "$work/out/$name/stderr"; then
             echo "case $name failed with $2:" >&2
@@ -39,6 +42,19 @@ run_cases() { # <manifest> <binary>
 }
 
 cd "$repo"
+plain=$repo/target/$target/release/$exe
+if (( $# > 1 )); then
+    if [[ $# != 2 || $2 != --check-cases ]]; then
+        echo 'usage: pgo/build.sh <target-triple> [--check-cases]' >&2
+        exit 2
+    fi
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    run_cases train.cases "$plain"
+    run_cases holdout.cases "$plain"
+    exit 0
+fi
+
 # A reused use-phase target dir would keep dependencies built with an old profile.
 rm -rf "$work"
 mkdir -p "$work"
@@ -48,7 +64,6 @@ report "PGO \`$target\`: $(rustc -V), $("$profdata" --version | grep -i 'llvm ve
 
 SECONDS=0
 build target ""
-plain=$repo/target/$target/release/$exe
 report "Plain build: ${SECONDS} s"
 
 # Rust-only instrumentation: cc 1.11 does not forward -Cprofile-* to the C

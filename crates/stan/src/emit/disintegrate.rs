@@ -8,18 +8,24 @@
 //! selector form of §06 "Measure restriction", `restrict(J, x)` is
 //! `bayesupdate(likelihoodof(kernel, x), marginal)` with the split along the
 //! fields of x, so both reach the same split.
+//! If the fields fixed by `restrict` contain all their ancestors, complement
+//! disintegration instead gives the remaining laws weighted by the fixed
+//! fields' joint density.
 
 use super::Emitter;
 use crate::refuse::{Refusal, RefusalKind, Result};
 use flatppl_core::{Dim, Module, Node, NodeId, Scalar, Symbol, Type};
 use std::collections::HashSet;
 
-/// A record joint split along observed leaves.
+/// A record joint split along observed leaves or fixed ancestors.
 pub(super) struct Split {
     /// The selected fields with their values: the kernel's variates.
     pub selected: Vec<(Symbol, NodeId)>,
     /// The other fields: the marginal's variates, the kernel's inputs.
     pub complement: Vec<(Symbol, NodeId)>,
+    /// `restrict` fixes an ancestral set; the complement is the conditional
+    /// kernel and the selected fields supply its constant density weight.
+    pub ancestors: bool,
 }
 
 impl<'m> Emitter<'m> {
@@ -196,8 +202,8 @@ impl<'m> Emitter<'m> {
         }
     }
 
-    /// The strict leaf test: each field is its own draw, every draw a field's
-    /// law reads is a field, and no other field's law reads a selected one.
+    /// Every field is its own draw and every draw its law reads is a field.
+    /// Selected fields are leaves, or an ancestral set fixed by `restrict`.
     fn split_record(&self, at: NodeId, rec: NodeId, names: &[String], op: &str) -> Result<Split> {
         let picked = |f: Symbol| names.iter().any(|n| n == self.name(f));
         let fields: Vec<(Symbol, NodeId)> = self
@@ -251,8 +257,16 @@ impl<'m> Emitter<'m> {
             }
         }
         let selected: HashSet<Symbol> = draws.iter().filter(|d| picked(d.0)).map(|d| d.1).collect();
+        let ancestors = op == "restrict"
+            && draws
+                .iter()
+                .filter(|d| picked(d.0))
+                .all(|d| d.2.is_subset(&selected));
         for (f, _, read) in draws.iter().filter(|d| !picked(d.0)) {
             if read.iter().any(|d| selected.contains(d)) {
+                if ancestors {
+                    continue;
+                }
                 let text = if op == "restrict" {
                     format!(
                         "a `restrict` to fields that the field `{}` depends on (the complement form)",
@@ -267,10 +281,33 @@ impl<'m> Emitter<'m> {
                 return Err(Refusal::not_yet(Some(at), text));
             }
         }
-        let (selected, complement) = fields.into_iter().partition(|(f, _)| picked(*f));
+        let (mut selected, complement): (Vec<_>, Vec<_>) =
+            fields.into_iter().partition(|(f, _)| picked(*f));
+        if ancestors {
+            let mut ordered = Vec::new();
+            let mut bound = HashSet::new();
+            while !selected.is_empty() {
+                let i = selected
+                    .iter()
+                    .position(|(f, _)| {
+                        draws
+                            .iter()
+                            .find(|d| d.0 == *f)
+                            .unwrap()
+                            .2
+                            .is_subset(&bound)
+                    })
+                    .ok_or_else(|| Refusal::not_yet(Some(at), "cyclic conditioned fields"))?;
+                let field = selected.remove(i);
+                bound.insert(draws.iter().find(|d| d.0 == field.0).unwrap().1);
+                ordered.push(field);
+            }
+            selected = ordered;
+        }
         Ok(Split {
             selected,
             complement,
+            ancestors,
         })
     }
 

@@ -126,7 +126,14 @@ enum Command {
         /// with `flatppl prepare`.
         input: PathBuf,
         /// Output file (`.flatppl`, `.flatpir`, `.flatpir.json`, `.html`, `.md`, `.markdown`, `.tex`, `.typ`)
-        output: PathBuf,
+        #[arg(required_unless_present = "check")]
+        output: Option<PathBuf>,
+        /// HS3 input only. Report HS3 specification violations and exit without writing output.
+        #[arg(long)]
+        check: bool,
+        /// HS3 input only. Require explicit selection of domains and constant parameter points.
+        #[arg(long)]
+        hs3_strict: bool,
         /// FlatPPL output syntax level (ignored for FlatPIR output):
         /// `full` re-applies all syntactic sugar (operators, indexing,
         /// lambdas, `:=`); `minimal` emits the lowered function-call form.
@@ -548,6 +555,14 @@ struct PyhfArgs {
     auxiliary: ObservationsArg,
 }
 
+#[cfg(feature = "convert")]
+struct ConvertInput<'a> {
+    pyhf: PyhfArgs,
+    data: Option<&'a Path>,
+    check: bool,
+    hs3_strict: bool,
+}
+
 /// Resolve `--from auto` against the input filename: `*.hs3.json` / `*.pyhf.json`
 /// select the HS3 / pyhf importers (mirroring the `*.flatpir.json` convention);
 /// any other name stays `Auto` (extension-inferred). An explicit `--from`
@@ -582,6 +597,8 @@ fn main() -> ExitCode {
         Command::Convert {
             input,
             output,
+            check,
+            hs3_strict,
             syntax,
             from,
             measurement,
@@ -591,15 +608,19 @@ fn main() -> ExitCode {
             no_header,
         } => convert(
             &input,
-            &output,
+            output.as_deref(),
             syntax.into(),
             from,
-            &PyhfArgs {
-                measurement,
-                observations,
-                auxiliary,
+            &ConvertInput {
+                pyhf: PyhfArgs {
+                    measurement,
+                    observations,
+                    auxiliary,
+                },
+                data: data.as_deref(),
+                check,
+                hs3_strict,
             },
-            data.as_deref(),
             no_header,
         ),
         #[cfg(feature = "infer")]
@@ -725,6 +746,10 @@ fn main() -> ExitCode {
                     flatppl_stablehlo::Dtype::F32
                 },
                 restrict_enzyme_compatible,
+                #[cfg(feature = "autodiff")]
+                source_derivative: !ad_wrt.is_empty(),
+                #[cfg(not(feature = "autodiff"))]
+                source_derivative: false,
                 check_parameters,
                 sufficient_statistics,
                 integration: numerical_integrals.then_some(flatppl_stablehlo::IntegrationOptions {
@@ -788,43 +813,36 @@ fn main() -> ExitCode {
     report(result)
 }
 
-/// Print a note when an HS3/pyhf document carried an `analyses` block: it is
-/// not imported by `convert` (inference configuration is out of scope), and the
-/// user should know part of the document was skipped.
-///
-// NOTE (L3): this re-parses `source` to inspect a single top-level key, after
-// `read_hs3`/`read_pyhf` already parsed it. The clean fix is for the importer
-// to surface an analyses-present flag from its existing parse (in `convert.rs`);
-// that's a cross-crate change outside this CLI's scope, so the extra parse is
-// left in place (Low severity, accepted by review). The cheaper `&Value`
-// alternative would require adding a `serde_json` dependency to this crate's
-// `Cargo.toml`, which is likewise out of scope here.
+/// Legacy HS3 and pyhf do not import an analyses block.
 #[cfg(all(feature = "hs3", feature = "convert"))]
-fn note_dropped_analyses(source: &str) {
-    if flatppl_hs3::document_has_analyses(source) {
-        eprintln!(
-            "flatppl: note: the input's `analyses` block was not imported \
+fn note_dropped_analyses() {
+    eprintln!(
+        "flatppl: note: the input's `analyses` block was not imported \
              (inference configuration is out of scope for `convert`)"
-        );
-    }
+    );
 }
 
 #[cfg(feature = "convert")]
 fn convert(
     input: &Path,
-    output: &Path,
+    output: Option<&Path>,
     syntax: flatppl_syntax::Syntax,
     from_format: FromFormat,
-    pyhf: &PyhfArgs,
-    data: Option<&Path>,
+    options: &ConvertInput<'_>,
     no_header: bool,
 ) -> Result<(), Failure> {
-    let to = Format::from_path(output)?;
+    let pyhf = &options.pyhf;
+    let data = options.data;
     let resolver = CliResolver::cache_only();
     let mut in_loc = Location::Local(input.to_path_buf());
     // `--from auto` keys off the input name: `*.hs3.json` / `*.pyhf.json` select
     // the importers; an explicit `--from` overrides.
     let from_format = resolve_from_format(from_format, input);
+    if (options.check || options.hs3_strict) && from_format != FromFormat::Hs3 {
+        return Err(Failure::Plain(
+            "`--check` and `--hs3-strict` apply to HS3 input only".into(),
+        ));
+    }
     if from_format != FromFormat::Pyhf
         && (pyhf.measurement.is_some()
             || pyhf.observations != ObservationsArg::Bound
@@ -839,6 +857,22 @@ fn convert(
             "`--data` applies to formula input only".into(),
         ));
     }
+
+    if options.check {
+        #[cfg(feature = "hs3")]
+        {
+            let source = flatppl_cli::read_regular_utf8(input)
+                .map_err(|e| format!("reading `{}`: {e}", flatppl_cli::terminal_path(input)))?;
+            flatppl_hs3::check_hs3(&source).map_err(|e| Failure::Plain(format!("hs3: {e}")))?;
+            eprintln!("HS3 check passed");
+            return Ok(());
+        }
+        #[cfg(not(feature = "hs3"))]
+        return Err(Failure::Plain("HS3 import requires the hs3 feature".into()));
+    }
+    let output =
+        output.ok_or_else(|| Failure::Plain("conversion requires an output path".into()))?;
+    let to = Format::from_path(output)?;
 
     #[cfg(feature = "formula")]
     let mut formula_sidecars = None;
@@ -895,29 +929,41 @@ fn convert(
         FromFormat::Hs3 => {
             let source = flatppl_cli::read_regular_utf8(input)
                 .map_err(|e| format!("reading `{}`: {e}", flatppl_cli::terminal_path(input)))?;
-            let module =
-                flatppl_hs3::read_hs3(&source).map_err(|e| Failure::Plain(format!("hs3: {e}")))?;
-            note_dropped_analyses(&source);
-            module
+            let mode = if options.hs3_strict {
+                flatppl_hs3::Hs3Mode::Strict
+            } else {
+                flatppl_hs3::Hs3Mode::RootCompatible
+            };
+            let converted = flatppl_hs3::read_hs3_with(&source, mode)
+                .map_err(|e| Failure::Plain(format!("hs3: {e}")))?;
+            for warning in converted.warnings {
+                eprintln!("flatppl: warning: {warning}");
+            }
+            if converted.legacy_analyses {
+                note_dropped_analyses();
+            }
+            converted.module
         }
         #[cfg(feature = "hs3")]
         FromFormat::Pyhf => {
             let source = flatppl_cli::read_regular_utf8(input)
                 .map_err(|e| format!("reading `{}`: {e}", flatppl_cli::terminal_path(input)))?;
-            let options = flatppl_hs3::PyhfOptions {
+            let options = flatppl_pyhf::PyhfOptions {
                 measurement: pyhf.measurement.clone(),
                 observations: match pyhf.observations {
-                    ObservationsArg::Bound => flatppl_hs3::Observations::Bound,
-                    ObservationsArg::External => flatppl_hs3::Observations::External,
+                    ObservationsArg::Bound => flatppl_pyhf::Observations::Bound,
+                    ObservationsArg::External => flatppl_pyhf::Observations::External,
                 },
                 auxiliary: match pyhf.auxiliary {
-                    ObservationsArg::Bound => flatppl_hs3::Auxiliary::Bound,
-                    ObservationsArg::External => flatppl_hs3::Auxiliary::External,
+                    ObservationsArg::Bound => flatppl_pyhf::Auxiliary::Bound,
+                    ObservationsArg::External => flatppl_pyhf::Auxiliary::External,
                 },
             };
-            let module = flatppl_hs3::read_pyhf_with(&source, &options)
+            let module = flatppl_pyhf::read_pyhf_with(&source, &options)
                 .map_err(|e| Failure::Plain(format!("pyhf: {e}")))?;
-            note_dropped_analyses(&source);
+            if flatppl_hs3::document_has_analyses(&source) {
+                note_dropped_analyses();
+            }
             module
         }
         // HS3/pyhf were selected (via `--from` or a `*.hs3.json` / `*.pyhf.json`
@@ -1417,6 +1463,56 @@ fn load_and_infer(
     Ok((module, bundle, source))
 }
 
+#[cfg(any(feature = "determinize", feature = "stablehlo"))]
+fn lower_expression_requests<'a>(
+    module: &'a flatppl_core::Module,
+    bundle: &flatppl_infer::ModuleBundle,
+    roots: Option<&[flatppl_core::Symbol]>,
+    options: &flatppl_determinizer::LoweringOptions<'_>,
+    rules: &RulePolicy,
+) -> Result<std::borrow::Cow<'a, flatppl_core::Module>, Failure> {
+    if !flatppl_autodiff::has_graph_requests(module)
+        && !bundle.modules().any(flatppl_autodiff::has_graph_requests)
+    {
+        return Ok(std::borrow::Cow::Borrowed(module));
+    }
+    let abi_roots: Vec<_> = if roots.is_none()
+        && module
+            .public_bindings()
+            .any(|(_, b)| module.resolve(b.name) == "outputs")
+    {
+        module
+            .public_bindings()
+            .filter(|(_, b)| {
+                matches!(
+                    module.resolve(b.name),
+                    "inputs" | "outputs" | "flatppl_compat"
+                )
+            })
+            .map(|(_, b)| b.name)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let roots = roots.or_else(|| (!abi_roots.is_empty()).then_some(abi_roots.as_slice()));
+    let prepared =
+        flatppl_determinizer::prepare_graph_requests(module, bundle, roots, options, rules)
+            .map_err(|error| Failure::Refuse(error.reason))?;
+    flatppl_autodiff::lower_graph_requests(&prepared)
+        .map(std::borrow::Cow::Owned)
+        .map_err(|error| ad_failure(&prepared, error))
+}
+
+#[cfg(any(feature = "determinize", feature = "stablehlo"))]
+fn ad_failure(module: &flatppl_core::Module, error: flatppl_autodiff::Error) -> Failure {
+    let site = error
+        .node
+        .and_then(|node| enclosing_binding(module, node))
+        .map(|name| format!(" in `{name}`"))
+        .unwrap_or_default();
+    Failure::Refuse(format!("autodiff: refuse{site}: {error}"))
+}
+
 /// Render a determiniser refusal so the reader can find it in their own model: the
 /// construct as the source spells it, the binding it sits in, and a `file:line:col`.
 ///
@@ -1539,8 +1635,11 @@ fn determinize_cmd(
     };
     let lowering = flatppl_determinizer::LoweringOptions {
         disable_sufficient_statistics: !sufficient_statistics || preparation.is_some(),
+        // Preparation reduces the likelihood below, and the stage follows it.
+        disable_lowered_stage: preparation.is_some(),
         ..Default::default()
     };
+    let module = lower_expression_requests(&module, &bundle, roots, &lowering, rules)?;
     let mut report = flatppl_determinizer::ReductionReport::default();
     let lowered = if explain_reductions && preparation.is_none() {
         flatppl_determinizer::determinize_with_options_report_and_rules(
@@ -1586,7 +1685,12 @@ fn determinize_cmd(
         };
         fs::write(path, rendered)
             .map_err(|e| Failure::Plain(format!("writing preparation: {e}")))?;
-        lowered = prepared.score;
+        let stage = flatppl_determinizer::LoweringOptions {
+            disable_lowered_stage: false,
+            ..lowering
+        };
+        lowered = flatppl_determinizer::lowered_stage(&prepared.score, &stage, rules)
+            .unwrap_or(prepared.score);
     } else if sufficient_statistics {
         if explain_reductions {
             let mut report = flatppl_determinizer::ReductionReport::default();
@@ -1630,6 +1734,8 @@ fn autodiff_cmd(
     } else {
         Default::default()
     };
+    let surface =
+        lower_expression_requests(&surface, &bundle, None, &options, &RulePolicy::default())?;
     let mut lowered = flatppl_autodiff::determinize_query_with_options(&surface, &bundle, &options)
         .map_err(|e| Failure::Refuse(refuse_message(input, &source, &surface, &e)))?;
     load_fixed_data(&mut lowered, &resolver, input, &source, &surface)?;
@@ -1695,14 +1801,7 @@ fn differentiate(
         AdMode::Jvp => flatppl_autodiff::jvp_with_options,
         AdMode::Vjp => flatppl_autodiff::vjp_with_options,
     };
-    transform(module, &wrt, options).map_err(|error| {
-        let site = error
-            .node
-            .and_then(|node| enclosing_binding(module, node))
-            .map(|name| format!(" in `{name}`"))
-            .unwrap_or_default();
-        Failure::Refuse(format!("autodiff: refuse{site}: {error}"))
-    })
+    transform(module, &wrt, options).map_err(|error| ad_failure(module, error))
 }
 
 /// `flatppl stablehlo <in.flatppl> [--mode logdensity|sample] [-o out]` —
@@ -1783,6 +1882,7 @@ fn stablehlo_cmd(
             || preparation.is_some(),
         ..opts.lowering_options()
     };
+    let module = lower_expression_requests(&module, &bundle, roots.as_deref(), &lowering, rules)?;
     let mut report = flatppl_determinizer::ReductionReport::default();
     let lowered = if explain_reductions && preparation.is_none() {
         flatppl_determinizer::determinize_with_options_report_and_rules(
@@ -1906,6 +2006,14 @@ fn stan_cmd(
     if let Some(path) = data {
         if !program.deferred_data.is_empty() {
             let mut loaded = module.clone();
+            // Data completion needs only the sources the emitted target reads.
+            // Keep imports and unrelated targets out of the loader's inference.
+            let roots: Vec<_> = program
+                .deferred_data
+                .iter()
+                .map(|data| loaded.intern(&data.binding))
+                .collect();
+            flatppl_core::graph::retain_reachable(&mut loaded, &roots);
             load_fixed_data(&mut loaded, &resolver, input, &source, &module)?;
             flatppl_stan::complete_data(&mut program, &loaded).map_err(refuse)?;
         }

@@ -1,7 +1,9 @@
 //! Exact shared simplex-probability integrals with native support checks.
 
 use super::{LogDensity, MarginalForm, RefuseError, build_constructor, real};
-use crate::density::{build_call, build_record};
+use crate::density::build_record;
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
 use flatppl_core::{Module, Node, NodeId, Scalar, Symbol};
 use flatppl_model_analysis::record_marginals::match_dirichlet_observation;
 
@@ -10,12 +12,12 @@ fn map(m: &mut Module, name: &str, args: &[NodeId]) -> NodeId {
     let head = m.alloc(Node::Const(head));
     let mut all = vec![head];
     all.extend_from_slice(args);
-    build_call(m, "broadcast", &all)
+    graph::call(m, BuiltinId::Broadcast, &all)
 }
 
 fn filled(m: &mut Module, value: f64, size: NodeId) -> NodeId {
     let value = real(m, value);
-    build_call(m, "fill", &[value, size])
+    graph::call(m, BuiltinId::Fill, &[value, size])
 }
 
 fn valid_shapes(m: &mut Module, alpha: NodeId) -> NodeId {
@@ -23,7 +25,7 @@ fn valid_shapes(m: &mut Module, alpha: NodeId) -> NodeId {
     let positive = map(m, "gt", &[alpha, zero]);
     let finite = map(m, "isfinite", &[alpha]);
     let valid = map(m, "land", &[positive, finite]);
-    build_call(m, "lall", &[valid])
+    graph::call(m, BuiltinId::Lall, &[valid])
 }
 
 pub(super) fn marginal(
@@ -46,13 +48,13 @@ pub(super) fn marginal(
     }
     let valid = valid_shapes(m, alpha);
     let ones = filled(m, 1.0, size);
-    let safe = build_call(m, "ifelse", &[valid, alpha, ones]);
-    let scale = build_call(m, "maximum", &[safe]);
+    let safe = graph::call(m, BuiltinId::Ifelse, &[valid, alpha, ones]);
+    let scale = graph::call(m, BuiltinId::Maximum, &[safe]);
     let scaled = map(m, "divide", &[safe, scale]);
-    let total = build_call(m, "sum", &[scaled]);
+    let total = graph::call(m, BuiltinId::Sum, &[scaled]);
     let probability = map(m, "divide", &[scaled, total]);
     let invalid = filled(m, -1.0, size);
-    let probability = build_call(m, "ifelse", &[valid, probability, invalid]);
+    let probability = graph::call(m, BuiltinId::Ifelse, &[valid, probability, invalid]);
     let name = m.resolve(family).to_owned();
     Some(Ok(MarginalForm::Measure(build_constructor(
         m,
@@ -73,9 +75,9 @@ pub(super) fn shared_logpmf(m: &mut Module, params: &[NodeId], variates: &[NodeI
     let zeros = filled(m, 0.0, size);
     let ones = filled(m, 1.0, size);
     let valid = valid_shapes(m, alpha);
-    let safe_alpha = build_call(m, "ifelse", &[valid, alpha, ones]);
+    let safe_alpha = graph::call(m, BuiltinId::Ifelse, &[valid, alpha, ones]);
     let invalid = filled(m, -1.0, size);
-    let probability = build_call(m, "ifelse", &[valid, uniform, invalid]);
+    let probability = graph::call(m, BuiltinId::Ifelse, &[valid, uniform, invalid]);
     let p_name = m.intern("p");
     let n_name = m.intern("n");
     let mut anchors = Vec::new();
@@ -90,27 +92,27 @@ pub(super) fn shared_logpmf(m: &mut Module, params: &[NodeId], variates: &[NodeI
         } else {
             build_record(m, &[(p_name, probability)])
         };
-        anchors.push(build_call(
+        anchors.push(graph::call(
             m,
-            "builtin_logdensityof",
+            BuiltinId::BuiltinLogdensityof,
             &[kernel, record, value],
         ));
         let count = if family == "Multinomial" {
             let raw = map(m, "real", &[value]);
             let finite = map(m, "isfinite", &[raw]);
-            let finite = build_call(m, "lall", &[finite]);
+            let finite = graph::call(m, BuiltinId::Lall, &[finite]);
             let positive = map(m, "ge", &[raw, zero]);
-            let positive = build_call(m, "lall", &[positive]);
+            let positive = graph::call(m, BuiltinId::Lall, &[positive]);
             // The native anchor owns exact integer totals. A real sum can
             // round differently from real(n), even for supported counts.
-            let supported = build_call(m, "land", &[finite, positive]);
-            build_call(m, "ifelse", &[supported, raw, zeros])
+            let supported = graph::call(m, BuiltinId::Land, &[finite, positive]);
+            graph::call(m, BuiltinId::Ifelse, &[supported, raw, zeros])
         } else {
             let offset = i64::from(family == "Categorical");
             let first = real(m, offset as f64);
             let last = real(m, (d - 1 + offset) as f64);
-            let labels = build_call(m, "linspace", &[first, last, size]);
-            let point = build_call(m, "real", &[value]);
+            let labels = graph::call(m, BuiltinId::Linspace, &[first, last, size]);
+            let point = graph::call(m, BuiltinId::Real, &[value]);
             let difference = map(m, "sub", &[labels, point]);
             let same = map(m, "iszero", &[difference]);
             map(m, "real", &[same])
@@ -118,15 +120,19 @@ pub(super) fn shared_logpmf(m: &mut Module, params: &[NodeId], variates: &[NodeI
         counts.push(count);
     }
     let count = crate::density::fold_add(m, &counts);
-    let post = build_call(m, "add", &[safe_alpha, count]);
+    let post = graph::call(m, BuiltinId::Add, &[safe_alpha, count]);
     let alpha_name = m.intern("alpha");
     let prior = build_record(m, &[(alpha_name, alpha)]);
     let posterior = build_record(m, &[(alpha_name, post)]);
     let head = m.intern("Dirichlet");
     let kernel = m.alloc(Node::Const(head));
-    let prior = build_call(m, "builtin_logdensityof", &[kernel, prior, uniform]);
-    let posterior = build_call(m, "builtin_logdensityof", &[kernel, posterior, uniform]);
-    let ratio = build_call(m, "sub", &[prior, posterior]);
+    let prior = graph::call(m, BuiltinId::BuiltinLogdensityof, &[kernel, prior, uniform]);
+    let posterior = graph::call(
+        m,
+        BuiltinId::BuiltinLogdensityof,
+        &[kernel, posterior, uniform],
+    );
+    let ratio = graph::call(m, BuiltinId::Sub, &[prior, posterior]);
     let anchors = crate::density::fold_add(m, &anchors);
-    build_call(m, "add", &[anchors, ratio])
+    graph::call(m, BuiltinId::Add, &[anchors, ratio])
 }

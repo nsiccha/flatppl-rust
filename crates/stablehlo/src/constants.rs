@@ -326,12 +326,18 @@ impl Emitter<'_> {
     }
 
     pub(crate) fn constant_integer_vector(&self, value: &Value) -> Option<Vec<i64>> {
+        if self.batch_rank(value) != 0 || value.elem != ElemKind::Int {
+            return None;
+        }
         let MlirTy::Ranked(dims) = &value.ty else {
             return None;
         };
         let [Some(n)] = dims.as_slice() else {
             return None;
         };
+        if *n == 0 {
+            return Some(Vec::new());
+        }
         let data = self.constants.get(&value.ssa)?;
         (0..usize::try_from(*n).ok()?)
             .map(|i| match data.get(if data.len() == 1 { 0 } else { i })? {

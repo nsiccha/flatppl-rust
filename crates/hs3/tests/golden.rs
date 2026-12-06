@@ -37,7 +37,7 @@ fn assert_golden(label: &str, json: &str, needle: &str) {
 fn golden_gaussian() {
     assert_golden(
         "gaussian",
-        r#"{"distributions":[{"name":"g","type":"gaussian_dist","mean":"mu","sigma":"s","x":"gx"}],
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"name":"g","type":"gaussian_dist","mean":"mu","sigma":"s","x":"gx"}],
             "parameter_points":[{"name":"n","entries":[{"name":"mu","value":0.0},{"name":"s","value":1.0}]}]}"#,
         r#"g = Normal(mu = mu, sigma = s)"#,
     );
@@ -53,7 +53,7 @@ fn golden_gaussian() {
 // ---------------------------------------------------------------------------
 #[test]
 fn golden_exponential_rate_is_c() {
-    let json = r#"{"distributions":[{"name":"e","type":"exponential_dist","c":"lam","x":"ex"}],
+    let json = r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"name":"e","type":"exponential_dist","c":"lam","x":"ex"}],
         "parameter_points":[{"name":"n","entries":[{"name":"lam","value":2.0}]}]}"#;
     let m = flatppl_hs3::read_hs3(json).expect("read_hs3");
     let text = print_with(&m, Syntax::Minimal);
@@ -78,7 +78,7 @@ fn golden_exponential_rate_is_c() {
 // ---------------------------------------------------------------------------
 #[test]
 fn golden_uniform_interval_uses_declared_bounds() {
-    let json = r#"{"distributions":[{"name":"u","type":"uniform_dist","x":"ux"}],
+    let json = r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"name":"u","type":"uniform_dist","x":"ux"}],
         "domains":[{"name":"d","axes":[{"name":"ux","min":-2.0,"max":5.0}]}],
         "parameter_points":[]}"#;
     let m = flatppl_hs3::read_hs3(json).expect("read_hs3");
@@ -101,7 +101,7 @@ fn golden_uniform_interval_uses_declared_bounds() {
 fn golden_generalized_normal() {
     assert_golden(
         "generalized_normal",
-        r#"{"distributions":[{"name":"gn","type":"generalized_normal_dist","mean":"gn_mu","alpha":"gn_alpha","beta":"gn_beta","x":"gx"}],
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"name":"gn","type":"generalized_normal_dist","mean":"gn_mu","alpha":"gn_alpha","beta":"gn_beta","x":"gx"}],
             "parameter_points":[{"name":"n","entries":[{"name":"gn_mu","value":0.0},{"name":"gn_alpha","value":1.0},{"name":"gn_beta","value":2.0}]}]}"#,
         r#"gn = GeneralizedNormal(mean = gn_mu, alpha = gn_alpha, beta = gn_beta)"#,
     );
@@ -114,7 +114,7 @@ fn golden_generalized_normal() {
 fn golden_lognormal() {
     assert_golden(
         "lognormal",
-        r#"{"distributions":[{"name":"ln","type":"lognormal_dist","mu":"lm","sigma":"ls","x":"lx"}],
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"name":"ln","type":"lognormal_dist","mu":"lm","sigma":"ls","x":"lx"}],
             "parameter_points":[{"name":"n","entries":[{"name":"lm","value":0.0},{"name":"ls","value":1.0}]}]}"#,
         r#"ln = LogNormal(mu = lm, sigma = ls)"#,
     );
@@ -129,7 +129,7 @@ fn golden_lognormal() {
 // ---------------------------------------------------------------------------
 #[test]
 fn golden_density_function() {
-    let json = r#"{"functions":[{"name":"my_gauss_fn","type":"generic_function","expression":"exp(-0.5 * ((x - mu) / sigma) ^ 2)","variables":["x"]}],
+    let json = r#"{"metadata":{"hs3_version":"0.2"},"functions":[{"name":"my_gauss_fn","type":"generic_function","expression":"exp(-0.5 * ((x - mu) / sigma) ^ 2)","variables":["x"]}],
         "distributions":[{"name":"gauss_dist","type":"density_function_dist","function":"my_gauss_fn"}],
         "parameter_points":[{"name":"n","entries":[{"name":"mu","value":0.0},{"name":"sigma","value":1.0}]}]}"#;
     let m = flatppl_hs3::read_hs3(json).expect("read_hs3");
@@ -163,7 +163,7 @@ fn golden_density_function() {
 // ---------------------------------------------------------------------------
 #[test]
 fn golden_barlow_beeston() {
-    let json = r#"{"distributions":[{"name":"bb","type":"barlow_beeston_lite_poisson_constraint_dist","x":["b0","b1"],"expected":[10.0,"e1"]}],
+    let json = r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"name":"bb","type":"barlow_beeston_lite_poisson_constraint_dist","x":["b0","b1"],"expected":[10.0,"e1"]}],
         "parameter_points":[{"name":"n","entries":[{"name":"e1","value":8.0}]}]}"#;
     assert_golden(
         "barlow_beeston",
@@ -179,13 +179,13 @@ fn golden_barlow_beeston() {
 fn golden_crystalball_single_and_double() {
     assert_golden(
         "crystalball_single",
-        r#"{"distributions":[{"name":"cb","type":"crystalball_dist","m0":"m0","sigma":"sg","alpha":"a","n":"nn","m":"mo"}],
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"name":"cb","type":"crystalball_dist","m0":"m0","sigma":"sg","alpha":"a","n":"nn","m":"mo"}],
             "parameter_points":[{"name":"p","entries":[{"name":"m0","value":5.0},{"name":"sg","value":0.1},{"name":"a","value":1.5},{"name":"nn","value":3.0}]}]}"#,
         r#"cb = hepphys.CrystalBall(m0, sg, a, nn)"#,
     );
     assert_golden(
         "crystalball_double",
-        r#"{"distributions":[{"name":"dcb","type":"crystalball_dist","m0":"m0","sigma_L":"sl","sigma_R":"sr","alpha_L":"al","n_L":"nl","alpha_R":"ar","n_R":"nr","m":"mo"}],
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"name":"dcb","type":"crystalball_dist","m0":"m0","sigma_L":"sl","sigma_R":"sr","alpha_L":"al","n_L":"nl","alpha_R":"ar","n_R":"nr","m":"mo"}],
             "parameter_points":[{"name":"p","entries":[{"name":"m0","value":125.0},{"name":"sl","value":1.5},{"name":"sr","value":2.0},{"name":"al","value":1.2},{"name":"nl","value":5.0},{"name":"ar","value":1.8},{"name":"nr","value":4.0}]}]}"#,
         r#"dcb = hepphys.DoubleSidedCrystalBall(m0, sl, sr, al, ar, nl, nr)"#,
     );
@@ -198,7 +198,7 @@ fn golden_crystalball_single_and_double() {
 fn golden_argus() {
     assert_golden(
         "argus",
-        r#"{"distributions":[{"name":"ar","type":"argus_dist","resonance":"c","slope":"chi","power":"p","mass":"mo"}],
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"name":"ar","type":"argus_dist","resonance":"c","slope":"chi","power":"p","mass":"mo"}],
             "parameter_points":[{"name":"n","entries":[{"name":"c","value":5.29},{"name":"chi","value":-10.0},{"name":"p","value":0.5}]}]}"#,
         r#"ar = hepphys.Argus(c, chi, p)"#,
     );
@@ -211,7 +211,7 @@ fn golden_argus() {
 fn golden_mvnormal() {
     assert_golden(
         "mvnormal",
-        r#"{"distributions":[{"name":"mv","type":"multivariate_normal_dist","mean":["m0","m1"],"covariances":[[1.0,0.0],[0.0,1.0]],"x":["o0","o1"]}],
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"name":"mv","type":"multivariate_normal_dist","mean":["m0","m1"],"covariances":[[1.0,0.0],[0.0,1.0]],"x":["o0","o1"]}],
             "parameter_points":[{"name":"n","entries":[{"name":"m0","value":0.0},{"name":"m1","value":0.0}]}]}"#,
         r#"mv = relabel(MvNormal(mu = [m0, m1], cov = rowstack([[1.0, 0.0], [0.0, 1.0]])), ["o0", "o1"])"#,
     );
@@ -224,7 +224,7 @@ fn golden_mvnormal() {
 fn golden_polynomial() {
     assert_golden(
         "polynomial",
-        r#"{"distributions":[{"name":"poly","type":"polynomial_dist","coefficients":[1.0,"c1",0.5],"x":"po"}],
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"name":"poly","type":"polynomial_dist","coefficients":[1.0,"c1",0.5],"x":"po"}],
             "domains":[{"name":"default_domain","type":"product_domain","axes":[{"name":"po","min":-5.0,"max":5.0}]}],
             "parameter_points":[{"name":"n","entries":[{"name":"c1","value":0.3}]}]}"#,
         "poly = normalize(truncate(weighted(functionof(polynomial([1.0, _parameters_, 0.5], _po_), \
@@ -238,7 +238,7 @@ fn golden_polynomial() {
 // ---------------------------------------------------------------------------
 #[test]
 fn golden_mixture_nonextended_has_normalize() {
-    let json = r#"{"distributions":[
+    let json = r#"{"metadata":{"hs3_version":"0.2"},"distributions":[
         {"name":"a","type":"gaussian_dist","mean":"ma","sigma":"sa","x":"y"},
         {"name":"b","type":"gaussian_dist","mean":"mb","sigma":"sb","x":"y"},
         {"name":"mix","type":"mixture_dist","summands":["a","b"],"coefficients":[0.4],"extended":false}],
@@ -258,7 +258,7 @@ fn golden_mixture_nonextended_has_normalize() {
 // the observed-data vector [50.0, 60.0]. (Smoke-tested in pyhf_real.rs; here we
 // assert the exact obs_model and likelihood expressions.)
 // ---------------------------------------------------------------------------
-const FIXTURE_2BIN: &str = include_str!("fixtures/2bin_1channel.json");
+const FIXTURE_2BIN: &str = include_str!("../../pyhf/tests/fixtures/2bin_1channel.json");
 
 #[test]
 fn golden_pyhf_2bin_assembly() {
@@ -416,7 +416,7 @@ fn golden_paper_product_density_product() {
 // product → joint (the shared-variate density-product form must NOT fire).
 #[test]
 fn golden_product_distinct_variates_joins() {
-    let json = r#"{"distributions":[
+    let json = r#"{"metadata":{"hs3_version":"0.2"},"distributions":[
         {"name":"pd","type":"product_dist","factors":["gx","gy"]},
         {"name":"gx","type":"gaussian_dist","mean":"mx","sigma":"sx","x":"x"},
         {"name":"gy","type":"gaussian_dist","mean":"my","sigma":"sy","x":"y"}],
@@ -438,7 +438,7 @@ fn golden_product_distinct_variates_joins() {
 // add-fold of N-1 log-densities, base = first factor (no nesting).
 #[test]
 fn golden_product_three_shared_variates() {
-    let json = r#"{"distributions":[
+    let json = r#"{"metadata":{"hs3_version":"0.2"},"distributions":[
         {"name":"prod3","type":"product_dist","factors":["a","b","c"]},
         {"name":"a","type":"gaussian_dist","mean":"ma","sigma":"sa","x":"x"},
         {"name":"b","type":"gaussian_dist","mean":"mb","sigma":"sb","x":"x"},
@@ -457,7 +457,7 @@ fn golden_product_three_shared_variates() {
 
 #[test]
 fn golden_mixture_extended_no_normalize() {
-    let json = r#"{"distributions":[
+    let json = r#"{"metadata":{"hs3_version":"0.2"},"distributions":[
         {"name":"a","type":"gaussian_dist","mean":"ma","sigma":"sa","x":"y"},
         {"name":"b","type":"gaussian_dist","mean":"mb","sigma":"sb","x":"y"},
         {"name":"mix","type":"mixture_dist","summands":["a","b"],"coefficients":[0.3,0.7],"extended":true}],

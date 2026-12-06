@@ -10,8 +10,7 @@ impl Emitter<'_> {
         args: &[NodeId],
         broadcast: bool,
     ) -> Option<Result<(Value, Value), EmitError>> {
-        let (module, member) = flatppl_determinizer::standard_function(self.m, callee)?;
-        if module != "ext-linear-algebra" || member != "kron" {
+        if self.member(callee)? != MemberId::ExtLinearAlgebra(La::Kron) {
             return None;
         }
         Some((|| {
@@ -59,8 +58,7 @@ impl Emitter<'_> {
         args: &[NodeId],
         broadcast: bool,
     ) -> Option<Result<Value, EmitError>> {
-        let (module, member) = flatppl_determinizer::standard_function(self.m, callee)?;
-        if module != "ext-linear-algebra" || member != "kron" {
+        if self.member(callee)? != MemberId::ExtLinearAlgebra(La::Kron) {
             return None;
         }
         Some(self.emit_kronecker(id, args, broadcast))

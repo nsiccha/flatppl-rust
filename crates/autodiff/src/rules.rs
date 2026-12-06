@@ -1,15 +1,53 @@
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
 
 use egglog::ast::Literal;
 use egglog::{CommandOutput, EGraph, Term, TermDag, TermId};
-use flatppl_core::graph::{build_call, expect_builtin_call, special_functions_alias};
-use flatppl_core::{Call, CallHead, Module, Node, NodeId, Ref, RefNs};
+use flatppl_core::graph::special_functions_alias;
+use flatppl_core::member::members::SpecialFunctions;
+use flatppl_core::{Call, CallHead, Module, Node, NodeId};
 
 use crate::{Emitter, Error, Step, affine_scan, contract, math, real, record, tensor};
 
 pub(super) type RuleKey<'a> = (&'static str, &'a str, usize, usize);
 
-pub(super) struct Rules<'a>(HashMap<RuleKey<'a>, Template>);
+pub(super) struct Rules<'a>(HashMap<RuleKey<'a>, Rc<Template>>);
+
+type OwnedRuleKey = (&'static str, String, usize, usize);
+
+thread_local! {
+    // Templates depend only on the built-in rule and argument slot, across models.
+    static TEMPLATES: RefCell<HashMap<OwnedRuleKey, Rc<Template>>> = RefCell::default();
+}
+
+/// Two templates can use the same coefficient for different directions.
+#[derive(Eq, PartialEq, Hash)]
+pub(super) struct NumericCall(BuiltinId, bool, Vec<Argument>);
+#[derive(Eq, PartialEq, Hash)]
+enum Argument {
+    Node(NodeId),
+    Binding(flatppl_core::Symbol),
+    Real(u64),
+    Integer(i64),
+}
+
+impl NumericCall {
+    fn new(module: &Module, op: BuiltinId, mapped: bool, args: &[NodeId]) -> Self {
+        let args = args
+            .iter()
+            .map(|&id| match module.node(id) {
+                Node::Lit(flatppl_core::Scalar::Real(x)) => Argument::Real(x.to_bits()),
+                Node::Lit(flatppl_core::Scalar::Int(x)) => Argument::Integer(*x),
+                Node::Ref(r) if r.ns == flatppl_core::RefNs::SelfMod => Argument::Binding(r.name),
+                _ => Argument::Node(id),
+            })
+            .collect();
+        Self(op, mapped, args)
+    }
+}
 
 pub(super) struct Template {
     dag: TermDag,
@@ -127,11 +165,34 @@ pub(super) fn catalog() -> Result<Vec<crate::RuleKey>, Error> {
 
 impl<'a> Rules<'a> {
     pub(super) fn load(keys: BTreeSet<RuleKey<'a>>) -> Result<Self, Error> {
-        if keys.is_empty() {
-            return Ok(Self(HashMap::new()));
-        }
+        TEMPLATES.with_borrow_mut(|cache| {
+            let mut rules = HashMap::new();
+            let mut missing = BTreeSet::new();
+            for key @ (catalog, op, arity, slot) in keys {
+                if let Some(template) = cache.get(&(catalog, op.to_owned(), arity, slot)) {
+                    rules.insert(key, Rc::clone(template));
+                } else {
+                    missing.insert(key);
+                }
+            }
+            if !missing.is_empty() {
+                for (key @ (catalog, op, arity, slot), template) in
+                    missing.iter().copied().zip(Self::compile(&missing)?)
+                {
+                    let template = Rc::new(template);
+                    if !template.is_missing() {
+                        cache.insert((catalog, op.to_owned(), arity, slot), Rc::clone(&template));
+                    }
+                    rules.insert(key, template);
+                }
+            }
+            Ok(Self(rules))
+        })
+    }
+
+    fn compile(keys: &BTreeSet<RuleKey<'a>>) -> Result<Vec<Template>, Error> {
         let mut program = PROGRAM.to_owned();
-        for (catalog, op, arity, slot) in &keys {
+        for (catalog, op, arity, slot) in keys {
             program.push_str(&format!("({catalog} {op:?} {arity} {slot})\n"));
         }
         if keys.iter().any(|(_, op, _, _)| {
@@ -143,7 +204,7 @@ impl<'a> Rules<'a> {
         } else {
             program.push_str("(run pullbacks 4)\n");
         }
-        for (catalog, op, arity, slot) in &keys {
+        for (catalog, op, arity, slot) in keys {
             program.push_str(&format!("(extract ({catalog} {op:?} {arity} {slot}))\n"));
         }
         let outputs = EGraph::default()
@@ -162,33 +223,114 @@ impl<'a> Rules<'a> {
                 "egglog returned an incomplete pullback table",
             ));
         }
-        Ok(Self(keys.into_iter().zip(templates).collect()))
+        Ok(templates)
     }
 
     pub(super) fn get(&self, key: RuleKey<'a>) -> Option<&Template> {
         let template = self.0.get(&key)?;
-        match template.dag.get(template.root) {
-            Term::App(head, _) if head == "Missing" => None,
-            _ => Some(template),
-        }
+        (!template.is_missing()).then_some(template.as_ref())
     }
 }
 
 impl Template {
+    fn is_missing(&self) -> bool {
+        matches!(self.dag.get(self.root), Term::App(head, _) if head == "Missing")
+    }
+
     pub(super) fn instantiate(
         &self,
         emitter: &mut Emitter,
         step: &Step<'_>,
         bar: NodeId,
-        masked: bool,
     ) -> Result<NodeId, Error> {
         if matches!(self.dag.get(self.root), Term::App(head, _) if head == "GammaShape") {
             return crate::gamma_shape::contribution(emitter, step, bar);
         }
+        if let Some(guarded) = self.instantiate_in_support(emitter, step, bar)? {
+            return Ok(guarded);
+        }
+        self.instantiate_plain(emitter, step, bar)
+    }
+
+    /// A log density is constant (-inf) outside the support of its variate, so its
+    /// derivative there is 0. As jax.scipy.stats does, read the variate at an interior
+    /// stand-in outside the support and select 0: the rule never sees log(x < 0).
+    fn instantiate_in_support(
+        &self,
+        emitter: &mut Emitter,
+        step: &Step<'_>,
+        bar: NodeId,
+    ) -> Result<Option<NodeId>, Error> {
+        let Some(support) = step
+            .law
+            .and_then(flatppl_infer::distribution_scalar_support_of)
+        else {
+            return Ok(None);
+        };
+        let Some(&variate) = step.args.last() else {
+            return Ok(None);
+        };
+        let same_shape = tensor::real_shape(&emitter.module, variate)
+            .zip(tensor::real_shape(&emitter.module, step.node))
+            .is_some_and(|(x, out)| x == out);
+        if !same_shape {
+            return Ok(None);
+        }
+        let elementwise =
+            tensor::real_shape(&emitter.module, variate).is_some_and(|s| !s.is_empty());
+        let call = if elementwise {
+            tensor::broadcast
+        } else {
+            graph::call
+        };
+        let x = emitter.primal(variate);
+        let m = &mut emitter.module;
+        let zero = real(m, 0.0);
+        let (inside, stand_in) = match support {
+            flatppl_infer::ParamSet::PosReals => (call(m, BuiltinId::Gt, &[x, zero]), real(m, 1.0)),
+            flatppl_infer::ParamSet::NonNegReals => {
+                (call(m, BuiltinId::Ge, &[x, zero]), real(m, 1.0))
+            }
+            flatppl_infer::ParamSet::UnitInterval => {
+                let one = real(m, 1.0);
+                let low = call(m, BuiltinId::Ge, &[x, zero]);
+                let high = call(m, BuiltinId::Le, &[x, one]);
+                (call(m, BuiltinId::Land, &[low, high]), real(m, 0.5))
+            }
+            _ => return Ok(None),
+        };
+        let safe = call(m, BuiltinId::Ifelse, &[inside, x, stand_in]);
+        let mut args = step.args.clone();
+        *args.last_mut().unwrap() = safe;
+        let guarded = Step {
+            node: step.node,
+            operator: step.operator,
+            law: step.law,
+            op: step.op,
+            args,
+            targets: step.targets.clone(),
+            broadcast: step.broadcast,
+        };
+        // Every slot's contribution has the variate's cells here (same shape as the result).
+        let contribution = self.instantiate_plain(emitter, &guarded, bar)?;
+        let m = &mut emitter.module;
+        let zero = real(m, 0.0);
+        Ok(Some(call(
+            m,
+            BuiltinId::Ifelse,
+            &[inside, contribution, zero],
+        )))
+    }
+
+    fn instantiate_plain(
+        &self,
+        emitter: &mut Emitter,
+        step: &Step<'_>,
+        bar: NodeId,
+    ) -> Result<NodeId, Error> {
         let mut values = Values {
             step,
             bar,
-            masked,
             pointwise: step.pointwise(&emitter.module),
             terms: HashMap::new(),
         };
@@ -255,16 +397,36 @@ impl Template {
                 let Term::Lit(Literal::String(op)) = self.dag.get(*op) else {
                     return None;
                 };
+                let op = egg_builtin(op)?;
                 let children = operands
                     .iter()
                     .map(|id| self.emit(*id, emitter, values))
                     .collect::<Option<Vec<_>>>()?;
-                if values.pointwise
-                    || matches!(head.as_str(), "MapUnary" | "MapBinary" | "MapTernary")
+                let mapped = values.pointwise
+                    || matches!(head.as_str(), "MapUnary" | "MapBinary" | "MapTernary");
+                let key = emitter
+                    .numeric_terms
+                    .as_ref()
+                    .map(|_| NumericCall::new(&emitter.module, op, mapped, &children));
+                if let Some(node) = key
+                    .as_ref()
+                    .and_then(|k| emitter.numeric_terms.as_ref()?.get(k))
                 {
-                    tensor::broadcast(&mut emitter.module, op, &children)
+                    *node
                 } else {
-                    build_call(&mut emitter.module, op, &children)
+                    let node = if mapped {
+                        tensor::broadcast(&mut emitter.module, op, &children)
+                    } else if let (BuiltinId::Rowstack | BuiltinId::Colstack, [value]) =
+                        (op, children.as_slice())
+                    {
+                        tensor::restack(emitter, *value, op == BuiltinId::Colstack)
+                    } else {
+                        graph::call(&mut emitter.module, op, &children)
+                    };
+                    if let (Some(key), Some(terms)) = (key, &mut emitter.numeric_terms) {
+                        terms.insert(key, node);
+                    }
+                    node
                 }
             }
             ("SpecialUnary" | "SpecialBinary" | "MapSpecialUnary", [member, operands @ ..]) => {
@@ -276,6 +438,12 @@ impl Template {
                     .map(|id| self.emit(*id, emitter, values))
                     .collect::<Option<Vec<_>>>()?;
                 let broadcast = values.pointwise || head == "MapSpecialUnary";
+                let module = flatppl_core::StdModule::SpecialFunctions;
+                let flatppl_core::MemberId::SpecialFunctions(member) =
+                    flatppl_core::MemberId::from_names(module.name(), module.version(), member)?
+                else {
+                    return None;
+                };
                 special_call(&mut emitter.module, member, args, broadcast)
             }
             ("Fill" | "MeanFill", [bar, slot]) => {
@@ -291,11 +459,17 @@ impl Template {
             ("Pick", [bar, index]) => {
                 let bar = self.emit(*bar, emitter, values)?;
                 let index = tensor::int(&mut emitter.module, self.int(*index)?);
-                build_call(&mut emitter.module, "get", &[bar, index])
+                graph::call(&mut emitter.module, BuiltinId::Get, &[bar, index])
             }
             ("RecordPick", [slot]) => {
                 let slot = usize::try_from(self.int(*slot)?).ok()?;
-                record::pick(emitter, values.step.node, values.bar, slot, values.step.op)?
+                record::pick(
+                    emitter,
+                    values.step.node,
+                    values.bar,
+                    slot,
+                    values.step.operator?,
+                )?
             }
             ("CatSlice" | "CatEmbed", [slot]) => {
                 let slot = usize::try_from(self.int(*slot)?).ok()?;
@@ -342,9 +516,8 @@ impl Template {
                 crate::callbacks::pack_rows(&mut emitter.module, values.bar, rows)
             }
             ("PackColumn", [slot]) => {
-                let m = &mut emitter.module;
-                let matrix = build_call(m, "rowstack", &[values.bar]);
-                tensor::stack_pick(m, matrix, self.int(*slot)? + 1, true)
+                let matrix = tensor::restack(emitter, values.bar, false);
+                tensor::stack_pick(&mut emitter.module, matrix, self.int(*slot)? + 1, true)
             }
             ("PackSeed", [slot]) => {
                 let slot = usize::try_from(self.int(*slot)?).ok()?;
@@ -384,7 +557,7 @@ impl Template {
                     let x = crate::callbacks::callback_input(module, "airy_argument", &mut entries);
                     let body = crate::special::airy_slope(module, x);
                     let function = crate::callbacks::reify(module, body, entries);
-                    build_call(module, "broadcast", &[function, argument])
+                    graph::call(module, BuiltinId::Broadcast, &[function, argument])
                 } else {
                     crate::special::airy_slope(module, argument)
                 }
@@ -397,7 +570,7 @@ impl Template {
                 let argument = self.emit(*argument, emitter, values)?;
                 crate::special::bessel_order(&mut emitter.module, order, argument, member)
             }
-            ("BesselKOrder", [member, order, argument]) => {
+            ("BesselRealOrder", [member, order, argument]) => {
                 let Term::Lit(Literal::String(member)) = self.dag.get(*member) else {
                     return None;
                 };
@@ -406,27 +579,20 @@ impl Template {
                 if values.pointwise {
                     return None;
                 }
-                crate::special::bessel_k_order(&mut emitter.module, order, argument, member)
-            }
-            ("BesselYOrder", [order, argument]) => {
-                let order = self.emit(*order, emitter, values)?;
-                let argument = self.emit(*argument, emitter, values)?;
-                if values.pointwise {
-                    return None;
+                let module = &mut emitter.module;
+                if crate::bessel_range(module, values.step.args[1], 20.0, 64.0) {
+                    crate::special::bessel_asymptotic_order(module, order, argument, member)
+                } else if member == "bessel_y" {
+                    crate::special::bessel_y_order(module, order, argument)
+                } else {
+                    crate::special::bessel_k_order(module, order, argument, member)
                 }
-                crate::special::bessel_y_order(&mut emitter.module, order, argument)
             }
             ("CumulativeProduct", [forward]) => {
                 let [input] = *values.step.args.as_slice() else {
                     return None;
                 };
-                crate::cumulative::product(
-                    emitter,
-                    input,
-                    values.bar,
-                    self.int(*forward)? != 0,
-                    values.masked,
-                )?
+                crate::cumulative::product(emitter, input, values.bar, self.int(*forward)? != 0)?
             }
             ("CumulativeExtreme" | "CumulativeExtremeForward", [maximum]) => {
                 let [input] = *values.step.args.as_slice() else {
@@ -465,12 +631,13 @@ impl Template {
                     .map(|&id| emitter.primal(id))
                     .collect();
                 *args.get_mut(slot)? = values.bar;
-                build_call(&mut emitter.module, name, &args)
+                graph::call(&mut emitter.module, egg_builtin(name)?, &args)
             }
             ("RowReduce", [op, matrix]) => {
                 let Term::Lit(Literal::String(op)) = self.dag.get(*op) else {
                     return None;
                 };
+                let op = egg_builtin(op)?;
                 let matrix = self.emit(*matrix, emitter, values)?;
                 tensor::reduce_rows(&mut emitter.module, op, matrix)
             }
@@ -480,7 +647,7 @@ impl Template {
                 let value = self.emit(*value, emitter, values)?;
                 if let Some((rows, _)) = tensor::nested_vector(&emitter.module, primal) {
                     if head == "FlattenRows" {
-                        build_call(&mut emitter.module, "rowstack", &[value])
+                        tensor::restack(emitter, value, false)
                     } else {
                         crate::callbacks::pack_rows(&mut emitter.module, value, rows)
                     }
@@ -506,23 +673,16 @@ impl Template {
             ("MarkovScan", [slot, forward]) => {
                 let slot = usize::try_from(self.int(*slot)?).ok()?;
                 if self.int(*forward)? == 0 {
-                    crate::vector_scan::pullback(
-                        emitter,
-                        values.step,
-                        values.bar,
-                        slot,
-                        values.masked,
-                    )?
+                    crate::vector_scan::pullback(emitter, values.step, values.bar, slot)?
                 } else {
                     crate::vector_scan::pushforward(emitter, values.step, values.bar, slot)?
                 }
             }
-            ("AffineScan", [initial, sequence, scale, guarded]) => {
+            ("AffineScan", [initial, sequence, scale]) => {
                 let initial = self.emit(*initial, emitter, values)?;
                 let sequence = self.emit(*sequence, emitter, values)?;
                 let scale = self.emit(*scale, emitter, values)?;
-                let guarded = self.int(*guarded)? != 0;
-                affine_scan::scan(&mut emitter.module, initial, sequence, scale, guarded)
+                affine_scan::scan(&mut emitter.module, initial, sequence, scale)
             }
             ("LaggedScan", [initial, states]) => {
                 let shape = tensor::real_shape(&emitter.module, values.step.node)?;
@@ -538,20 +698,13 @@ impl Template {
                 let right = self.emit(*right, emitter, values)?;
                 math::dot(&mut emitter.module, left, right)
             }
-            ("MatrixPullback", [slot, regular]) => {
-                let slot = usize::try_from(self.int(*slot)?).ok()?;
-                if values.masked {
-                    contract::matrix_pullback(emitter, values.step, values.bar, slot)?
-                } else {
-                    self.emit(*regular, emitter, values)?
-                }
-            }
             ("IndexedProduct", [slot, forward]) => {
                 let slot = usize::try_from(self.int(*slot)?).ok()?;
                 let forward = self.int(*forward)? != 0;
-                let call = expect_builtin_call(&emitter.module, values.step.node, "aggregate")?;
+                let call =
+                    graph::expect_call(&emitter.module, values.step.node, BuiltinId::Aggregate)?;
                 let contraction = contract::SumProduct::read(&emitter.module, &call.args)?;
-                contraction.contribution(emitter, values.bar, slot, forward, values.masked)?
+                contraction.contribution(emitter, values.bar, slot, forward)?
             }
             ("PolynomialSlope", []) => {
                 let [coefficients, x] = *values.step.args.as_slice() else {
@@ -628,13 +781,7 @@ impl Template {
             ("SpectralProduct", [slot, forward]) => {
                 let slot = usize::try_from(self.int(*slot)?).ok()?;
                 let forward = self.int(*forward)? != 0;
-                let result =
-                    crate::spectral::product(emitter, values.step, values.bar, slot, forward)?;
-                if values.masked {
-                    crate::spectral::mask(emitter, values.step, slot, values.bar, result)?
-                } else {
-                    result
-                }
+                crate::spectral::product(emitter, values.step, values.bar, slot, forward)?
             }
             ("DetCofactors", []) => math::cofactors(emitter, values.step.args[0])?,
             ("TriangleHalf", [value]) => {
@@ -661,7 +808,8 @@ impl Template {
                         values.step.args.len(),
                     )
                 } else {
-                    tensor::insert(emitter, values.bar, index, values.step.args.len())
+                    let primal = *values.step.args.get(usize::try_from(index - 1).ok()?)?;
+                    tensor::insert(emitter, values.bar, primal, index, values.step.args.len())?
                 }
             }
             _ => return None,
@@ -681,26 +829,25 @@ impl Template {
 struct Values<'a> {
     step: &'a Step<'a>,
     bar: NodeId,
-    masked: bool,
     pointwise: bool,
     terms: HashMap<TermId, NodeId>,
 }
 
 pub(super) fn special_call(
     module: &mut Module,
-    member: &str,
+    member: SpecialFunctions,
     mut args: Vec<NodeId>,
     broadcast: bool,
 ) -> NodeId {
     let alias = special_functions_alias(module);
-    let name = module.intern(member);
-    let callee = module.alloc(Node::Ref(Ref {
-        ns: RefNs::Module(alias),
-        name,
-    }));
+    let callee = flatppl_core::graph::member_ref(
+        module,
+        alias,
+        flatppl_core::MemberId::SpecialFunctions(member),
+    );
     if broadcast {
         args.insert(0, callee);
-        return build_call(module, "broadcast", &args);
+        return graph::call(module, BuiltinId::Broadcast, &args);
     }
     module.alloc(Node::Call(Call {
         head: CallHead::User(callee),
@@ -708,4 +855,10 @@ pub(super) fn special_call(
         named: Vec::new().into(),
         inputs: None,
     }))
+}
+
+/// The built-in an op string in a rule names. A string that names no built-in
+/// fails the rule, so the derivative refuses rather than build an unknown head.
+fn egg_builtin(op: &str) -> Option<BuiltinId> {
+    BuiltinId::from_name(op)
 }

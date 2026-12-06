@@ -166,7 +166,7 @@ fn dangling_self_ref_in_reification_input_is_flagged() {
     // simply absent from the start, standing in for "DCE dropped it".
     let two = m.alloc(Node::Lit(flatppl_core::Scalar::Real(2.0)));
     let g_name = m.intern("g");
-    let functionof = m.intern("functionof");
+    let functionof = flatppl_core::BuiltinId::Functionof;
     let k_rhs = m.alloc(Node::Call(Call {
         head: CallHead::Builtin(functionof),
         args: vec![two].into(),
@@ -209,7 +209,7 @@ fn conformance_checks_deep_shared_dags_once() {
 
     let mut m = Module::new();
     let leaf = m.alloc(Node::Lit(Scalar::Real(1.0)));
-    let add = m.intern("add");
+    let add = flatppl_core::BuiltinId::Add;
     let mut rhs = leaf;
     for _ in 0..20_000 {
         rhs = m.alloc(Node::Call(Call {

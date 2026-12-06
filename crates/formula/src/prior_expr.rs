@@ -148,8 +148,10 @@ pub(crate) fn emit_simplex(
     let Node::Call(call) = module.node(root) else {
         return Err(bad_prior());
     };
-    if !matches!(call.head, CallHead::Builtin(name) if matches!(module.resolve(name), "dirichlet" | "Dirichlet"))
-        || call.args.len() != 1
+    if !matches!(
+        call.head.bare_name(&module),
+        Some("dirichlet" | "Dirichlet")
+    ) || call.args.len() != 1
         || !call.named.is_empty()
     {
         return Err(bad_prior());
@@ -161,7 +163,7 @@ pub(crate) fn emit_simplex(
     };
     let alpha = call.args[0];
     let alpha = if let Node::Call(call) = module.node(alpha)
-        && matches!(call.head, CallHead::Builtin(name) if matches!(module.resolve(name), "c" | "vector"))
+        && matches!(call.head.bare_name(&module), Some("c" | "vector"))
     {
         if call.args.len() as i64 != steps || !call.named.is_empty() {
             return Err(bad_prior());
@@ -190,7 +192,7 @@ pub(crate) fn emit(
     let node = expression(b, &prior.prior, dimension, bindings)?;
     let constant = match b.m.node(node) {
         Node::Call(call)
-            if matches!(call.head, CallHead::Builtin(s) if b.m.resolve(s) == "constant")
+            if call.head.bare_name(b.m) == Some("constant")
                 && call.args.len() == 1
                 && call.named.is_empty() =>
         {
@@ -473,13 +475,15 @@ fn copy(
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            if let CallHead::Builtin(name) = call.head
-                && let Some(node) = alias(b, source.resolve(name), &args, &named, dimension)?
+            if let Some(name) = call.head.bare_name(source)
+                && let Some(node) = alias(b, name, &args, &named, dimension)?
             {
                 return Ok(node);
             }
             let head = match call.head {
-                CallHead::Builtin(name) => CallHead::Builtin(b.sym(source.resolve(name))),
+                CallHead::Builtin(id) => CallHead::Builtin(id),
+                CallHead::Member(member) => CallHead::Member(member),
+                CallHead::Unresolved(name) => CallHead::Unresolved(b.sym(source.resolve(name))),
                 CallHead::User(head) => CallHead::User(copy(b, source, head, dimension, bindings)?),
             };
             let inputs = match &call.inputs {

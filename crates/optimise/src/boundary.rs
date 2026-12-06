@@ -7,6 +7,10 @@ use crate::Profile;
 // More than any whole query can save, so a boundary keeps its written form.
 const REWRITE_ACROSS_BOUNDARY: u64 = 1 << 40;
 
+// More than any stable form of one law costs, and less than a boundary. A law
+// whose link a rule scored from its operand always takes the stable form.
+const LINKED_LAW: u64 = 1 << 32;
+
 /// What extraction knows about one e-class and one of its members.
 #[derive(Clone, Copy)]
 pub(super) struct Choice<'a> {
@@ -16,6 +20,9 @@ pub(super) struct Choice<'a> {
     pub(super) data_boundary: bool,
     /// The member is a term the user wrote.
     pub(super) written: bool,
+    /// The member is a law whose link parameter a rule also scored from the
+    /// link's operand.
+    pub(super) linked_law: bool,
 }
 
 impl Profile {
@@ -37,7 +44,8 @@ impl Profile {
             (Profile::Stan, Some("addaxes")) => 2,
             _ => 0,
         };
-        boundary + operations
+        let linked = if choice.linked_law { LINKED_LAW } else { 0 };
+        boundary + operations + linked
     }
 }
 

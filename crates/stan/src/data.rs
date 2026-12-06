@@ -1,7 +1,7 @@
 //! Stan JSON data from literal FlatPPL values.
 
 use crate::refuse::{Refusal, Result};
-use flatppl_core::{CallHead, Module, NamedKind, Node, NodeId, RefNs, Scalar};
+use flatppl_core::{Module, NamedKind, Node, NodeId, RefNs, Scalar};
 use serde_json::{Map, Number, Value};
 
 /// A data variable whose value lives in a `load_data` source: the CLI loads
@@ -18,10 +18,7 @@ pub struct DataSource {
 
 fn head(m: &Module, id: NodeId) -> Option<&str> {
     match m.node(id) {
-        Node::Call(c) => match c.head {
-            CallHead::Builtin(h) => Some(m.resolve(h)),
-            CallHead::User(_) => None,
-        },
+        Node::Call(c) => c.head.bare_name(m),
         _ => None,
     }
 }

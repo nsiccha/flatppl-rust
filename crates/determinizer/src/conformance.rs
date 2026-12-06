@@ -1,4 +1,5 @@
 use crate::refuse::{NonConformKind, NonConformance};
+use flatppl_core::BuiltinId;
 use flatppl_core::{CallHead, Inputs, Module, Node, NodeId, Phase, Ref, RefNs, Type};
 use std::collections::HashSet;
 
@@ -171,17 +172,13 @@ fn check_node(
     // types it that way, and the whole point of this arm is to hold if a future
     // path types one as an ordinary value again.
     let free_name = match m.node(id) {
-        Node::Const(sym) => Some((*sym, "free variable")),
-        Node::Call(c) => match c.head {
-            // A reification's head is the construct itself (`functionof` /
-            // `kernelof`), always a real builtin, so no special case is needed.
-            CallHead::Builtin(op) => Some((op, "free call head")),
-            CallHead::User(_) => None,
-        },
+        Node::Const(sym) => Some((m.resolve(*sym), "free variable")),
+        // A reification's head is the construct itself (`functionof` /
+        // `kernelof`), always a real builtin, so no special case is needed.
+        Node::Call(c) => c.head.bare_name(m).map(|name| (name, "free call head")),
         _ => None,
     };
-    if let Some((sym, what)) = free_name {
-        let name = m.resolve(sym);
+    if let Some((name, what)) = free_name {
         // A distribution constructor IN THE TAG SLOT is exempt: the determiniser
         // deliberately emits a §09 constructor BARE as a kernel tag, dropping its
         // module qualification because both engines key the registry bare. A tag
@@ -192,7 +189,9 @@ fn check_node(
         let is_tag = tags.contains(&id)
             && flatppl_infer::builtins::is_kernel_tag_name(name)
             && (options.restricted_sampling
-                || flatppl_core::RestrictedSample::from_tag(name).is_none());
+                || flatppl_core::RestrictedSample::from_tag(name).is_none())
+            // A link density belongs to a backend's lowered stage, never to FlatPDL.
+            && flatppl_core::LinkDensity::from_tag(name).is_none();
         let intrinsic = matches!(
             name,
             flatppl_core::LOG_INTEGRAL
@@ -220,10 +219,10 @@ fn check_node(
             // engine lowers or refuses it. A member `crate::stdfn` expands survives
             // only with a call shape it cannot read, unless the backend retains it.
             CallHead::User(callee) => {
-                crate::stdfn::standard_function(m, callee).is_some_and(|(module, member)| {
-                    flatppl_infer::builtin_catalogue().is_module_function(&module, &member)
-                        && (options.retains(&module, &member)
-                            || !crate::stdfn::has_base_op_form(&module, &member))
+                flatppl_core::graph::callee_member(m, callee).is_some_and(|member| {
+                    flatppl_infer::builtin_catalogue()
+                        .is_module_function(member.module().name(), member.member())
+                        && (options.retains(member) || !crate::stdfn::has_base_op_form(member))
                 })
             }
             _ => false,
@@ -231,7 +230,7 @@ fn check_node(
         if matches!(c.head, CallHead::User(_)) && !retained {
             // Name the member: the generic reason gives no clue which call is at fault.
             let alias_live = matches!(c.head, CallHead::User(callee)
-                if crate::stdfn::standard_function(m, callee).is_some());
+                if flatppl_core::graph::standard_member_spelling(m, callee).is_some());
             let reason = match crate::stdfn::residual_std_member(m, id) {
                 Some(name) if alias_live => format!(
                     "§09 standard-module call `{name}` has no FlatPDL form: the member \
@@ -338,7 +337,7 @@ fn check_integrals(
                     let points = [Some(c.args[1]), c.args.get(4).copied()];
                     let valid_point = |point| {
                         matches!(m.node(point), Node::Call(p)
-                            if matches!(p.head, CallHead::Builtin(h) if m.resolve(h) == flatppl_core::INTEGRATION_POINT))
+                            if matches!(p.head, CallHead::Builtin(BuiltinId::IntegrationPoint)))
                     };
                     if points[0] == points[1] || !points.into_iter().flatten().all(valid_point) {
                         bad.push(NonConformance {

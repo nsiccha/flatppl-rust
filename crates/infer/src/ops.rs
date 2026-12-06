@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use flatppl_core::{BuiltinId, CatalogueId, ConstRef, DistId};
 use flatppl_core::{
     Call, CallHead, Dim, Idx, Inputs, Mass, Node, NodeId, Phase, Ref, RefNs, Scalar, ScalarType,
     Symbol, Type, ValueSet, Variance,
@@ -20,6 +21,7 @@ use crate::rule::RuleStep::Ready;
 use crate::rule::{LocalTargets, RuleStep};
 use crate::trace::{Inferencer, join_phase};
 
+mod ad;
 mod pyhf;
 mod tilt;
 
@@ -30,7 +32,7 @@ pub(crate) type NamedInfo = (Symbol, NodeId, Type, Phase);
 
 /// Maximum array rank inference materializes from a compact count expression.
 /// This is an implementation resource guard, not a FlatPPL language limit.
-const MAX_STRUCTURAL_RANK: usize = 64;
+pub(crate) const MAX_STRUCTURAL_RANK: usize = 64;
 
 pub(crate) fn literal_type(s: &Scalar) -> Type {
     match s {
@@ -73,10 +75,10 @@ pub(crate) fn packed_valueset(p: &flatppl_core::Packed) -> ValueSet {
 /// Built-in constants in value position. Sets and ops-as-values have no
 /// first-class `Type` (they are resolved structurally where consumed:
 /// `elementof` reads its set argument's *node*, `broadcast` its head).
-pub(crate) fn const_type(name: &str) -> Type {
-    match name {
-        "pi" | "inf" => Type::Scalar(ScalarType::Real),
-        "im" => Type::Scalar(ScalarType::Complex),
+pub(crate) fn const_type(value: Option<ConstRef>) -> Type {
+    match value {
+        Some(ConstRef::Builtin(BuiltinId::Pi | BuiltinId::Inf)) => Type::Scalar(ScalarType::Real),
+        Some(ConstRef::Builtin(BuiltinId::Im)) => Type::Scalar(ScalarType::Complex),
         _ => Type::Any,
     }
 }
@@ -98,7 +100,7 @@ pub(crate) fn call_rule(
     named: &[NamedInfo],
     joined: Phase,
 ) -> RuleStep<(Type, Phase)> {
-    let failed = if call.inputs.is_none() {
+    let failed = if !call.is_reification() {
         args.iter()
             .map(|(_, ty, _)| ty)
             .chain(named.iter().map(|(_, _, ty, _)| ty))
@@ -128,13 +130,30 @@ fn op_rule(
     let applied_chain = callee.as_ref().is_some_and(|(node, _)| {
         let resolved = resolve_binding_refs(inf, *node);
         matches!(inf.module.node(resolved), Node::Call(c)
-            if matches!(c.head, CallHead::Builtin(op)
-                if matches!(inf.module.resolve(op), "fchain" | "kchain" | "jointchain")))
+            if matches!(c.head, CallHead::Builtin(BuiltinId::Fchain | BuiltinId::Kchain | BuiltinId::Jointchain)))
     });
     if !args.is_empty()
         && !named.is_empty()
         && !applied_chain
-        && !matches!(call.head, CallHead::Builtin(op) if matches!(inf.module.resolve(op), "functionof" | "kernelof" | "broadcast" | "ksuperpose" | "load_module" | "weighted" | "logweighted" | "pushfwd" | "reduce" | "filter" | "scan" | "kscan" | "markovchain" | "odesolve"))
+        && !matches!(
+            call.head,
+            CallHead::Builtin(
+                BuiltinId::Functionof
+                    | BuiltinId::Kernelof
+                    | BuiltinId::Broadcast
+                    | BuiltinId::Ksuperpose
+                    | BuiltinId::LoadModule
+                    | BuiltinId::Weighted
+                    | BuiltinId::Logweighted
+                    | BuiltinId::Pushfwd
+                    | BuiltinId::Reduce
+                    | BuiltinId::Filter
+                    | BuiltinId::Scan
+                    | BuiltinId::Kscan
+                    | BuiltinId::Markovchain
+                    | BuiltinId::Odesolve
+            )
+        )
     {
         inf.diags.push(crate::Diagnostic::error_at(
             id,
@@ -148,7 +167,7 @@ fn op_rule(
         let resolved = resolve_binding_refs(inf, callee_node);
         if let Node::Const(op) = inf.module.node(resolved) {
             let mut call = call.clone();
-            call.head = CallHead::Builtin(*op);
+            call.head = CallHead::of_symbol(inf.module, *op);
             return call_rule(inf, id, &call, None, args, named, joined);
         }
         // `true`/`false` are lexed unconditionally to a bool `Lit` (never a
@@ -186,10 +205,15 @@ fn op_rule(
             .map(inf, move |_, ty| (ty, joined));
     }
 
-    let flatppl_core::CallHead::Builtin(op) = call.head else {
-        unreachable!("user calls handled above");
-    };
-    let name = inf.module.resolve(op).to_string();
+    let name = call
+        .head
+        .bare_name(inf.module)
+        .expect("user calls handled above")
+        .to_string();
+    let op = call.head.builtin();
+    if let Some(ty) = ad::call_type(inf, id, call, args, named) {
+        return Ready((ty, joined));
+    }
     if matches!(name.as_str(), "load_module" | "load_data")
         && let Some(source) = named_or_positional_node(inf.module, named, args, "source", 0)
         && let Some(value) = written_string(inf, source)
@@ -211,8 +235,10 @@ fn op_rule(
     // Reified callables (`functionof` / `kernelof`) — typed by their boundary
     // + body. The phase follows the CAPTURED ancestors, so the rule returns it
     // rather than assuming `%fixed`; see [`reification_type`].
-    if call.inputs.is_some() {
-        return Ready(reification_type(inf, id, call, &name, args));
+    if call.is_reification()
+        && let Some(op) = op
+    {
+        return Ready(reification_type(inf, id, call, op, args));
     }
 
     // Keyword arguments moved into their DECLARED POSITIONS, once, before any rule reads
@@ -231,7 +257,7 @@ fn op_rule(
     // Call arity, where the catalogue declares a parameter list. Ahead of the
     // per-op rules because most of them index fixed argument positions and so
     // ignore extras and silently type an under-supplied call.
-    if let Some(ty) = arity_check(inf, id, &name, args, named) {
+    if let Some(ty) = op.and_then(|op| arity_check(inf, id, op, args, named)) {
         return Ready((ty, joined));
     }
 
@@ -239,13 +265,13 @@ fn op_rule(
     // catalogue, so `arity_check` above returns `None` for every one of them.
     // This is the same rule read off that list, plus §04's flat "Nullary calls
     // (`f()`) are not allowed."
-    if let Some(ty) = special_arity_check(inf, id, &name, args, named) {
+    if let Some(ty) = special_arity_check(inf, id, &name, op, args, named) {
         return Ready((ty, joined));
     }
 
     // §03 well-formedness of the aggregate CONSTRUCTORS, before the per-op rules
     // build a type from names they have not checked are usable.
-    if let Some(ty) = constructor_check(inf, id, &name, args, named) {
+    if let Some(ty) = op.and_then(|op| constructor_check(inf, id, op, args, named)) {
         return Ready((ty, joined));
     }
 
@@ -254,10 +280,10 @@ fn op_rule(
     if let Some(ty) = written_size_check(inf, &name, args, named) {
         return Ready((ty, joined));
     }
-    if let Some(ty) = single_point_linspace_check(inf, id, &name, args, named) {
+    if let Some(ty) = op.and_then(|op| single_point_linspace_check(inf, id, op, args, named)) {
         return Ready((ty, joined));
     }
-    if let Some(ty) = bin_edges_check(inf, &name, args, named) {
+    if let Some(ty) = op.and_then(|op| bin_edges_check(inf, op, args, named)) {
         return Ready((ty, joined));
     }
 
@@ -268,7 +294,7 @@ fn op_rule(
     // §04 "Additional arguments": the callback's additional arguments bind its
     // remaining inputs, in input order, so every rule below sees them positionally.
     let extras_bound;
-    let (args, named) = match bind_call_extras(inf, id, &name, args, named) {
+    let (args, named) = match bind_call_extras(inf, id, &name, op, args, named) {
         ExtrasOutcome::Unchanged => (args, named),
         ExtrasOutcome::Bound(bound) => {
             extras_bound = bound;
@@ -277,7 +303,7 @@ fn op_rule(
         ExtrasOutcome::Refused(ty) => return Ready((ty, joined)),
     };
     let normalized;
-    let args = match normalize_keyword_args(inf.module, &name, args, named) {
+    let args = match op.and_then(|op| normalize_keyword_args(inf.module, op, args, named)) {
         Some(v) => {
             normalized = v;
             normalized.as_slice()
@@ -288,10 +314,10 @@ fn op_rule(
     // Argument DOMAINS, after normalization (the checks index declared positions)
     // and ahead of the per-op rules, which read an argument's type without asking
     // whether the row's documented domain admits it.
-    if let Some(ty) = domain_check(inf, &name, args, named) {
+    if let Some(ty) = domain_check(inf, &name, op, args, named) {
         return Ready((ty, joined));
     }
-    if name == "in"
+    if op == Some(BuiltinId::In)
         && let [(point, actual, _), (set, _, _)] = args
     {
         let expected = set_element_type(inf, Some(*set));
@@ -307,14 +333,15 @@ fn op_rule(
             return Ready((Type::Failed("membership type mismatch".into()), joined));
         }
     }
-    if let Some(ty) = refuse_argument_outside_declared_shape(inf, &name, args, false) {
+    if let Some(ty) = op.and_then(|op| refuse_argument_outside_declared_shape(inf, op, args, false))
+    {
         return Ready((ty, joined));
     }
-    if let Some(ty) = refuse_lossy_literal_conversion(inf, &name, args) {
+    if let Some(ty) = op.and_then(|op| refuse_lossy_literal_conversion(inf, op, args)) {
         return Ready((ty, joined));
     }
 
-    if let Some(ty) = callback_arity_check(inf, id, &name, args) {
+    if let Some(ty) = callback_arity_check(inf, id, op, args) {
         return Ready((ty, joined));
     }
 
@@ -345,7 +372,7 @@ fn op_rule(
         let result = if let Node::Const(op) = inf.module.node(resolved) {
             // Builtin function values use the ordinary call checks too.
             let application = Call {
-                head: CallHead::Builtin(*op),
+                head: CallHead::of_symbol(inf.module, *op),
                 args: inputs.iter().map(|arg| arg.0).collect(),
                 named: Box::new([]),
                 inputs: None,
@@ -378,34 +405,38 @@ fn op_rule(
         });
     }
 
-    let ty = match name.as_str() {
-        flatppl_core::LOG_INTEGRAL
-        | flatppl_core::LOG_CDF_DIFFERENCE
-        | flatppl_core::MASS_INTEGRAL
-        | flatppl_core::LOG_INTERVAL_MASS
-        | flatppl_core::MASS_FROM_LOG
-        | flatppl_core::INTEGRATION_POINT => Type::Scalar(ScalarType::Real),
-        flatppl_core::SORT_VECTOR => arg_ty(args, 0).cloned().unwrap_or(Type::Deferred),
+    let ty = match call.head.builtin() {
+        Some(
+            BuiltinId::LogIntegral
+            | BuiltinId::LogCdfDifference
+            | BuiltinId::MassIntegral
+            | BuiltinId::LogIntervalMass
+            | BuiltinId::MassFromLog
+            | BuiltinId::IntegrationPoint,
+        ) => Type::Scalar(ScalarType::Real),
+        Some(BuiltinId::SortVector) => arg_ty(args, 0).cloned().unwrap_or(Type::Deferred),
         // ---- arithmetic (spec §07) — structural: result depends on arg shapes/types ----
-        "add" | "sub" => elementwise2(&args.first(), &args.get(1)),
-        "mul" => mul_type(args),
-        "linsolve" => linsolve_type(inf, id, args),
-        "qr" => qr_type(inf, id, args),
-        "cross" => cross_type(inf, id, args),
-        "pow" => promote2(arg_ty(args, 0), arg_ty(args, 1)),
-        "neg" => args.first().map_or(Type::Deferred, |(_, t, _)| t.clone()),
-        "min" | "max" | "atan2" => promote2(arg_ty(args, 0), arg_ty(args, 1)),
+        Some(BuiltinId::Add | BuiltinId::Sub) => elementwise2(&args.first(), &args.get(1)),
+        Some(BuiltinId::Mul) => mul_type(args),
+        Some(BuiltinId::Linsolve) => linsolve_type(inf, id, args),
+        Some(BuiltinId::Qr) => qr_type(inf, id, args),
+        Some(BuiltinId::Cross) => cross_type(inf, id, args),
+        Some(BuiltinId::Pow) => promote2(arg_ty(args, 0), arg_ty(args, 1)),
+        Some(BuiltinId::Neg) => args.first().map_or(Type::Deferred, |(_, t, _)| t.clone()),
+        Some(BuiltinId::Min | BuiltinId::Max | BuiltinId::Atan2) => {
+            promote2(arg_ty(args, 0), arg_ty(args, 1))
+        }
         // `divide(a, b) = a / b` over real OR complex scalars (spec §07):
         // complex if either operand is complex, else real (true division —
         // integer operands still divide to real). NOT a constant Scalar(Real):
         // the complex case must promote. See `divide_type`.
-        "divide" => divide_type(arg_ty(args, 0), arg_ty(args, 1)),
+        Some(BuiltinId::Divide) => divide_type(arg_ty(args, 0), arg_ty(args, 1)),
 
-        "div" | "mod" => integer_arithmetic_type(inf, &name, args),
+        Some(op @ (BuiltinId::Div | BuiltinId::Mod)) => integer_arithmetic_type(inf, op, args),
 
         // ---- containers (spec §03) — structural: result type threads arg types ----
-        "vector" => vector_type(inf, args),
-        "tuple" => Type::Tuple(args.iter().map(|(_, t, _)| t.clone()).collect()),
+        Some(BuiltinId::Vector) => vector_type(inf, args),
+        Some(BuiltinId::Tuple) => Type::Tuple(args.iter().map(|(_, t, _)| t.clone()).collect()),
         // `record(t)` auto-splats a single table into a record of its column
         // vectors (spec §03); otherwise a record of its named fields.
         // `record(r)` on an argument that is ALREADY a record is the
@@ -414,7 +445,7 @@ fn op_rule(
         // kind) — refused rather than silently returning an empty record
         // (the old `_` arm's `named` was empty here, since the call is
         // positional). See [`refuse_same_kind_constructor`].
-        "record" => match (named.is_empty(), args) {
+        Some(BuiltinId::Record) => match (named.is_empty(), args) {
             (true, [(_, Type::Table { columns, nrows }, _)]) => record_from_table(columns, *nrows),
             (true, [(_, Type::Record(_), _)]) => refuse_same_kind_constructor(inf, id, "record"),
             _ => Type::Record(named.iter().map(|(n, _, t, _)| (*n, t.clone())).collect()),
@@ -423,7 +454,7 @@ fn op_rule(
         // §03); otherwise a table of its named columns. `table(t)` on an
         // argument already a table is the same same-kind shape as `record`
         // above — refused rather than silently deferring.
-        "table" => match (named.is_empty(), args) {
+        Some(BuiltinId::Table) => match (named.is_empty(), args) {
             (true, [(node, Type::Record(fields), _)]) => {
                 let cols: Vec<(Symbol, &Type, NodeId)> =
                     fields.iter().map(|(n, t)| (*n, t, *node)).collect();
@@ -432,48 +463,69 @@ fn op_rule(
             (true, [(_, Type::Table { .. }, _)]) => refuse_same_kind_constructor(inf, id, "table"),
             _ => table_type(inf, named),
         },
-        "rowstack" | "colstack" => stack_type(arg_ty(args, 0), name == "colstack"),
-        "conv" | "crosscorr" => convolution_type(inf, id, &name, args),
-        "get" | "get0" if refuse_real_index(inf, &name, args) => {
+        Some(BuiltinId::Rowstack | BuiltinId::Colstack) => {
+            stack_type(arg_ty(args, 0), op == Some(BuiltinId::Colstack))
+        }
+        Some(BuiltinId::Conv | BuiltinId::Crosscorr) => convolution_type(inf, id, &name, args),
+        Some(BuiltinId::Get | BuiltinId::Get0) if refuse_real_index(inf, &name, args) => {
             Type::Failed(format!("{name}: real-typed index").into())
         }
-        "get" => get_type(inf, args, /*base=*/ 1),
-        "get0" => get_type(inf, args, /*base=*/ 0),
+        Some(BuiltinId::Get) => get_type(inf, args, /*base=*/ 1),
+        Some(BuiltinId::Get0) => get_type(inf, args, /*base=*/ 0),
         // §07 gives every comparison ("Operator-equivalent functions") and every
         // logical connective ("Logic and conditionals") a SCALAR domain, so a
         // non-scalar operand has no §07 meaning — see [`refuse_nonscalar_operand`],
         // which is where the citations live.
-        "equal" | "unequal" | "lt" | "le" | "gt" | "ge" | "land" | "lor" | "lxor" | "lnot"
-            if nonscalar_operand(args, named).is_some() =>
-        {
-            refuse_nonscalar_operand(inf, id, &name, args, named)
+        Some(
+            op @ (BuiltinId::Equal
+            | BuiltinId::Unequal
+            | BuiltinId::Lt
+            | BuiltinId::Le
+            | BuiltinId::Gt
+            | BuiltinId::Ge
+            | BuiltinId::Land
+            | BuiltinId::Lor
+            | BuiltinId::Lxor
+            | BuiltinId::Lnot),
+        ) if nonscalar_operand(args, named).is_some() => {
+            refuse_nonscalar_operand(inf, id, op, args, named)
         }
-        "indicesof" | "indicesof0" => indices_type(arg_ty(args, 0)),
+        Some(BuiltinId::Indicesof | BuiltinId::Indicesof0) => indices_type(arg_ty(args, 0)),
         // §07 "Table reductions": applied to a TABLE these reduce column-wise to a
         // record. Guarded so every non-table argument keeps the arm it had —
         // `sum`/`mean`/`prod` the array rule just below, `var`/`std` their catalogue
         // row (`result: Scalar(Real)`), `maximum`/`minimum`/`median`/`lany`/`lall`
         // their catalogue row, each via the `_` arm. See [`table_reduction_type`].
-        "sum" | "mean" | "var" | "std" | "prod" | "maximum" | "minimum" | "median" | "lany"
-        | "lall"
-            if matches!(arg_ty(args, 0), Some(Type::Table { .. })) =>
-        {
-            table_reduction_type(&name, arg_ty(args, 0))
+        Some(
+            BuiltinId::Sum
+            | BuiltinId::Mean
+            | BuiltinId::Var
+            | BuiltinId::Std
+            | BuiltinId::Prod
+            | BuiltinId::Maximum
+            | BuiltinId::Minimum
+            | BuiltinId::Median
+            | BuiltinId::Lany
+            | BuiltinId::Lall,
+        ) if matches!(arg_ty(args, 0), Some(Type::Table { .. })) => {
+            table_reduction_type(op, arg_ty(args, 0))
         }
         // `sum` / `prod` / `mean` reduce a real/complex array to its element
         // type (spec §07 Reductions): mean of a complex array is complex.
         // (NOT a constant Scalar(Real); legacy ops.rs returned Real always.)
-        "sum" | "prod" | "mean" => reduce_type(&name, arg_ty(args, 0)),
+        Some(BuiltinId::Sum | BuiltinId::Prod | BuiltinId::Mean) => {
+            reduce_type(op, arg_ty(args, 0))
+        }
         // §03's boolean promotion reaches the CUMULATIVE pair for the same reason it
         // reaches `sum`: `cumsum([true, true, false])` is `[1, 2, 2]`, and `2` is not a
         // boolean, so the catalogue's `SameAsArg(0)` row typed the result
         // `cartpow(booleans, 3)` — a set that does not contain the value. Guarded, so
         // every non-boolean element keeps that row via the catalogue arm below.
-        "cumsum" | "cumprod" if bool_elem_array(arg_ty(args, 0)) => {
+        Some(BuiltinId::Cumsum | BuiltinId::Cumprod) if bool_elem_array(arg_ty(args, 0)) => {
             cumulative_bool_type(arg_ty(args, 0))
         }
         // Vector normalizations: same-shape real vector — shape must thread through.
-        "softmax" | "logsoftmax" => arg_ty(args, 0)
+        Some(BuiltinId::Softmax | BuiltinId::Logsoftmax) => arg_ty(args, 0)
             .and_then(softmax_type)
             .unwrap_or(Type::Deferred),
 
@@ -482,7 +534,9 @@ fn op_rule(
         // `identity(x)`, a tooling hint) — the wrapped value's type rides through.
         // (`identity` itself, `ifelse`, `real`, `imag` are catalogue rows —
         // SameAsArg / CommonOf / RealOfArgShape.)
-        "checked" | "fixed" => args.first().map_or(Type::Deferred, |(_, t, _)| t.clone()),
+        Some(BuiltinId::Checked | BuiltinId::Fixed) => {
+            args.first().map_or(Type::Deferred, |(_, t, _)| t.clone())
+        }
 
         // ---- value-shaped array constructors (spec §07) ----
         // Structural, NOT catalogue rows: the result RANK comes from a `size`
@@ -491,29 +545,29 @@ fn op_rule(
         // size arg's shape (vector literal → one dim per element, else a single
         // dim), resolving fixed-integer dims at Level::Shape (§17.1).
         // `zeros`/`ones` are real-valued; `fill(x, size)` takes x's element kind.
-        "eye" => {
+        Some(BuiltinId::Eye) => {
             let n = args.first().map_or(Dim::Dynamic, |a| resolve_dim(inf, a.0));
             Type::Array {
                 shape: Box::new([n, n]),
                 elem: Box::new(Type::Scalar(ScalarType::Real)),
             }
         }
-        "sizeof" => sizeof_type(arg_ty(args, 0)),
-        "zeros" | "ones" => Type::Array {
+        Some(BuiltinId::Sizeof) => sizeof_type(arg_ty(args, 0)),
+        Some(BuiltinId::Zeros | BuiltinId::Ones) => Type::Array {
             shape: args.first().map_or_else(
                 || Box::new([Dim::Dynamic]) as Box<[Dim]>,
                 |a| count_dims(inf, a.0),
             ),
             elem: Box::new(Type::Scalar(ScalarType::Real)),
         },
-        "onehot" => Type::Array {
+        Some(BuiltinId::Onehot) => Type::Array {
             shape: Box::new([args.get(1).map_or(Dim::Dynamic, |a| resolve_dim(inf, a.0))]),
             elem: Box::new(Type::Scalar(ScalarType::Real)),
         },
         // §07: "an array of shape `size` filled with value `x`". Every element is
         // `x`, so an array `x` gives an array of arrays. An `x` not yet typed leaves
         // the element, and so the result, deferred.
-        "fill" => match arg_ty(args, 0) {
+        Some(BuiltinId::Fill) => match arg_ty(args, 0) {
             Some(x @ (Type::Scalar(_) | Type::Array { .. })) => Type::Array {
                 shape: args.get(1).map_or_else(
                     || Box::new([Dim::Dynamic]) as Box<[Dim]>,
@@ -524,7 +578,7 @@ fn op_rule(
             _ => Type::Deferred,
         },
         // array(data, size, dimorder): n-d array of `size`, element kind from data.
-        "array" => Type::Array {
+        Some(BuiltinId::Array) => Type::Array {
             shape: args.get(1).map_or_else(
                 || Box::new([Dim::Dynamic]) as Box<[Dim]>,
                 |a| count_dims(inf, a.0),
@@ -540,7 +594,7 @@ fn op_rule(
             )),
         },
         // tile(A, size) keeps A's rank and element kind; only the sizes change.
-        "tile" => match (args.first(), args.get(1)) {
+        Some(BuiltinId::Tile) => match (args.first(), args.get(1)) {
             (Some((_, Type::Array { shape, elem }, _)), Some((size, _, _))) => {
                 let repeats = count_dims(inf, *size);
                 if shape.len() != repeats.len() {
@@ -566,8 +620,8 @@ fn op_rule(
         // kind comes from the reduced `expr` (arg 2). Empty output axes → a
         // scalar (e.g. `aggregate(sum, [], A[.i]*B[.i])`). A non-literal axis
         // list leaves the rank unknown → defer.
-        "aggregate" | "metricsum" => {
-            if name == "metricsum" {
+        Some(BuiltinId::Aggregate | BuiltinId::Metricsum) => {
+            if op == Some(BuiltinId::Metricsum) {
                 // First: every check below reads `output_axes` as a literal list.
                 if let Some(failed) = metricsum_output_axes_check(inf, args) {
                     return Ready((failed, joined));
@@ -631,7 +685,7 @@ fn op_rule(
         // reduce(f, xs) folds xs with an associative f; spec §07 requires f to
         // return the element type of xs, so the result IS that element type
         // (a vector of reals reduces to a real, a vector of vectors to a vector).
-        "reduce" => match arg_ty(args, 1) {
+        Some(BuiltinId::Reduce) => match arg_ty(args, 1) {
             Some(Type::Array { elem, .. }) => (**elem).clone(),
             Some(Type::Table { columns, .. }) => Type::Record(columns.clone()),
             _ => Type::Deferred,
@@ -640,7 +694,7 @@ fn op_rule(
         // and rank as data, with the filtered axis now dynamic — unless the data
         // and the mask are fixed, when the kept count is known (a resolved 0
         // stays `%dynamic`, per the 2026-08-20 zero-size ruling).
-        "filter" => match (
+        Some(BuiltinId::Filter) => match (
             arg_ty(args, 1),
             crate::consteval::fixed_filter_count(
                 inf,
@@ -658,8 +712,8 @@ fn op_rule(
             }
             (t, _) => t.map_or(Type::Deferred, with_dynamic_dims),
         },
-        "partition" => partition_result(inf, args),
-        "bandedmat" => match (args.first(), args.get(1)) {
+        Some(BuiltinId::Partition) => partition_result(inf, args),
+        Some(BuiltinId::Bandedmat) => match (args.first(), args.get(1)) {
             (Some((_, Type::Array { shape, elem }, _)), Some((rows, _, _))) if shape.len() == 1 => {
                 let rows = resolve_dim(inf, *rows);
                 let cols = match (shape[0], rows) {
@@ -676,8 +730,8 @@ fn op_rule(
             }
             _ => Type::Deferred,
         },
-        "blockdiagmat" => blockdiag_result(inf, args),
-        "selectbins" => match args {
+        Some(BuiltinId::Blockdiagmat) => blockdiag_result(inf, args),
+        Some(BuiltinId::Selectbins) => match args {
             [
                 (edges, _, _),
                 (region, _, _),
@@ -696,7 +750,7 @@ fn op_rule(
         // size-1 axes before A's axes and `n_trailing` after — exact when the
         // counts are fixed integers: result shape = [1;nl] ++ A.shape ++ [1;nt],
         // element preserved. (e.g. A:(3,4,5), addaxes(A,2,3) → (1,1,3,4,5,1,1,1).)
-        "addaxes" => {
+        Some(BuiltinId::Addaxes) => {
             // The counts are non-negative fixed integers, so they resolve as
             // COUNTS, not sizes: `resolve_count` keeps a legal `Static(0)`
             // where `resolve_dim` floors a size positive. It also emits the
@@ -742,7 +796,7 @@ fn op_rule(
         // sub-arrays: "blocksize is ... one per axis of A ... the outer-array
         // shape is the elementwise quotient, and every inner array has shape
         // blocksize". Both ranks are A's.
-        "splitblocks" => match arg_ty(args, 0) {
+        Some(BuiltinId::Splitblocks) => match arg_ty(args, 0) {
             Some(Type::Array { shape, elem }) if matches!(elem.as_ref(), Type::Scalar(_)) => {
                 let blocks = args
                     .get(1)
@@ -777,7 +831,7 @@ fn op_rule(
             }
             _ => Type::Deferred,
         },
-        "joinblocks" => match arg_ty(args, 0) {
+        Some(BuiltinId::Joinblocks) => match arg_ty(args, 0) {
             Some(Type::Array { shape: outer, elem }) => match elem.as_ref() {
                 Type::Array { shape: inner, elem } if outer.len() == inner.len() => {
                     let shape = outer
@@ -812,13 +866,15 @@ fn op_rule(
         // vector, all records → a merged record. The single `cat` shape rule —
         // shared with positional `cartprod` / `joint`; mixing shape classes is a
         // static error.
-        "cat" => {
+        Some(BuiltinId::Cat) => {
             let parts: Vec<Type> = args.iter().map(|(_, t, _)| t.clone()).collect();
             cat_or_diagnose(inf, id, "cat", &parts)
         }
 
         // ---- parameters / inputs (spec §04) ----
-        "elementof" | "external" => set_element_type(inf, args.first().map(|a| a.0)),
+        Some(BuiltinId::Elementof | BuiltinId::External) => {
+            set_element_type(inf, args.first().map(|a| a.0))
+        }
         // `load_data(source, valueset)` (spec §07 `load_data`): "`valueset`
         // fully determines the result's shape" — "A scalar set yields a scalar,
         // `cartpow` an array, `cartprod` a record, and a power of a record set a
@@ -826,29 +882,31 @@ fn op_rule(
         // `elementof`/`external`, with no extra row axis: nothing reads the
         // source to discover a shape. `valueset` is the keyword or the second
         // positional arg (after `source`).
-        "load_data" => {
+        Some(BuiltinId::LoadData) => {
             let vs = named_or_positional_node(inf.module, named, args, "valueset", 1);
             set_element_type(inf, vs)
         }
 
         // ---- measure algebra (spec §06) ----
-        "lawof" => match lawof_value_gate(inf, args) {
+        Some(BuiltinId::Lawof) => match lawof_value_gate(inf, args) {
             Some(failed) => failed,
             None => lawof_type(args.first().map(|(_, t, _)| t)),
         },
-        "draw" => match draw_mass_gate(inf, args) {
+        Some(BuiltinId::Draw) => match draw_mass_gate(inf, args) {
             Some(failed) => failed,
             None => measure_domain(arg_ty(args, 0)),
         },
-        "iid" => iid_type(inf, args),
-        "PoissonProcess" => poisson_process_type(args),
-        "BinnedPoissonProcess" => binned_poisson_process_type(inf, &name, args, named),
+        Some(BuiltinId::Iid) => iid_type(inf, args),
+        Some(BuiltinId::PoissonProcess) => poisson_process_type(args),
+        Some(BuiltinId::Dist(DistId::BinnedPoissonProcess)) => {
+            binned_poisson_process_type(inf, args, named)
+        }
         // Measure-transforming ops keep the domain but get a FRESH mass slot
         // — their total mass differs from the base's and is computed by the
         // normalization-level rules (inheriting it via the type clone would
         // smuggle the base's class through `fill_mass`).
-        "truncate" | "normalize" => fresh_measure(arg_ty(args, 0)),
-        "tilt" => tilt::call_type(inf, id, args),
+        Some(BuiltinId::Truncate | BuiltinId::Normalize) => fresh_measure(arg_ty(args, 0)),
+        Some(BuiltinId::Tilt) => tilt::call_type(inf, id, args),
         // Domain-preserving measure-algebra ops (spec §06): the result is a
         // measure over the SAME value domain as its measure argument, with a
         // fresh (recomputed) mass — like truncate/normalize.
@@ -856,8 +914,8 @@ fn op_rule(
         //   `locscale(M, …)`   — affine pushforward x → scale·x + shift
         // These no longer defer: even before the engine evaluates their mass,
         // the value domain is known, so the type slot carries `(%measure …)`.
-        "locscale" => fresh_measure(arg_ty(args, 0)),
-        "restrict" => restrict_type(arg_ty(args, 0), arg_ty(args, 1)),
+        Some(BuiltinId::Locscale) => fresh_measure(arg_ty(args, 0)),
+        Some(BuiltinId::Restrict) => restrict_type(arg_ty(args, 0), arg_ty(args, 1)),
         // EVERY `superpose` argument must itself be a measure (spec §06: measure
         // addition) — `fresh_measure` otherwise passes a non-measure argument
         // straight through unchanged, so `superpose(record(m1 = n1, m2 = n2))`
@@ -869,7 +927,7 @@ fn op_rule(
         // anywhere else was silently DROPPED from the type entirely (worse than
         // position 0's silent pass-through) — `superpose(n, record(…))` typed as
         // `n`'s plain measure, `%unknown` mass, the record gone, no diagnostic.
-        "superpose" => {
+        Some(BuiltinId::Superpose) => {
             let mut bad = false;
             for (node, t, _) in args {
                 if let Some(kind) = non_measure_kind(t) {
@@ -889,7 +947,7 @@ fn op_rule(
                 fresh_measure(arg_ty(args, 0))
             }
         }
-        "ksuperpose" => {
+        Some(BuiltinId::Ksuperpose) => {
             return ksuperpose_type(inf, id, args, named).map(inf, move |_, ty| (ty, joined));
         }
         // `pushfwd(f, M)` (spec §06): a measure whose domain is the CODOMAIN of
@@ -897,7 +955,7 @@ fn op_rule(
         // variate (domain + support value-set) and reading `f`'s body type gives
         // the codomain; fall back to `f`'s un-substituted body, then to `%any`
         // (honest — never a guess). Mass is filled (mass-preserving) by `fill_mass`.
-        "pushfwd" => {
+        Some(BuiltinId::Pushfwd) => {
             return pushfwd_codomain(inf, id, args, joined).map(inf, move |_, codomain| {
                 (
                     Type::Measure {
@@ -914,11 +972,11 @@ fn op_rule(
         // Level::Shape, `lengthof(xs)` (kscan) is xs's leading dim. (Record-state
         // trajectories are tables — left with a deferred domain for now.) Mass is
         // filled from the kernel's class in `fill_mass`.
-        "markovchain" => {
+        Some(BuiltinId::Markovchain) => {
             let len = args.get(2).map_or(Dim::Dynamic, |a| resolve_dim(inf, a.0));
             trajectory_measure(arg_ty(args, 1), len)
         }
-        "kscan" => {
+        Some(BuiltinId::Kscan) => {
             // One step per element (row) of `xs`; a final `p` is not traversed.
             let len = args
                 .get(2)
@@ -929,7 +987,7 @@ fn op_rule(
         // `kchain(M, K1, …, Kn)` (spec §06): Kleisli bind — marginalizes the
         // intermediate variates, KEEPS THE LAST component's variate. Mass is
         // filled by `fill_mass`.
-        "kchain" => Type::Measure {
+        Some(BuiltinId::Kchain) => Type::Measure {
             domain: Box::new(
                 args.last()
                     .and_then(|(n, t, _)| component_variate(inf, *n, t))
@@ -940,7 +998,7 @@ fn op_rule(
         // `jointchain(M, K1, …)` (spec §06): dependent joint — KEEPS ALL variates
         // (`cat` of every component's, or a named record in keyword form). Mass
         // is filled by `fill_mass`.
-        "jointchain" => {
+        Some(BuiltinId::Jointchain) => {
             return jointchain_domain(inf, args, named).map(inf, move |_, domain| {
                 (
                     Type::Measure {
@@ -951,14 +1009,14 @@ fn op_rule(
                 )
             });
         }
-        "scan" => return scan_type(inf, args).map(inf, move |_, ty| (ty, joined)),
-        "odesolve" => {
+        Some(BuiltinId::Scan) => return scan_type(inf, args).map(inf, move |_, ty| (ty, joined)),
+        Some(BuiltinId::Odesolve) => {
             return odesolve_type(inf, id, args, named).map(inf, move |_, ty| (ty, joined));
         }
         // `fchain(f1, f2, …)` (spec §04) composes deterministic functions; the
         // result is a function with `f1`'s input signature (output type is not
         // tracked by `Type::Function`).
-        "fchain" => args
+        Some(BuiltinId::Fchain) => args
             .first()
             .and_then(|(node, ..)| crate::callable::interface(inf, *node))
             .map(|interface| Type::Function {
@@ -974,17 +1032,17 @@ fn op_rule(
         // measure and the selector is a static set of field names, the marginal
         // carries the complement fields and the kernel inputs are those complement
         // (conditioning) variates. See `disintegrate_type` for the full logic.
-        "disintegrate" => disintegrate_type(inf, call, args),
+        Some(BuiltinId::Disintegrate) => disintegrate_type(inf, call, args),
         // `relabel(x, names)` (spec §04 "Interface adaptation") assigns or renames
         // fields: an array becomes a record, a scalar a one-field record, and a
         // record or table is renamed. On a measure it relabels the variate and
         // keeps the mass.
-        "relabel" => relabel_type(inf, args),
+        Some(BuiltinId::Relabel) => relabel_type(inf, args),
         // `weighted(weight, base)` / `logweighted(logweight, base)` (spec
         // §06): the measure is the SECOND argument.
-        "weighted" | "logweighted" => fresh_measure(arg_ty(args, 1)),
+        Some(BuiltinId::Weighted | BuiltinId::Logweighted) => fresh_measure(arg_ty(args, 1)),
         // Unary reference measures take their support set whole.
-        "Lebesgue" | "Counting" => {
+        Some(BuiltinId::Lebesgue | BuiltinId::Counting) => {
             let support_node = lebesgue_counting_support_node(inf, args, named);
             Type::Measure {
                 domain: Box::new(set_element_type(inf, support_node)),
@@ -995,7 +1053,7 @@ fn op_rule(
         // `v`, for any variate type: the domain is `v`'s type. A positional
         // record is the point itself, just as a keyword-bound record is. Mass
         // is normalized (total mass 1) — set in `fill_mass`.
-        "Dirac" => {
+        Some(BuiltinId::Dirac) => {
             let v = named
                 .iter()
                 .find(|(n, _, _, _)| inf.module.resolve(*n) == "value")
@@ -1012,18 +1070,18 @@ fn op_rule(
         // `bayesupdate(L, prior)` (spec §06): the unnormalized posterior is a
         // measure over the prior's domain — pick the measure-typed argument,
         // with a fresh mass slot (the posterior's mass is the evidence).
-        "bayesupdate" => fresh_measure(
+        Some(BuiltinId::Bayesupdate) => fresh_measure(
             args.iter()
                 .map(|(_, t, _)| t)
                 .find(|t| matches!(t, Type::Measure { .. })),
         ),
-        "joint" => joint_type(inf, id, args, named),
-        "likelihoodof" => likelihood_type(inf, args),
-        "joint_likelihood" => joint_likelihood_type(args),
+        Some(BuiltinId::Joint) => joint_type(inf, id, args, named),
+        Some(BuiltinId::Likelihoodof) => likelihood_type(inf, args),
+        Some(BuiltinId::JointLikelihood) => joint_likelihood_type(args),
 
         // ---- explicit RNG (spec §07) ----
-        "rnginit" => Type::RngState,
-        "rand" => match rand_mass_gate(inf, args) {
+        Some(BuiltinId::Rnginit) => Type::RngState,
+        Some(BuiltinId::Rand) => match rand_mass_gate(inf, args) {
             Some(failed) => failed,
             None => match measure_domain(arg_ty(args, 0)) {
                 Type::Deferred => Type::Deferred,
@@ -1036,7 +1094,7 @@ fn op_rule(
         // densities/samples). `builtin_logdensityof` is a real scalar (scalar-over-batch,
         // engine-concepts §13.3), independent of the kernel's variate; `-inf` outside
         // support is a runtime value, not a type concern.
-        "builtin_logdensityof" => Type::Scalar(ScalarType::Real),
+        Some(BuiltinId::BuiltinLogdensityof) => Type::Scalar(ScalarType::Real),
         // `builtin_sample(rngstate, kernel, kernel_input, n, m, …)` → `(variate,
         // new_rngstate)`. Kernel = arg 1, kernel_input = arg 2. The variate comes from
         // `component_variate` (reified kernels — the accessor `kchain` uses) or, for a
@@ -1044,7 +1102,7 @@ fn op_rule(
         // trailing `n, m, …` args (arg 3 on) are size dims: per spec §07, they array-ify
         // the variate into an IID array of shape `(n, m, …)` (no dims → the bare variate,
         // unchanged from before).
-        "builtin_sample" => {
+        Some(BuiltinId::BuiltinSample) => {
             let k = args.get(1);
             let variate = k
                 .and_then(|(n, t, _)| component_variate(inf, *n, t))
@@ -1080,7 +1138,12 @@ fn op_rule(
         // `builtin_sample` (reified kernel, then bare constructor via the catalogue).
         // (The discrete-kernel transport refusal — §07 "use of an undefined transport
         // function is a static error" — is a follow-up; v1 types the variate regardless.)
-        "builtin_touniform" | "builtin_fromuniform" | "builtin_tonormal" | "builtin_fromnormal" => {
+        Some(
+            BuiltinId::BuiltinTouniform
+            | BuiltinId::BuiltinFromuniform
+            | BuiltinId::BuiltinTonormal
+            | BuiltinId::BuiltinFromnormal,
+        ) => {
             let k = args.first();
             let variate = k
                 .and_then(|(n, t, _)| component_variate(inf, *n, t))
@@ -1094,19 +1157,24 @@ fn op_rule(
         }
 
         // ---- multi-file (deferred — see TODO) ----
-        "load_module" | "standard_module" => Type::Module,
+        Some(BuiltinId::LoadModule | BuiltinId::StandardModule) => Type::Module,
 
         // ---- set constructors (spec §03) — set objects have no first-class
         // type; consumers (`elementof`, `truncate`, …) read them structurally.
-        "interval" | "cartprod" | "stdsimplex" | "ordered" | "zerosum" | "corrcholesky" => {
-            Type::Any
-        }
+        Some(
+            BuiltinId::Interval
+            | BuiltinId::Cartprod
+            | BuiltinId::Stdsimplex
+            | BuiltinId::Ordered
+            | BuiltinId::Zerosum
+            | BuiltinId::Corrcholesky,
+        ) => Type::Any,
         // `cartpow(S, size)` takes exactly a set and a size; the size is an
         // integer (1-D) or a vector of positive integers (multi-axis), §03
         // "Cartesian power". The legacy variadic `cartpow(S, d1, d2, …)` form
         // is not in the spec — reject it rather than silently reading only the
         // first dimension (a multi-axis power is `cartpow(S, [d1, d2, …])`).
-        "cartpow" => {
+        Some(BuiltinId::Cartpow) => {
             if args.len() == 2 {
                 Type::Any
             } else {
@@ -1122,23 +1190,23 @@ fn op_rule(
         }
 
         // ---- broadcasting (spec §04) ----
-        "broadcast" => {
+        Some(BuiltinId::Broadcast) => {
             // A failed cell fails the broadcast, as a failed argument fails a call.
             return broadcast_type(inf, id, args, named)
                 .map(inf, move |_, ty| (first_failed(&ty).unwrap_or(ty), joined));
         }
         // Like a bare builtin callable, the lifted callable's result depends
         // on application arguments. Kernel primitives inspect it structurally.
-        "broadcasted" => arg_ty(args, 0).cloned().unwrap_or(Type::Deferred),
+        Some(BuiltinId::Broadcasted) => arg_ty(args, 0).cloned().unwrap_or(Type::Deferred),
 
         // ---- catalogue dispatch (spec §07 functions + spec §08 distributions) ----
         // Per-name functions whose result is a pure scalar (constant, RealOrComplexOfArg,
         // or DomainMap) are declared in catalogue.ron and lowered here.
         // Distribution constructors (Sig::Distribution rows) are also dispatched here.
         // Structural ops above cannot be expressed in ResultSig and stay as code.
-        _ => match function_result(inf.module, &name, args) {
+        _ => match op.and_then(|op| function_result(inf, op, args)) {
             Some(ty) => ty,
-            None => match distribution_domain(inf, &name, args, named) {
+            None => match op.and_then(|op| distribution_domain(inf, op, args, named)) {
                 Some(domain) => Type::Measure {
                     domain: Box::new(domain),
                     mass: Mass::Deferred,
@@ -1188,26 +1256,31 @@ fn op_rule(
                             Phase::Fixed,
                         ));
                     }
-                    inf.note_gap(op);
+                    inf.note_gap(&name);
                     Type::Deferred
                 }
             },
         },
     };
 
-    let phase = match name.as_str() {
+    let phase = match call.head.builtin() {
         // A bound coordinate is internal to the integral, not a host parameter.
         // Its value set stays unknown, so constant evaluation cannot read it.
-        flatppl_core::INTEGRATION_POINT => Phase::Fixed,
-        "elementof" => Phase::Parametric,
-        "external" | "load_data" | "load_module" | "standard_module" => Phase::Fixed,
-        "draw" => Phase::Stochastic,
+        Some(BuiltinId::IntegrationPoint) => Phase::Fixed,
+        Some(BuiltinId::Elementof) => Phase::Parametric,
+        Some(
+            BuiltinId::External
+            | BuiltinId::LoadData
+            | BuiltinId::LoadModule
+            | BuiltinId::StandardModule,
+        ) => Phase::Fixed,
+        Some(BuiltinId::Draw) => Phase::Stochastic,
         // `lawof` reifies a value into its law; the law is deterministic
         // (parametric or fixed) — `lawof` absorbs the stochasticity of the
         // `draw` ancestors rather than propagating it (spec §04 "Phase of the
         // reified law"). Trace the argument's law-phase instead of inheriting
         // the stochastic `joined`.
-        "lawof" => args
+        Some(BuiltinId::Lawof) => args
             .first()
             .map_or(Phase::Fixed, |a| law_phase(inf, a.0, 0)),
         _ => joined,
@@ -1241,16 +1314,16 @@ struct ExtrasHead {
     form: &'static str,
 }
 
-fn extras_head(name: &str) -> Option<ExtrasHead> {
-    let (lead, callback_lead, form) = match name {
-        "weighted" => (2, 1, "weighted(f, M, p)"),
-        "logweighted" => (2, 1, "logweighted(f, M, p)"),
-        "pushfwd" => (2, 1, "pushfwd(f, M, p)"),
-        "reduce" => (2, 2, "reduce(f, xs, p)"),
-        "markovchain" => (3, 1, "markovchain(kernel, init, n, p)"),
-        "filter" => (2, 1, "filter(pred, data, p)"),
-        "scan" => (3, 2, "scan(f, init, xs, p)"),
-        "kscan" => (3, 2, "kscan(kernel, init, xs, p)"),
+fn extras_head(op: Option<BuiltinId>) -> Option<ExtrasHead> {
+    let (lead, callback_lead, form) = match op {
+        Some(BuiltinId::Weighted) => (2, 1, "weighted(f, M, p)"),
+        Some(BuiltinId::Logweighted) => (2, 1, "logweighted(f, M, p)"),
+        Some(BuiltinId::Pushfwd) => (2, 1, "pushfwd(f, M, p)"),
+        Some(BuiltinId::Reduce) => (2, 2, "reduce(f, xs, p)"),
+        Some(BuiltinId::Markovchain) => (3, 1, "markovchain(kernel, init, n, p)"),
+        Some(BuiltinId::Filter) => (2, 1, "filter(pred, data, p)"),
+        Some(BuiltinId::Scan) => (3, 2, "scan(f, init, xs, p)"),
+        Some(BuiltinId::Kscan) => (3, 2, "kscan(kernel, init, xs, p)"),
         _ => return None,
     };
     Some(ExtrasHead {
@@ -1272,16 +1345,17 @@ fn bind_call_extras(
     inf: &mut Inferencer<'_, '_>,
     id: NodeId,
     name: &str,
+    op: Option<BuiltinId>,
     args: &[ArgInfo],
     named: &[NamedInfo],
 ) -> ExtrasOutcome {
-    let Some(head) = extras_head(name) else {
+    let Some(head) = extras_head(op) else {
         return ExtrasOutcome::Unchanged;
     };
     if args.len() < head.lead {
         return ExtrasOutcome::Unchanged;
     }
-    if matches!(name, "scan" | "kscan")
+    if matches!(op, Some(BuiltinId::Scan | BuiltinId::Kscan))
         && let Some(refusal) = check_sequence(inf, name, &args[2])
     {
         return ExtrasOutcome::Refused(refusal);
@@ -1345,7 +1419,7 @@ fn bind_call_extras(
     };
     let mut bound: Vec<ArgInfo> = args[..head.lead].to_vec();
     bound.extend(bound_extras);
-    if name == "filter"
+    if op == Some(BuiltinId::Filter)
         && let Some((node, ty, _)) = bound.get(1)
         && !matches!(
             ty,
@@ -1508,7 +1582,7 @@ fn check_sequence(inf: &mut Inferencer<'_, '_>, name: &str, xs: &ArgInfo) -> Opt
 fn callback_arity_check(
     inf: &mut Inferencer<'_, '_>,
     id: NodeId,
-    op: &str,
+    op: Option<BuiltinId>,
     args: &[ArgInfo],
 ) -> Option<Type> {
     let head = extras_head(op)?;
@@ -1522,9 +1596,11 @@ fn callback_arity_check(
         && let Some(argument) = lone_callback_argument(op, args)
     {
         let resolved = resolve_binding_refs(inf, callback.0);
-        if let Node::Const(name) = inf.module.node(resolved) {
-            let name = inf.module.resolve(*name).to_string();
-            return arity_check(inf, id, &name, &[argument], &[]);
+        if let Node::Const(_) = inf.module.node(resolved) {
+            let Some(ConstRef::Builtin(op)) = inf.module.const_ref(resolved) else {
+                return None;
+            };
+            return arity_check(inf, id, op, &[argument], &[]);
         }
         if crate::callable::interface(inf, callback.0).is_some() {
             return user_arity_check(inf, id, callback.0, &[argument], &[]);
@@ -1551,7 +1627,8 @@ fn callback_arity_check(
         return None;
     }
     inf.diags.push(crate::Diagnostic::error_at(id, format!(
-        "`{op}` calls its callback with {expected} whole argument(s), but the callback declares {count}"
+        "`{}` calls its callback with {expected} whole argument(s), but the callback declares {count}",
+        op.map_or("", BuiltinId::name)
     )));
     Some(Type::Failed("callback arity mismatch".into()))
 }
@@ -1560,21 +1637,21 @@ fn callback_arity_check(
 /// parameters"): the whole variate of `weighted`, `logweighted` and `pushfwd`, each
 /// element or row of `filter`'s data, and `markovchain`'s state. The state of an
 /// undecided type defers the check.
-fn lone_callback_argument(op: &str, args: &[ArgInfo]) -> Option<ArgInfo> {
+fn lone_callback_argument(op: Option<BuiltinId>, args: &[ArgInfo]) -> Option<ArgInfo> {
     let (node, ty, phase) = args.get(1)?;
     match op {
-        "weighted" | "logweighted" | "pushfwd" => {
+        Some(BuiltinId::Weighted | BuiltinId::Logweighted | BuiltinId::Pushfwd) => {
             let variate = match ty {
                 Type::Measure { domain, .. } => (**domain).clone(),
                 _ => Type::Deferred,
             };
             Some((*node, variate, *phase))
         }
-        "filter" => {
+        Some(BuiltinId::Filter) => {
             let item = sequence_item(&args[1]).map_or(Type::Deferred, |(_, (_, item, _))| item);
             Some((*node, item, *phase))
         }
-        "markovchain" => Some((*node, ty.clone(), *phase)),
+        Some(BuiltinId::Markovchain) => Some((*node, ty.clone(), *phase)),
         _ => None,
     }
 }
@@ -1609,17 +1686,34 @@ fn scan_type(inf: &mut Inferencer<'_, '_>, args: &[ArgInfo]) -> RuleStep<Type> {
     };
     let mut items = vec![item];
     items.extend(parameters.iter().cloned());
-    scan_state_type(inf, function.0, init.clone(), items).map(inf, move |_, state| match state {
-        Type::Record(columns) => Type::Table {
+    scan_state_type(inf, function.0, init.clone(), items).map(inf, move |_, state| {
+        scan_history(state, len).unwrap_or(Type::Deferred)
+    })
+}
+
+/// The sequence of `len` accumulator states. A record state collects into a table,
+/// as broadcast collects records. A tuple state is a tuple of sequences, one per
+/// item, as broadcast returns a tuple-returning callable's results componentwise:
+/// a tuple may not sit inside an array (§03 "Tuples").
+fn scan_history(state: Type, len: Dim) -> Option<Type> {
+    match state {
+        Type::Record(columns) => Some(Type::Table {
             columns,
             nrows: len,
-        },
-        state @ (Type::Scalar(_) | Type::Array { .. }) => Type::Array {
+        }),
+        state @ (Type::Scalar(_) | Type::Array { .. }) => Some(Type::Array {
             shape: Box::new([len]),
             elem: Box::new(state),
-        },
-        _ => Type::Deferred,
-    })
+        }),
+        Type::Tuple(items) => Some(Type::Tuple(
+            items
+                .into_vec()
+                .into_iter()
+                .map(|item| scan_history(item, len))
+                .collect::<Option<_>>()?,
+        )),
+        _ => None,
+    }
 }
 
 /// `odesolve(f, y0, t0, ts)` and `odesolve(f, y0, t0, ts, p)` (dogfood-fork
@@ -1854,6 +1948,14 @@ fn scan_state_join(state: &Type, next: &Type) -> Option<Type> {
                 .collect::<Option<Vec<_>>>()?;
             Some(Type::Record(fields.into()))
         }
+        (Type::Tuple(items), Type::Tuple(other)) if items.len() == other.len() => {
+            let items = items
+                .iter()
+                .zip(other.iter())
+                .map(|(item, next)| scan_state_join(item, next))
+                .collect::<Option<Box<[_]>>>()?;
+            Some(Type::Tuple(items))
+        }
         _ => None,
     }
 }
@@ -1861,17 +1963,17 @@ fn scan_state_join(state: &Type, next: &Type) -> Option<Type> {
 /// Bind the ordinary builtin interface before any domain-specific rule.
 fn normalize_keyword_args(
     module: &flatppl_core::Module,
-    name: &str,
+    op: BuiltinId,
     args: &[ArgInfo],
     named: &[NamedInfo],
 ) -> Option<Vec<ArgInfo>> {
     let cat = crate::catalogue::builtin();
     normalize_arguments(
         module,
-        cat.base_param_names(name)?,
+        cat.base_param_names_of(op)?,
         args,
         named,
-        cat.base_takes_aggregate_whole(name),
+        cat.base_takes_aggregate_whole_of(op),
         true,
     )
 }
@@ -1920,7 +2022,7 @@ fn normalize_arguments(
             // value binds the projection, typed by its element.
             let literal = match module.node(source) {
                 Node::Call(call)
-                    if matches!(call.head, CallHead::Builtin(head) if module.resolve(head) == "tuple")
+                    if matches!(call.head, CallHead::Builtin(BuiltinId::Tuple))
                         && call.args.len() == parts.len()
                         && call.named.is_empty() =>
                 {
@@ -1955,7 +2057,12 @@ fn normalize_arguments(
                 slots.push(None);
             }
             let field = match module.node(source) {
-                Node::Call(call) if matches!(call.head, CallHead::Builtin(head) if matches!(module.resolve(head), "record" | "table")) => {
+                Node::Call(call)
+                    if matches!(
+                        call.head,
+                        CallHead::Builtin(BuiltinId::Record | BuiltinId::Table)
+                    ) =>
+                {
                     call.named
                         .iter()
                         .find(|field| field.name == *sym)
@@ -2024,11 +2131,12 @@ fn scalar_kind(t: &Type) -> Option<ScalarType> {
 /// Share the ordinary-call check with broadcasting so real/complex array
 /// cells and held scalars cannot bypass the integer domain. Unknown kinds
 /// stay undecided; real division is the separate `divide` operation.
-fn integer_arithmetic_type(inf: &mut Inferencer<'_, '_>, name: &str, args: &[ArgInfo]) -> Type {
+fn integer_arithmetic_type(inf: &mut Inferencer<'_, '_>, op: BuiltinId, args: &[ArgInfo]) -> Type {
+    let name = op.name();
     let mut ok = true;
     for (i, (node, t, _)) in args.iter().take(2).enumerate() {
         if let Some(kind @ (ScalarType::Real | ScalarType::Complex)) = scalar_kind(t) {
-            let hint = if name == "div" {
+            let hint = if op == BuiltinId::Div {
                 " — use `divide` for real division"
             } else {
                 ""
@@ -2471,6 +2579,8 @@ fn non_measure_kind(t: &Type) -> Option<&'static str> {
         Type::Likelihood { .. } => Some("a likelihood"),
         Type::RngState => Some("an rng state"),
         Type::Module => Some("a module"),
+        Type::Tangent(_) => Some("a tangent"),
+        Type::Cotangent(_) => Some("a cotangent"),
     }
 }
 
@@ -2672,12 +2782,16 @@ fn nonscalar_shape_phrase(t: &Type) -> String {
 fn refuse_nonscalar_operand(
     inf: &mut Inferencer<'_, '_>,
     id: NodeId,
-    name: &str,
+    op: BuiltinId,
     args: &[ArgInfo],
     named: &[NamedInfo],
 ) -> Type {
+    let name = op.name();
     let offender = nonscalar_operand(args, named).unwrap_or(Type::Deferred);
-    let citation = if matches!(name, "land" | "lor" | "lxor" | "lnot") {
+    let citation = if matches!(
+        op,
+        BuiltinId::Land | BuiltinId::Lor | BuiltinId::Lxor | BuiltinId::Lnot
+    ) {
         "spec §07 \"Logic and conditionals\" gives the logical operators the scalar \
          domain `booleans`"
             .to_string()
@@ -2694,7 +2808,7 @@ fn refuse_nonscalar_operand(
          length"
             .to_string()
     } else {
-        let dotted = if name == "lnot" {
+        let dotted = if op == BuiltinId::Lnot {
             format!("`{name}.(a)`")
         } else {
             format!("`{name}.(a, b)`")
@@ -2905,11 +3019,12 @@ pub(crate) fn collection_domain_head(name: &str) -> Option<(&'static str, &'stat
 fn refuse_broadcast_collection_cell(
     inf: &mut Inferencer<'_, '_>,
     id: NodeId,
-    name: &str,
+    op: BuiltinId,
     section: &str,
     domain: &str,
     cell: &Type,
 ) -> Type {
+    let name = op.name();
     inf.diags.push(crate::Diagnostic::error_at(
         id,
         format!(
@@ -2919,7 +3034,7 @@ fn refuse_broadcast_collection_cell(
              spelling means something only over a NESTED array (§03 \"Arrays\"), whose \
              elements are themselves arrays.",
             scalar_cell_phrase(cell),
-            collection_domain_remedy(name)
+            collection_domain_remedy(op)
         ),
     ));
     Type::Failed(format!("`{name}` broadcast over scalar elements").into())
@@ -2943,8 +3058,9 @@ pub(crate) const AGGREGATE_ELIGIBLE_REDUCTIONS: &[&str] = &[
 ///
 /// The StableHLO emitter's `ops::collection_domain_remedy` is the same sentence for the
 /// same reason, so the two refusals name the same remedies.
-fn collection_domain_remedy(name: &str) -> String {
-    let bare = if name == "quantile" {
+fn collection_domain_remedy(op: BuiltinId) -> String {
+    let name = op.name();
+    let bare = if op == BuiltinId::Quantile {
         "quantile(v, p)".to_string()
     } else {
         format!("{name}(v)")
@@ -2997,39 +3113,54 @@ fn softmax_type(cell: &Type) -> Option<Type> {
     })
 }
 
-fn broadcast_collection_cell(name: &str, cell: &Type) -> Option<Type> {
+fn broadcast_collection_cell(op: Option<BuiltinId>, cell: &Type) -> Option<Type> {
     let elem = match cell {
         Type::Array { elem, .. } | Type::TVector { elem, .. } => elem.as_ref(),
         _ => return None,
     };
-    match name {
-        "sum" | "prod" | "mean" | "maximum" | "minimum" => match reduce_type(name, Some(cell)) {
+    match op {
+        Some(
+            BuiltinId::Sum
+            | BuiltinId::Prod
+            | BuiltinId::Mean
+            | BuiltinId::Maximum
+            | BuiltinId::Minimum,
+        ) => match reduce_type(op, Some(cell)) {
             Type::Deferred => None,
             t => Some(t),
         },
-        "var" | "std" | "median" | "quantile" | "l1norm" | "l2norm" | "linfnorm" | "logsumexp" => {
-            matches!(elem, Type::Scalar(_)).then_some(Type::Scalar(ScalarType::Real))
-        }
-        "cumsum" | "cumprod" if bool_elem_array(Some(cell)) => {
+        Some(
+            BuiltinId::Var
+            | BuiltinId::Std
+            | BuiltinId::Median
+            | BuiltinId::Quantile
+            | BuiltinId::L1norm
+            | BuiltinId::L2norm
+            | BuiltinId::Linfnorm
+            | BuiltinId::Logsumexp,
+        ) => matches!(elem, Type::Scalar(_)).then_some(Type::Scalar(ScalarType::Real)),
+        Some(BuiltinId::Cumsum | BuiltinId::Cumprod) if bool_elem_array(Some(cell)) => {
             Some(cumulative_bool_type(Some(cell)))
         }
-        "cumsum" | "cumprod" | "cummax" | "cummin" => Some(cell.clone()),
-        "softmax" | "logsoftmax" => softmax_type(cell),
-        "lany" | "lall" => Some(Type::Scalar(ScalarType::Boolean)),
-        "lengthof" => Some(Type::Scalar(ScalarType::Integer)),
-        "sizeof" => Some(sizeof_type(Some(cell))),
-        "indicesof" | "indicesof0" => match indices_type(Some(cell)) {
+        Some(BuiltinId::Cumsum | BuiltinId::Cumprod | BuiltinId::Cummax | BuiltinId::Cummin) => {
+            Some(cell.clone())
+        }
+        Some(BuiltinId::Softmax | BuiltinId::Logsoftmax) => softmax_type(cell),
+        Some(BuiltinId::Lany | BuiltinId::Lall) => Some(Type::Scalar(ScalarType::Boolean)),
+        Some(BuiltinId::Lengthof) => Some(Type::Scalar(ScalarType::Integer)),
+        Some(BuiltinId::Sizeof) => Some(sizeof_type(Some(cell))),
+        Some(BuiltinId::Indicesof | BuiltinId::Indicesof0) => match indices_type(Some(cell)) {
             result @ Type::Array { .. } => Some(result),
             _ => None,
         },
-        "det" | "logabsdet" => (flatten_dims(cell).len() == 2).then(|| {
-            Type::Scalar(if name == "logabsdet" {
+        Some(BuiltinId::Det | BuiltinId::Logabsdet) => (flatten_dims(cell).len() == 2).then(|| {
+            Type::Scalar(if op == Some(BuiltinId::Logabsdet) {
                 ScalarType::Real
             } else {
                 elem_scalar_kind_of(cell).unwrap_or(ScalarType::Real)
             })
         }),
-        "lower_cholesky" | "inv" => {
+        Some(BuiltinId::LowerCholesky | BuiltinId::Inv) => {
             let shape = flatten_dims(cell);
             (shape.len() == 2).then(|| Type::Array {
                 shape: shape.into_boxed_slice(),
@@ -3182,12 +3313,13 @@ fn convolution_type(
 /// - `median` — `Real`, matching its catalogue row and for the reason recorded
 ///   there: §07 averages two order statistics at even $n$, so `median([1, 2])` is
 ///   `1.5`.
-fn reduced_scalar(head: &str, elem: ScalarType) -> ScalarType {
-    match (head, elem) {
-        ("sum" | "prod", ScalarType::Boolean) => ScalarType::Integer,
-        ("sum" | "prod" | "maximum" | "minimum", e) => e,
-        ("lany" | "lall", _) => ScalarType::Boolean,
-        ("mean", ScalarType::Complex) => ScalarType::Complex,
+fn reduced_scalar(op: Option<BuiltinId>, elem: ScalarType) -> ScalarType {
+    use BuiltinId::{Lall, Lany, Maximum, Mean, Minimum, Prod, Sum};
+    match (op, elem) {
+        (Some(Sum | Prod), ScalarType::Boolean) => ScalarType::Integer,
+        (Some(Sum | Prod | Maximum | Minimum), e) => e,
+        (Some(Lany | Lall), _) => ScalarType::Boolean,
+        (Some(Mean), ScalarType::Complex) => ScalarType::Complex,
         _ => ScalarType::Real,
     }
 }
@@ -3272,11 +3404,11 @@ fn neutral_axis_scan(inf: &Inferencer<'_, '_>, node: NodeId, bare: &mut Option<(
         let Node::Call(c) = inf.module.node(node) else {
             continue;
         };
-        if let flatppl_core::CallHead::Builtin(op) = c.head {
-            let name = inf.module.resolve(op);
-            if name == "aggregate" || name == "metricsum" {
-                continue;
-            }
+        if matches!(
+            c.head,
+            flatppl_core::CallHead::Builtin(BuiltinId::Aggregate | BuiltinId::Metricsum)
+        ) {
+            continue;
         }
         pending.extend(c.named.iter().rev().map(|n| n.value));
         pending.extend(c.args.iter().rev().copied());
@@ -3397,11 +3529,10 @@ fn variance_container_scan(
             continue;
         };
         if let flatppl_core::CallHead::Builtin(op) = c.head {
-            let name = inf.module.resolve(op);
-            if name == "aggregate" || name == "metricsum" {
+            if op == BuiltinId::Aggregate || op == BuiltinId::Metricsum {
                 continue;
             }
-            if (name == "get" || name == "get0") && c.args.len() >= 2 {
+            if (op == BuiltinId::Get || op == BuiltinId::Get0) && c.args.len() >= 2 {
                 let variance_marked = c.args[1..].iter().any(
                     |&i| matches!(inf.module.node(i), Node::Axis(ax) if ax.variance.is_some()),
                 );
@@ -3623,9 +3754,7 @@ fn metricsum_output_axes(
     let Node::Call(c) = inf.module.node(node) else {
         return None;
     };
-    if !matches!(c.head, flatppl_core::CallHead::Builtin(op)
-        if inf.module.resolve(op) == "vector")
-    {
+    if !matches!(c.head, flatppl_core::CallHead::Builtin(BuiltinId::Vector)) {
         return None;
     }
     let mut out = Vec::new();
@@ -3666,11 +3795,11 @@ fn variance_axis_occurrences(
         let Node::Call(c) = inf.module.node(node) else {
             continue;
         };
-        if let flatppl_core::CallHead::Builtin(op) = c.head {
-            let name = inf.module.resolve(op);
-            if name == "aggregate" || name == "metricsum" {
-                continue;
-            }
+        if matches!(
+            c.head,
+            flatppl_core::CallHead::Builtin(BuiltinId::Aggregate | BuiltinId::Metricsum)
+        ) {
+            continue;
         }
         pending.extend(c.named.iter().rev().map(|n| n.value));
         pending.extend(c.args.iter().rev().copied());
@@ -3694,17 +3823,17 @@ fn flip_variance(v: Variance) -> Variance {
 }
 
 fn aggregate_result_kind(inf: &Inferencer<'_, '_>, args: &[ArgInfo]) -> Option<ScalarType> {
-    let Node::Const(op) = inf.module.node(args.first()?.0) else {
+    let Some(ConstRef::Builtin(op)) = inf.module.const_ref(args.first()?.0) else {
         return None;
     };
-    let head = inf.module.resolve(*op);
-    match head {
-        "median" => Some(ScalarType::Real),
-        "lany" | "lall" => Some(ScalarType::Boolean),
-        "sum" | "prod" | "maximum" | "minimum" | "mean" | "var" | "std" => args
+    use BuiltinId::{Lall, Lany, Maximum, Mean, Median, Minimum, Prod, Std, Sum, Var};
+    match op {
+        Median => Some(ScalarType::Real),
+        Lany | Lall => Some(ScalarType::Boolean),
+        Sum | Prod | Maximum | Minimum | Mean | Var | Std => args
             .get(2)
             .and_then(|a| aggregate_body_scalar_kind(inf, a.0))
-            .map(|elem| reduced_scalar(head, elem)),
+            .map(|elem| reduced_scalar(Some(op), elem)),
         _ => None,
     }
 }
@@ -3718,7 +3847,7 @@ fn aggregate_body_scalar_kind(inf: &Inferencer<'_, '_>, mut node: NodeId) -> Opt
             return Some(kind);
         }
         node = match inf.module.node(node) {
-            Node::Call(call) if matches!(call.head, CallHead::Builtin(op) if inf.module.resolve(op) == "get") => {
+            Node::Call(call) if matches!(call.head, CallHead::Builtin(BuiltinId::Get)) => {
                 *call.args.first()?
             }
             Node::Ref(r) if matches!(r.ns, flatppl_core::RefNs::SelfMod) => {
@@ -3779,10 +3908,10 @@ fn cumulative_bool_type(a: Option<&Type>) -> Type {
     }
 }
 
-fn reduce_type(head: &str, a: Option<&Type>) -> Type {
+fn reduce_type(op: Option<BuiltinId>, a: Option<&Type>) -> Type {
     match a {
         Some(Type::Array { elem, .. }) => match elem.as_ref() {
-            Type::Scalar(s) => Type::Scalar(reduced_scalar(head, *s)),
+            Type::Scalar(s) => Type::Scalar(reduced_scalar(op, *s)),
             other => other.clone(),
         },
         Some(Type::Any) => Type::Any,
@@ -3827,16 +3956,16 @@ fn reduce_type(head: &str, a: Option<&Type>) -> Type {
 ///
 /// `Unknown` whenever [`table_reduction_type`] declines to produce a record, so the
 /// two never disagree about whether a record is being described.
-fn table_reduction_valueset(head: &str, a: Option<&Type>) -> ValueSet {
-    let Type::Record(fields) = table_reduction_type(head, a) else {
+fn table_reduction_valueset(op: Option<BuiltinId>, a: Option<&Type>) -> ValueSet {
+    let Type::Record(fields) = table_reduction_type(op, a) else {
         return ValueSet::Unknown;
     };
     ValueSet::RecordSet(
         fields
             .iter()
             .map(|(name, ty)| {
-                let set = match head {
-                    "var" | "std" => ValueSet::NonNegReals,
+                let set = match op {
+                    Some(BuiltinId::Var | BuiltinId::Std) => ValueSet::NonNegReals,
                     _ => ValueSet::natural_of(ty),
                 };
                 (*name, set)
@@ -3845,7 +3974,7 @@ fn table_reduction_valueset(head: &str, a: Option<&Type>) -> ValueSet {
     )
 }
 
-fn table_reduction_type(head: &str, a: Option<&Type>) -> Type {
+fn table_reduction_type(op: Option<BuiltinId>, a: Option<&Type>) -> Type {
     let Some(Type::Table { columns, .. }) = a else {
         return Type::Deferred;
     };
@@ -3855,7 +3984,7 @@ fn table_reduction_type(head: &str, a: Option<&Type>) -> Type {
     // Shares `reduced_scalar` with the array form, so the two agree on a rule that
     // was checked against §07's formulas rather than on whatever each happened to do.
     let per_column = |col: &Type| match col {
-        Type::Scalar(s) => Type::Scalar(reduced_scalar(head, *s)),
+        Type::Scalar(s) => Type::Scalar(reduced_scalar(op, *s)),
         other => other.clone(),
     };
     Type::Record(
@@ -3951,8 +4080,14 @@ fn get_array_type(
     let mut retained = Vec::new();
     for (dim, (node, ty, _)) in shape.iter().zip(selectors) {
         match inf.module.node(*node) {
-            Node::Const(name) if inf.module.resolve(*name) == "all" => retained.push(*dim),
-            Node::Const(name) if inf.module.resolve(*name) == "only" && *dim == Dim::Static(1) => {}
+            Node::Const(name)
+                if inf.module.const_of(*name) == Some(ConstRef::Builtin(BuiltinId::All)) =>
+            {
+                retained.push(*dim)
+            }
+            Node::Const(name)
+                if inf.module.const_of(*name) == Some(ConstRef::Builtin(BuiltinId::Only))
+                    && *dim == Dim::Static(1) => {}
             Node::Axis(_) | Node::Lit(Scalar::Int(_)) => {}
             _ => match ty {
                 Type::Scalar(ScalarType::Integer) => {}
@@ -4155,18 +4290,27 @@ fn set_element_type_at(
     *budget -= 1;
     let module = &*inf.module;
     match module.node(node) {
-        Node::Const(sym) => match module.resolve(*sym) {
-            "reals" | "posreals" | "nonnegreals" | "unitinterval" => Type::Scalar(ScalarType::Real),
-            "integers" | "posintegers" | "nonnegintegers" => Type::Scalar(ScalarType::Integer),
-            "booleans" => Type::Scalar(ScalarType::Boolean),
-            "complexes" => Type::Scalar(ScalarType::Complex),
-            "rngstates" => Type::RngState,
-            "anything" => Type::Any,
+        Node::Const(sym) => match module.const_of(*sym) {
+            Some(ConstRef::Builtin(BuiltinId::Reals | BuiltinId::Posreals))
+            | Some(ConstRef::Builtin(BuiltinId::Nonnegreals | BuiltinId::Unitinterval)) => {
+                Type::Scalar(ScalarType::Real)
+            }
+            Some(ConstRef::Builtin(
+                BuiltinId::Integers | BuiltinId::Posintegers | BuiltinId::Nonnegintegers,
+            )) => Type::Scalar(ScalarType::Integer),
+            Some(ConstRef::Builtin(BuiltinId::Booleans)) => Type::Scalar(ScalarType::Boolean),
+            Some(ConstRef::Builtin(BuiltinId::Complexes)) => Type::Scalar(ScalarType::Complex),
+            Some(ConstRef::Builtin(BuiltinId::Rngstates)) => Type::RngState,
+            Some(ConstRef::Builtin(BuiltinId::Anything)) => Type::Any,
             _ => Type::Deferred,
         },
         Node::Call(c) => match c.head {
             flatppl_core::CallHead::Builtin(op) => match module.resolve(op).to_string().as_str() {
                 "interval" => Type::Scalar(ScalarType::Real),
+                "tangentset" | "cotangentset" => {
+                    let c = c.clone();
+                    ad::set_member(inf, &c)
+                }
                 "cartpow" => {
                     // `cartpow(S, size)` where `size` is an integer (1-D) or a
                     // vector of positive integers (multi-axis), §03 "Cartesian
@@ -4314,10 +4458,7 @@ fn measure_domain(m: Option<&Type>) -> Type {
 fn selector_field_names(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<Vec<Box<str>>> {
     match inf.module.node(node).clone() {
         Node::Lit(Scalar::Str(s)) => Some(vec![s]),
-        Node::Call(c)
-            if matches!(c.head, CallHead::Builtin(op)
-                if inf.module.resolve(op) == "vector") =>
-        {
+        Node::Call(c) if matches!(c.head, CallHead::Builtin(BuiltinId::Vector)) => {
             let names: Option<Vec<Box<str>>> = c
                 .args
                 .iter()
@@ -4500,7 +4641,7 @@ fn disintegrate_type(inf: &mut Inferencer<'_, '_>, call: &Call, args: &[ArgInfo]
                     Node::Lit(Scalar::Int(_)) => Some(1),
                     Node::Packed(p @ flatppl_core::Packed::Int(_)) => Some(p.len()),
                     Node::Call(c)
-                        if matches!(c.head, CallHead::Builtin(op) if inf.module.resolve(op) == "vector")
+                        if matches!(c.head, CallHead::Builtin(BuiltinId::Vector))
                             && c.args.iter().all(|n| {
                                 matches!(inf.module.node(*n), Node::Lit(Scalar::Int(_)))
                             }) =>
@@ -4648,7 +4789,6 @@ fn poisson_process_type(args: &[ArgInfo]) -> Type {
 /// for [`poisson_process_type`].
 fn binned_poisson_process_type(
     inf: &mut Inferencer<'_, '_>,
-    name: &str,
     args: &[ArgInfo],
     named: &[NamedInfo],
 ) -> Type {
@@ -4723,7 +4863,12 @@ fn binned_poisson_process_type(
     }
     match (args.first(), args.get(1)) {
         (Some((_, bins, _)), Some((_, Type::Measure { .. }, _))) if !open(bins) => {
-            match distribution_domain(inf, name, args, named) {
+            match distribution_domain(
+                inf,
+                BuiltinId::Dist(DistId::BinnedPoissonProcess),
+                args,
+                named,
+            ) {
                 Some(domain) => Type::Measure {
                     domain: Box::new(domain),
                     mass: Mass::Deferred,
@@ -4913,9 +5058,7 @@ fn output_axis_names(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<Vec<Symbo
     let Node::Call(c) = inf.module.node(node) else {
         return None;
     };
-    if !matches!(c.head, flatppl_core::CallHead::Builtin(op)
-        if inf.module.resolve(op) == "vector")
-    {
+    if !matches!(c.head, flatppl_core::CallHead::Builtin(BuiltinId::Vector)) {
         return None;
     }
     let mut out = Vec::new();
@@ -4960,23 +5103,24 @@ fn collect_axis_dims(
         let Node::Call(c) = inf.module.node(node) else {
             continue;
         };
-        if let flatppl_core::CallHead::Builtin(op) = c.head {
-            let name = inf.module.resolve(op);
-            if (name == "get" || name == "get0") && !c.args.is_empty() {
-                let arr_ty = inf.node_annotation(c.args[0]).0;
-                let flat = flatten_dims(&arr_ty);
-                for (k, &idx) in c.args.iter().enumerate().skip(1) {
-                    if let Node::Axis(ax) = inf.module.node(idx)
-                        && let Some(&d) = flat.get(k - 1)
-                    {
-                        out.entry(ax.name).or_insert(d);
-                    }
+        if matches!(
+            c.head,
+            flatppl_core::CallHead::Builtin(BuiltinId::Get | BuiltinId::Get0)
+        ) && !c.args.is_empty()
+        {
+            let arr_ty = inf.node_annotation(c.args[0]).0;
+            let flat = flatten_dims(&arr_ty);
+            for (k, &idx) in c.args.iter().enumerate().skip(1) {
+                if let Node::Axis(ax) = inf.module.node(idx)
+                    && let Some(&d) = flat.get(k - 1)
+                {
+                    out.entry(ax.name).or_insert(d);
                 }
-                // The first binding fixes each extent. Later body nodes cannot
-                // change the output shape once every requested axis has a binding.
-                if output_axes.iter().all(|axis| out.contains_key(axis)) {
-                    return;
-                }
+            }
+            // The first binding fixes each extent. Later body nodes cannot
+            // change the output shape once every requested axis has a binding.
+            if output_axes.iter().all(|axis| out.contains_key(axis)) {
+                return;
             }
         }
         pending.extend(c.args.iter().rev().copied());
@@ -5236,7 +5380,7 @@ fn kernel_joint_result_type(inf: &mut Inferencer<'_, '_>, callee: NodeId) -> Opt
                 let CallHead::Builtin(op) = c.head else {
                     return None;
                 };
-                if inf.module.resolve(op) != "joint" {
+                if op != BuiltinId::Joint {
                     return None;
                 }
                 break c.clone();
@@ -5374,10 +5518,15 @@ fn ksuperpose_type(
                 out.extend(p.iter());
                 true
             }
-            Node::Call(call) if matches!(call.head, CallHead::Builtin(op) if inf.module.resolve(op) == "vector") => {
+            Node::Call(call) if matches!(call.head, CallHead::Builtin(BuiltinId::Vector)) => {
                 call.args.iter().all(|&n| literal_cells(inf, n, out))
             }
-            Node::Call(call) if matches!(call.head, CallHead::Builtin(op) if matches!(inf.module.resolve(op), "rowstack" | "colstack" | "array")) => {
+            Node::Call(call)
+                if matches!(
+                    call.head,
+                    CallHead::Builtin(BuiltinId::Rowstack | BuiltinId::Colstack | BuiltinId::Array)
+                ) =>
+            {
                 call.args
                     .first()
                     .is_some_and(|&n| literal_cells(inf, n, out))
@@ -5432,12 +5581,16 @@ fn ksuperpose_weights_check(inf: &mut Inferencer<'_, '_>, node: NodeId, ty: &Typ
         }
         let node = resolve_binding_refs(inf, node);
         match inf.module.node(node) {
-            Node::Call(call) if matches!(call.head, CallHead::Builtin(op) if inf.module.resolve(op) == "vector") => {
-                call.args
-                    .iter()
-                    .any(|&n| written_string_cell(inf, n, depth - 1))
-            }
-            Node::Call(call) if matches!(call.head, CallHead::Builtin(op) if matches!(inf.module.resolve(op), "rowstack" | "colstack" | "array")) => {
+            Node::Call(call) if matches!(call.head, CallHead::Builtin(BuiltinId::Vector)) => call
+                .args
+                .iter()
+                .any(|&n| written_string_cell(inf, n, depth - 1)),
+            Node::Call(call)
+                if matches!(
+                    call.head,
+                    CallHead::Builtin(BuiltinId::Rowstack | BuiltinId::Colstack | BuiltinId::Array)
+                ) =>
+            {
                 call.args
                     .first()
                     .is_some_and(|&n| written_string_cell(inf, n, depth - 1))
@@ -5469,15 +5622,20 @@ fn ksuperpose_weights_check(inf: &mut Inferencer<'_, '_>, node: NodeId, ty: &Typ
 }
 
 /// Resolve a bare measure constructor or its alias to the catalogue name.
-fn ksuperpose_constructor_name(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<String> {
+fn ksuperpose_constructor(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<CatalogueId> {
     let mut node = node;
     for _ in 0..64 {
         match inf.module.node(node) {
-            Node::Const(sym) => return Some(inf.module.resolve(*sym).to_string()),
+            Node::Const(_) => return CatalogueId::of_const(inf.module.const_ref(node)?),
             Node::Ref(Ref {
                 ns: RefNs::Module(_),
-                name,
-            }) => return Some(inf.module.resolve(*name).to_string()),
+                ..
+            }) => {
+                return inf
+                    .module_catalogue_ref(node)
+                    .and_then(|c| c.id)
+                    .map(CatalogueId::Member);
+            }
             Node::Ref(r) if r.ns == RefNs::SelfMod => {
                 let binding = inf.module.binding_by_name(r.name)?;
                 node = inf.module.binding(binding).rhs;
@@ -5492,14 +5650,12 @@ fn ksuperpose_constructor_name(inf: &Inferencer<'_, '_>, node: NodeId) -> Option
 /// the mass inferred from their body.
 fn ksuperpose_component_mass(inf: &Inferencer<'_, '_>, node: NodeId, ty: &Type) -> Mass {
     match component_mass(inf, node, ty) {
-        Mass::Unknown => match ksuperpose_constructor_name(inf, node) {
-            Some(name) if crate::distribution_param_names(&name).is_some() => {
-                crate::builtin_catalogue()
-                    .distribution_mass(&name)
-                    .unwrap_or(Mass::Unknown)
-            }
-            Some(name) if name == "Dirac" => Mass::Normalized,
-            _ => Mass::Unknown,
+        Mass::Unknown => match ksuperpose_constructor(inf, node) {
+            Some(CatalogueId::Base(BuiltinId::Dirac)) => Mass::Normalized,
+            Some(id) => crate::builtin_catalogue()
+                .distribution_mass_of(id)
+                .unwrap_or(Mass::Unknown),
+            None => Mass::Unknown,
         },
         known => known,
     }
@@ -5546,9 +5702,10 @@ fn reification_type(
     inf: &mut Inferencer<'_, '_>,
     id: NodeId,
     call: &Call,
-    name: &str,
+    op: BuiltinId,
     args: &[ArgInfo],
 ) -> (Type, Phase) {
+    let name = op.name();
     // Boundary entries whose target ref is a `%local` placeholder — that entry
     // IS the placeholder's declaration (spec §04), under either origin tag. The
     // auto-trace itself only ever records `elementof` leaves, but FlatPIR may
@@ -5723,7 +5880,7 @@ fn reification_type(
     }
     // Boundaries cut before tracing. kernelof absorbs the remaining draws,
     // while functionof must have no free draw in its reified graph.
-    if name == "functionof"
+    if op == BuiltinId::Functionof
         && let Some((body, _, _)) = args.first()
     {
         let captures = captured_draws(inf, *body, &boundary_targets);
@@ -5825,10 +5982,11 @@ fn unbound_parameter(
             }
             Node::Ref(r) if matches!(r.ns, RefNs::Module(_)) => return Some(node),
             Node::Call(c) => {
-                if matches!(c.head, CallHead::Builtin(h) if inf.module.resolve(h) == "elementof") {
+                if matches!(c.head, CallHead::Builtin(BuiltinId::Elementof)) {
                     return Some(node);
                 }
                 pending.extend(inf.module.node(node).children());
+                pending.extend(inf.module.derivative_boundary_nodes(node));
             }
             _ => {}
         }
@@ -5877,16 +6035,18 @@ fn undeclared_placeholders(
                 continue;
             }
             Node::Call(c)
-                if c.inputs.is_some()
-                    && matches!(c.head, CallHead::Builtin(h)
-                        if matches!(module.resolve(h), "functionof" | "kernelof")) =>
+                if c.is_reification()
+                    && matches!(
+                        c.head,
+                        CallHead::Builtin(BuiltinId::Functionof | BuiltinId::Kernelof)
+                    ) =>
             {
                 continue;
             }
             _ => {}
         }
         let start = pending.len();
-        module.node(id).for_each_child(|child| pending.push(child));
+        module.for_each_child(id, |child| pending.push(child));
         pending[start..].reverse();
     }
     found
@@ -5941,7 +6101,7 @@ fn captured_draws(
     let module = &*inf.module;
     let is_draw = |id: NodeId| {
         matches!(module.node(id), Node::Call(c)
-            if matches!(c.head, CallHead::Builtin(h) if module.resolve(h) == "draw"))
+            if matches!(c.head, CallHead::Builtin(BuiltinId::Draw)))
     };
     // A node whose phase is settled and not stochastic has no stochastic
     // descendant. `None` means the walk has not typed it yet: do not prune.
@@ -5982,7 +6142,7 @@ fn captured_draws(
             // A `%local` placeholder is this reification's own input, and a
             // cross-module binding cannot be stochastic (see above).
             Node::Ref(_) => continue,
-            Node::Call(c) if c.inputs.is_some() => {
+            Node::Call(c) if c.is_reification() => {
                 let head_is =
                     |n: &str| matches!(c.head, CallHead::Builtin(h) if module.resolve(h) == n);
                 // `kernelof` absorbs its whole body; and a reification that
@@ -6034,6 +6194,7 @@ fn captured_draws(
                 .node(id)
                 .children()
                 .into_iter()
+                .chain(module.derivative_boundary_nodes(id).iter().copied())
                 .rev()
                 .map(|c| (c, scope)),
         );
@@ -6143,7 +6304,7 @@ fn disintegrate_kernel_obstype(inf: &mut Inferencer<'_, '_>, mut node: NodeId) -
     let Node::Call(get_call) = inf.module.node(node).clone() else {
         return None;
     };
-    if !matches!(get_call.head, CallHead::Builtin(op) if inf.module.resolve(op) == "get") {
+    if !matches!(get_call.head, CallHead::Builtin(BuiltinId::Get)) {
         return None;
     }
     // arg[0] = tuple ref, arg[1] = index literal 1 (1-based first component)
@@ -6168,7 +6329,7 @@ fn disintegrate_kernel_obstype(inf: &mut Inferencer<'_, '_>, mut node: NodeId) -
     let Node::Call(dis_call) = inf.module.node(tuple_node).clone() else {
         return None;
     };
-    if !matches!(dis_call.head, CallHead::Builtin(op) if inf.module.resolve(op) == "disintegrate") {
+    if !matches!(dis_call.head, CallHead::Builtin(BuiltinId::Disintegrate)) {
         return None;
     }
     // Recover the selector field names (arg[0]) and the joint's record domain (arg[1]).
@@ -6592,11 +6753,10 @@ fn user_call_type(
     if let Node::Call(wrapper) = inf.module.node(resolved)
         && let CallHead::Builtin(op) = wrapper.head
     {
-        let op = inf.module.resolve(op).to_string();
         let components = wrapper.args.to_vec();
-        match op.as_str() {
-            "fchain" => return composed_call_type(inf, &components, args, named),
-            "broadcasted" if !components.is_empty() => {
+        match op {
+            BuiltinId::Fchain => return composed_call_type(inf, &components, args, named),
+            BuiltinId::Broadcasted if !components.is_empty() => {
                 let head = components[0];
                 let mut lifted = vec![(
                     head,
@@ -6606,14 +6766,14 @@ fn user_call_type(
                 lifted.extend_from_slice(args);
                 return broadcast_type(inf, resolved, &lifted, named);
             }
-            "bijection" if !components.is_empty() => {
+            BuiltinId::Bijection if !components.is_empty() => {
                 return ordinary_call_type(inf, components[0], args, named);
             }
-            "kchain" | "jointchain"
+            BuiltinId::Kchain | BuiltinId::Jointchain
                 if components.len() >= 2
                     && matches!(inf.lookup_type(components[0]), Some(Type::Kernel { .. })) =>
             {
-                return chain_application_type(inf, &op, &components, args, named);
+                return chain_application_type(inf, op.name(), &components, args, named);
             }
             _ => {}
         }
@@ -7132,7 +7292,7 @@ fn reified_body(inf: &Inferencer<'_, '_>, mut node: NodeId) -> Option<NodeId> {
                 let binding = inf.module.binding_by_name(r.name)?;
                 node = inf.module.binding(binding).rhs;
             }
-            Node::Call(c) if c.inputs.is_some() => return c.args.first().copied(),
+            Node::Call(c) if c.is_reification() => return c.args.first().copied(),
             _ => return None,
         }
     }
@@ -7156,7 +7316,7 @@ fn pushfwd_codomain(
     let mut f_node = *f_node;
     let resolved = resolve_binding_refs(inf, f_node);
     if let Node::Call(call) = inf.module.node(resolved)
-        && matches!(call.head, CallHead::Builtin(name) if inf.module.resolve(name) == "bijection")
+        && matches!(call.head, CallHead::Builtin(BuiltinId::Bijection))
         && let Some(forward) = call.args.first()
     {
         f_node = *forward;
@@ -7214,7 +7374,7 @@ fn pushfwd_codomain(
     let sub = match (seed, builtin) {
         (Some(s), Some(op)) => {
             let application = Call {
-                head: CallHead::Builtin(op),
+                head: CallHead::of_symbol(inf.module, op),
                 args: s.iter().map(|arg| arg.0).collect(),
                 named: Box::new([]),
                 inputs: None,
@@ -7286,7 +7446,7 @@ fn joint_kernel_variate(inf: &mut Inferencer<'_, '_>, node: NodeId) -> Option<Ty
     let Node::Call(call) = inf.module.node(node).clone() else {
         return None;
     };
-    if !matches!(call.head, CallHead::Builtin(head) if inf.module.resolve(head) == "joint") {
+    if !matches!(call.head, CallHead::Builtin(BuiltinId::Joint)) {
         return None;
     }
     let mut variates = Vec::new();
@@ -7539,7 +7699,7 @@ pub(crate) fn local_reification(
                 let binding = inf.module.binding_by_name(r.name)?;
                 node = inf.module.binding(binding).rhs;
             }
-            Node::Call(c) if c.inputs.is_some() => return Some((node, *c.args.first()?)),
+            Node::Call(c) if c.is_reification() => return Some((node, *c.args.first()?)),
             Node::Call(c) if matches!(c.head, CallHead::User(_)) => {
                 node = crate::callable::forwarded_result(inf, node)?;
             }
@@ -7586,7 +7746,7 @@ fn collect_local_refs(inf: &Inferencer<'_, '_>, body: NodeId) -> HashMap<Symbol,
             }
             Node::Call(c) => {
                 let inner = match input_entries(inf, id) {
-                    Some(entries) if c.inputs.is_some() => {
+                    Some(entries) if c.is_reification() => {
                         let mut names = (*shadowed).clone();
                         names.extend(
                             entries
@@ -7603,6 +7763,12 @@ fn collect_local_refs(inf: &Inferencer<'_, '_>, body: NodeId) -> HashMap<Symbol,
                 }
                 stack.extend(c.args.iter().map(|&a| (a, Rc::clone(&inner))));
                 stack.extend(c.named.iter().map(|n| (n.value, Rc::clone(&inner))));
+                stack.extend(
+                    inf.module
+                        .derivative_boundary_nodes(id)
+                        .iter()
+                        .map(|&node| (node, Rc::clone(&inner))),
+                );
             }
             _ => {}
         }
@@ -7706,15 +7872,14 @@ fn broadcast_type(
             other => elems.push(other.clone()),
         }
     }
-    if let Node::Const(op) = inf.module.node(head_node)
-        && matches!(inf.module.resolve(*op), "div" | "mod")
+    if let Some(ConstRef::Builtin(op @ (BuiltinId::Div | BuiltinId::Mod))) =
+        inf.module.const_ref(head_node)
     {
-        let name = inf.module.resolve(*op).to_string();
-        if let Some(ty) = arity_check(inf, id, &name, &args[1..], named) {
+        if let Some(ty) = arity_check(inf, id, op, &args[1..], named) {
             return Ready(ty);
         }
-        let normalized = normalize_keyword_args(inf.module, &name, &args[1..], named);
-        let cell = integer_arithmetic_type(inf, &name, normalized.as_deref().unwrap_or(&args[1..]));
+        let normalized = normalize_keyword_args(inf.module, op, &args[1..], named);
+        let cell = integer_arithmetic_type(inf, op, normalized.as_deref().unwrap_or(&args[1..]));
         return Ready(match shape {
             Some(shape) if !matches!(cell, Type::Failed(_)) => Type::Array {
                 shape,
@@ -7759,10 +7924,10 @@ fn broadcast_type(
         // product of probability measures, mass 1 whatever its shape (§04, §06), exactly
         // as the shaped arm below records it.
         let distribution_head = match inf.module.node(head_node) {
-            Node::Const(op) => {
-                let name = inf.module.resolve(*op).to_string();
-                distribution_domain(inf, &name, &[], &[]).is_some()
-            }
+            Node::Const(_) => match inf.module.const_ref(head_node) {
+                Some(ConstRef::Builtin(op)) => distribution_domain(inf, op, &[], &[]).is_some(),
+                _ => false,
+            },
             _ => false,
         };
         return ordinary_call_type(inf, head_node, &cell_args, &cell_named).map(
@@ -7932,19 +8097,23 @@ fn broadcast_type(
         return Ready(Type::Deferred);
     };
     let op_name = inf.module.resolve(*op).to_string();
+    let op_id = match inf.module.const_ref(head_node) {
+        Some(ConstRef::Builtin(id)) => Some(id),
+        _ => None,
+    };
     if matches!(op_name.as_str(), "get" | "get0") && named.is_empty() {
         // Select from each collection cell, using the per-cell selector types.
         let cells: Vec<ArgInfo> = args[1..]
             .iter()
             .map(|(node, ty, phase)| (*node, cell_arg(ty), *phase))
             .collect();
-        let cell = get_type(inf, &cells, i64::from(op_name == "get"));
+        let cell = get_type(inf, &cells, i64::from(op_id == Some(BuiltinId::Get)));
         return Ready(Type::Array {
             shape,
             elem: Box::new(cell),
         });
     }
-    if op_name == "record" && args.len() == 1 && !named.is_empty() {
+    if op_id == Some(BuiltinId::Record) && args.len() == 1 && !named.is_empty() {
         if shape.len() != 1 {
             inf.diags.push(crate::Diagnostic::error_at(
                 id,
@@ -7957,7 +8126,7 @@ fn broadcast_type(
             nrows: shape[0],
         });
     }
-    if let Some(cell_domain) = distribution_domain(inf, &op_name, &[], &[]) {
+    if let Some(cell_domain) = op_id.and_then(|op| distribution_domain(inf, op, &[], &[])) {
         // Each element is an argument to the constructor, so a matrix parameter's
         // element must be a matrix too.
         let cell_args: Vec<ArgInfo> = args[1..]
@@ -7968,9 +8137,12 @@ fn broadcast_type(
             .iter()
             .map(|(s, n, t, p)| (*s, *n, cell_arg(t), *p))
             .collect();
-        let cells = normalize_keyword_args(inf.module, &op_name, &cell_args, &cell_named)
+        let cells = op_id
+            .and_then(|op| normalize_keyword_args(inf.module, op, &cell_args, &cell_named))
             .unwrap_or(cell_args);
-        if let Some(ty) = refuse_argument_outside_declared_shape(inf, &op_name, &cells, true) {
+        if let Some(ty) =
+            op_id.and_then(|op| refuse_argument_outside_declared_shape(inf, op, &cells, true))
+        {
             return Ready(ty);
         }
         return Ready(Type::Measure {
@@ -7990,7 +8162,9 @@ fn broadcast_type(
             .iter()
             .map(|(n, t, p)| (*n, cell_arg(t), *p))
             .collect();
-        if let Some(ty) = crate::boundary::refuse_point_outside_variate(inf, &op_name, &cells) {
+        if let Some(ty) =
+            op_id.and_then(|op| crate::boundary::refuse_point_outside_variate(inf, op, &cells))
+        {
             return Ready(ty);
         }
     }
@@ -8000,11 +8174,11 @@ fn broadcast_type(
     // domain and is refused, an array element is the legal nested case. Placed ahead of
     // the elementwise cell table because both answers are domain rulings, and because
     // the table's `_` arm is what used to swallow this whole family into `%deferred`.
-    if let Some((section, domain)) = collection_domain_head(&op_name) {
+    if let (Some((section, domain)), Some(op)) = (collection_domain_head(&op_name), op_id) {
         let cell = elems.first().cloned().unwrap_or(Type::Deferred);
         if matches!(cell, Type::Scalar(_)) {
             return Ready(refuse_broadcast_collection_cell(
-                inf, id, &op_name, section, domain, &cell,
+                inf, id, op, section, domain, &cell,
             ));
         }
         if has_real_array_domain(&op_name) && has_complex_elements(&cell) {
@@ -8045,16 +8219,21 @@ fn broadcast_type(
                 .iter()
                 .map(|(name, node, ty, phase)| (*name, *node, cell_arg(ty), *phase))
                 .collect();
-            let cells =
-                normalize_keyword_args(inf.module, &op_name, &cells, &cell_named).unwrap_or(cells);
-            if let Some(ty) = refuse_argument_outside_declared_shape(inf, &op_name, &cells, true) {
+            let cells = op_id
+                .and_then(|op| normalize_keyword_args(inf.module, op, &cells, &cell_named))
+                .unwrap_or(cells);
+            if let Some(ty) =
+                op_id.and_then(|op| refuse_argument_outside_declared_shape(inf, op, &cells, true))
+            {
                 return Ready(ty);
             }
             let inner = match op_name.as_str() {
                 "linsolve" if structural => linsolve_type(inf, id, &cells),
                 "cross" if structural => cross_type(inf, id, &cells),
                 "conv" | "crosscorr" if structural => convolution_type(inf, id, &op_name, &cells),
-                _ => function_result(inf.module, &op_name, &cells).unwrap_or(Type::Deferred),
+                _ => op_id
+                    .and_then(|op| function_result(inf, op, &cells))
+                    .unwrap_or(Type::Deferred),
             };
             if matches!(inner, Type::Failed(_)) {
                 return Ready(inner);
@@ -8064,7 +8243,7 @@ fn broadcast_type(
                 elem: Box::new(inner),
             });
         }
-        return Ready(match broadcast_collection_cell(&op_name, &cell) {
+        return Ready(match broadcast_collection_cell(op_id, &cell) {
             Some(inner) => Type::Array {
                 shape,
                 elem: Box::new(inner),
@@ -8083,11 +8262,11 @@ fn broadcast_type(
     if crate::catalogue::builtin().base_param_names(&op_name).is_some_and(|names| {
         fields.iter().all(|(n, _)| names.iter().any(|p| p == inf.module.resolve(*n)))
     }));
-    if let Some(domain) = operator_domain(&op_name)
+    if let Some(domain) = operator_domain(op_id)
         && !splat_cell
         && let Some(what) = elems
             .iter()
-            .find_map(|cell| operand_outside_operator_domain(&op_name, cell))
+            .find_map(|cell| op_id.and_then(|op| operand_outside_operator_domain(op, cell)))
     {
         inf.diags.push(crate::Diagnostic::error_at(
             id,
@@ -8112,9 +8291,12 @@ fn broadcast_type(
         .iter()
         .map(|(s, n, t, p)| (*s, *n, cell_arg(t), *p))
         .collect();
-    let cells =
-        normalize_keyword_args(inf.module, &op_name, &cell_args, &cell_named).unwrap_or(cell_args);
-    if let Some(ty) = refuse_argument_outside_declared_shape(inf, &op_name, &cells, true) {
+    let cells = op_id
+        .and_then(|op| normalize_keyword_args(inf.module, op, &cell_args, &cell_named))
+        .unwrap_or(cell_args);
+    if let Some(ty) =
+        op_id.and_then(|op| refuse_argument_outside_declared_shape(inf, op, &cells, true))
+    {
         return Ready(ty);
     }
 
@@ -8129,9 +8311,12 @@ fn broadcast_type(
             "complex" | "cis" | "real" | "imag" | "conj" | "abs" | "abs2" | "exp" | "log" | "sqrt"
             | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "asinh"
             | "acosh" | "atanh" | "invlogit" | "invprobit" | "logit" | "log1p" | "expm1"
-            | "loggamma" | "boolean" | "floor" | "ceil" | "round",
+            | "log1mexp" | "softplus" | "logaddexp" | "loggamma" | "boolean" | "floor" | "ceil"
+            | "round",
             _,
-        ) => function_result(inf.module, &op_name, &cells).unwrap_or(Type::Deferred),
+        ) => op_id
+            .and_then(|op| function_result(inf, op, &cells))
+            .unwrap_or(Type::Deferred),
         // The comparisons and the logical connectives, whose per-cell result is a
         // boolean whatever the cell kinds were (their catalogue rows all declare
         // `result: Scalar(Boolean)`). This is the ONLY route §07 gives an
@@ -8199,17 +8384,18 @@ mod broadcast_shape_join_tests {
 fn refuse_splat_onto_unnamed_variadic(
     inf: &mut Inferencer<'_, '_>,
     id: NodeId,
-    name: &str,
+    op: BuiltinId,
     cat: &crate::catalogue::Catalogue,
     args: &[ArgInfo],
 ) -> Type {
+    let name = op.name();
     let section = cat.base_param_section(name);
     let fields = splatted_field_names(inf, &args[0].1);
     // §07 "Field and element access": "`r.a` ≡ `get(r, "a")`", so dot access is the concise
     // spelling for pulling one field out.
-    let how = match name {
+    let how = match op {
         // The whole argument list is the variadic tail: every field becomes its own argument.
-        "cat" | "vector" => {
+        BuiltinId::Cat | BuiltinId::Vector => {
             let listed = fields
                 .iter()
                 .map(|f| format!("t.{f}"))
@@ -8225,7 +8411,7 @@ fn refuse_splat_onto_unnamed_variadic(
         }
         // A distinguished prefix plus a variadic tail: the aggregate is very likely the
         // CONTAINER, and what is missing is the selector.
-        "get" | "get0" => {
+        BuiltinId::Get | BuiltinId::Get0 => {
             let first = fields.first().map(String::as_str).unwrap_or("a");
             format!(
                 "pass the container and each selector explicitly, as in `{name}(t, \"{first}\")` \
@@ -8372,7 +8558,7 @@ fn written_size_check(
     // the single axis. Either way the elements are read as written.
     // A packed element has no node of its own, so the vector carries its blame.
     let axes: Vec<(NodeId, Option<i64>)> = match inf.module.node(size_node).clone() {
-        Node::Call(c) if matches!(c.head, CallHead::Builtin(op) if inf.module.resolve(op) == "vector") => {
+        Node::Call(c) if matches!(c.head, CallHead::Builtin(BuiltinId::Vector)) => {
             c.args.iter().map(|&a| (a, written_int(inf, a))).collect()
         }
         Node::Packed(p) => p
@@ -8418,11 +8604,12 @@ fn written_size_check(
 fn single_point_linspace_check(
     inf: &mut Inferencer<'_, '_>,
     id: NodeId,
-    name: &str,
+    op: BuiltinId,
     args: &[ArgInfo],
     named: &[NamedInfo],
 ) -> Option<Type> {
-    if !matches!(name, "linspace" | "extlinspace") {
+    let name = op.name();
+    if !matches!(op, BuiltinId::Linspace | BuiltinId::Extlinspace) {
         return None;
     }
     let node = |key: &str, pos: usize| named_or_positional_node(inf.module, named, args, key, pos);
@@ -8451,11 +8638,15 @@ fn single_point_linspace_check(
 /// its bins in that format. Edges that are not written out are checked at run time.
 fn bin_edges_check(
     inf: &mut Inferencer<'_, '_>,
-    name: &str,
+    op: BuiltinId,
     args: &[ArgInfo],
     named: &[NamedInfo],
 ) -> Option<Type> {
-    if !matches!(name, "bincounts" | "BinnedPoissonProcess") {
+    let name = op.name();
+    if !matches!(
+        op,
+        BuiltinId::Bincounts | BuiltinId::Dist(DistId::BinnedPoissonProcess)
+    ) {
         return None;
     }
     let bins = named_or_positional_node(inf.module, named, args, "bins", 0)?;
@@ -8543,7 +8734,7 @@ fn written_int(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<i64> {
             let CallHead::Builtin(op) = c.head else {
                 return None;
             };
-            if inf.module.resolve(op) != "neg" {
+            if op != BuiltinId::Neg {
                 return None;
             }
             let inner = *c.args.first()?;
@@ -8578,12 +8769,13 @@ fn nullary_kernel_tag(
 fn arity_check(
     inf: &mut Inferencer<'_, '_>,
     id: NodeId,
-    name: &str,
+    op: BuiltinId,
     args: &[ArgInfo],
     named: &[NamedInfo],
 ) -> Option<Type> {
+    let name = op.name();
     let cat = crate::catalogue::builtin();
-    let mut arity = cat.base_arity(name)?;
+    let mut arity = cat.base_arity_of(op)?;
     // A measure is a nullary kernel and takes no `kernel_input` (spec §07).
     let nullary = nullary_kernel_tag(inf, name, args, named);
     if nullary {
@@ -8592,14 +8784,20 @@ fn arity_check(
             max: arity.max.map(|m| m - 1),
         };
     }
-    let reading = arg_reading(inf, args, named, cat.base_takes_aggregate_whole(name), true)?;
+    let reading = arg_reading(
+        inf,
+        args,
+        named,
+        cat.base_takes_aggregate_whole_of(op),
+        true,
+    )?;
     let got = reading.count;
     // A splat onto a row whose variadic inputs are UNNAMED can never bind, whatever the
     // count, so this precedes the arity comparison: with a fitting column count the arity
     // would pass and the nameless row would then ACCEPT, and with a non-fitting one the
     // arity message would describe a count problem instead of the real one.
-    if reading.splatting && cat.base_has_unnamed_variadic(name) {
-        return Some(refuse_splat_onto_unnamed_variadic(inf, id, name, cat, args));
+    if reading.splatting && cat.base_has_unnamed_variadic_of(op) {
+        return Some(refuse_splat_onto_unnamed_variadic(inf, id, op, cat, args));
     }
     if arity.admits(got) {
         // Positional calls cannot introduce unknown names or double bindings.
@@ -8609,7 +8807,7 @@ fn arity_check(
         // The count is right; the names still have to be the declared ones. `?`
         // here means "this row declares none — accept the call", not a failure to
         // propagate; see `base_param_names` for which rows are nameless and why.
-        let mut names = cat.base_param_names(name)?.to_vec();
+        let mut names = cat.base_param_names_of(op)?.to_vec();
         if nullary {
             names.retain(|n| n != "kernel_input");
         }
@@ -8649,11 +8847,12 @@ fn arity_check(
 fn constructor_check(
     inf: &mut Inferencer<'_, '_>,
     id: NodeId,
-    name: &str,
+    op: BuiltinId,
     args: &[ArgInfo],
     named: &[NamedInfo],
 ) -> Option<Type> {
-    match name {
+    let name = op.name();
+    match op {
         // §03 "Cartesian product" defines the two spellings SEPARATELY and gives
         // each its own member type: `cartprod(S1, S2, ...)` yields "a set of
         // arrays, not a set of tuples", while "The keyword form `cartprod(a = S1,
@@ -8667,10 +8866,10 @@ fn constructor_check(
         // named argument was present and silently dropped every positional one:
         // `cartprod(reals, a = integers)` had value set `record(a = integers)` and
         // `elementof` of it yielded only the record field.
-        "cartprod" | "jointchain" if !args.is_empty() && !named.is_empty() => {
-            Some(refuse_mixed_product_spelling(inf, id, name))
+        BuiltinId::Cartprod | BuiltinId::Jointchain if !args.is_empty() && !named.is_empty() => {
+            Some(refuse_mixed_product_spelling(inf, id, op))
         }
-        "record" => {
+        BuiltinId::Record => {
             if let Some((field, node, _, _)) = named
                 .iter()
                 .find(|(_, _, ty, _)| matches!(ty, Type::Module))
@@ -8687,11 +8886,11 @@ fn constructor_check(
                 refuse_duplicate_field_names(inf, name, named)
             }
         }
-        "table" | "joint" | "jointchain" | "cartprod" => {
+        BuiltinId::Table | BuiltinId::Joint | BuiltinId::Jointchain | BuiltinId::Cartprod => {
             refuse_duplicate_field_names(inf, name, named)
         }
-        "vector" => refuse_mixed_string_array(inf, args),
-        "cat" => refuse_cat_string_vectors(inf, id, args),
+        BuiltinId::Vector => refuse_mixed_string_array(inf, args),
+        BuiltinId::Cat => refuse_cat_string_vectors(inf, id, args),
         _ => None,
     }
 }
@@ -8730,8 +8929,7 @@ fn written_vector_is_string(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<bo
                 node = inf.module.binding(binding).rhs;
             }
             Node::Packed(_) => return Some(false),
-            Node::Call(call) if matches!(call.head, CallHead::Builtin(head) if inf.module.resolve(head) == "vector") =>
-            {
+            Node::Call(call) if matches!(call.head, CallHead::Builtin(BuiltinId::Vector)) => {
                 let mut kind = None;
                 for &child in call.args.iter() {
                     let child_kind = if written_string(inf, child).is_some() {
@@ -8759,8 +8957,9 @@ fn written_vector_is_string(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<bo
 
 /// Reject a set or measure product written with both positional and keyword
 /// components. Mirrors [`refuse_mixed_joint_spelling`], which owns `joint`.
-fn refuse_mixed_product_spelling(inf: &mut Inferencer<'_, '_>, id: NodeId, name: &str) -> Type {
-    let (kind, produces) = if name == "cartprod" {
+fn refuse_mixed_product_spelling(inf: &mut Inferencer<'_, '_>, id: NodeId, op: BuiltinId) -> Type {
+    let name = op.name();
+    let (kind, produces) = if op == BuiltinId::Cartprod {
         (
             "set",
             "a set of arrays (positional) or a set of records (keyword)",
@@ -8954,81 +9153,87 @@ enum SpecialArity {
 /// from the row and returns before this table is consulted, and duplicating the
 /// count here would give one rule two sources. `functionof` and `kernelof` are
 /// absent for a different reason: a reification is typed on the
-/// `call.inputs.is_some()` path, which returns above this check. `ksuperpose` is
+/// `call.is_reification()` path, which returns above this check. `ksuperpose` is
 /// absent for a third: [`ksuperpose_type`] already implements the same §04 rule
 /// with a message naming its two inputs, so a second copy here would report one
 /// defect twice in different words.
-fn special_arity(name: &str) -> Option<(SpecialArity, &'static str)> {
+fn special_arity(op: Option<BuiltinId>) -> Option<(SpecialArity, &'static str)> {
     use SpecialArity::*;
-    let entry = match name {
-        "elementof" | "external" | "draw" => (
+    let entry = match op {
+        Some(BuiltinId::Elementof | BuiltinId::External | BuiltinId::Draw) => (
             Distinguished(1),
             "\"`elementof`, `external`, `draw`: One distinguished input\"",
         ),
-        "lawof" | "fixed" => (
+        Some(BuiltinId::Lawof | BuiltinId::Fixed) => (
             Distinguished(1),
             "\"`lawof`, `fixed`: One distinguished input\"",
         ),
-        "broadcasted" => (
+        Some(BuiltinId::Broadcasted) => (
             Distinguished(1),
             "\"`broadcasted`: One distinguished input\"",
         ),
-        "standard_module" => (
+        Some(BuiltinId::StandardModule) => (
             Distinguished(2),
             "\"`standard_module`: Two distinguished inputs\", and §04 \"Standard \
              modules\": \"`standard_module` only accepts positional arguments, not \
              keyword arguments\"",
         ),
-        "tilt" => (
+        Some(BuiltinId::Tilt) => (
             Distinguished(2),
             "§06 `tilt(M, B)` takes two positional arguments",
         ),
-        "aggregate" | "metricsum" => (
+        Some(BuiltinId::Aggregate | BuiltinId::Metricsum) => (
             Distinguished(3),
             "\"`aggregate`, `metricsum`: Three distinguished inputs\"",
         ),
-        "markovchain" => (
+        Some(BuiltinId::Markovchain) => (
             DistinguishedPlusTail(3),
             "\"`markovchain`, `kscan`: Three distinguished inputs\", with an optional final \
              parameter (§04 \"Explicit callback parameters\")",
         ),
-        "scan" | "kscan" => (
+        Some(BuiltinId::Scan | BuiltinId::Kscan) => (
             DistinguishedPlusTail(3),
             "\"`markovchain`, `kscan`: Three distinguished inputs\", and `scan(f, init, xs)`, each \
              with an optional final parameter (§04 \"Explicit callback parameters\")",
         ),
-        "weighted" | "logweighted" | "pushfwd" | "reduce" | "filter" => (
+        Some(
+            BuiltinId::Weighted
+            | BuiltinId::Logweighted
+            | BuiltinId::Pushfwd
+            | BuiltinId::Reduce
+            | BuiltinId::Filter,
+        ) => (
             DistinguishedPlusTail(2),
             "two distinguished inputs and an optional final parameter for the callback (§04 \"Explicit callback parameters\")",
         ),
-        "load_module" => (
+        Some(BuiltinId::LoadModule) => (
             DistinguishedPlusNamed(1),
             "\"`load_module`: One distinguished input plus optional variadic named \
              inputs with no significant order\"",
         ),
-        "fchain" | "kchain" => (
+        Some(BuiltinId::Fchain | BuiltinId::Kchain) => (
             VariadicPositional(1),
             "\"`cat`, `fchain`, `kchain`: Variadic unnamed inputs with significant order\"",
         ),
-        "superpose" => (
+        Some(BuiltinId::Superpose) => (
             VariadicPositional(1),
             "\"`superpose`: Variadic unnamed inputs with no significant order\"",
         ),
-        "tuple" => (
+        Some(BuiltinId::Tuple) => (
             VariadicPositional(2),
             "\"`tuple`: Unnamed variadic inputs with significant order (minimum two)\"",
         ),
-        "cartprod" | "joint" | "jointchain" => (
+        Some(BuiltinId::Cartprod | BuiltinId::Joint | BuiltinId::Jointchain) => (
             VariadicEither(1),
             "\"`cartprod`, `joint`, `jointchain`: Variadic unnamed or named inputs \
              with significant order\"",
         ),
-        "broadcast" => (
+        Some(BuiltinId::Broadcast) => (
             DistinguishedPlusEither(1),
             "\"`broadcast`: One distinguished input for the function to be broadcast, \
              plus named or unnamed inputs that match the inputs of that function\"",
         ),
-        "record" | "table" => (
+        Some(BuiltinId::Record | BuiltinId::Table) => (
             VariadicNamedOrOneAggregate(1),
             "\"`record` and `table`: Named variadic inputs with significant order\"",
         ),
@@ -9043,24 +9248,28 @@ fn special_arity(name: &str) -> Option<(SpecialArity, &'static str)> {
 /// (`normalize(M = mu)` is its example); §06 lists them. `restrict` keeps its
 /// keyword-splat form after the measure (§06 "Measure restriction"). `cat` and
 /// `get` are listed in §04 with unnamed variadic inputs.
-fn positional_only_inputs(name: &str) -> Option<(usize, bool, &'static str)> {
+fn positional_only_inputs(op: Option<BuiltinId>) -> Option<(usize, bool, &'static str)> {
     const MEASURE_COMBINATORS: &str = "\"The measure combinators likewise take their non-variadic \
          inputs positionally: a keyword spelling such as `normalize(M = mu)` is a static error\"";
-    let entry = match name {
-        "normalize" | "totalmass" => (1, false, MEASURE_COMBINATORS),
-        "iid" | "truncate" | "bayesupdate" | "likelihoodof" | "disintegrate" => {
-            (2, false, MEASURE_COMBINATORS)
-        }
-        "locscale" | "bijection" => (3, false, MEASURE_COMBINATORS),
-        "PoissonProcess" => (1, false, MEASURE_COMBINATORS),
-        "BinnedPoissonProcess" => (2, false, MEASURE_COMBINATORS),
-        "restrict" => (1, true, MEASURE_COMBINATORS),
-        "cat" => (
+    let entry = match op {
+        Some(BuiltinId::Normalize | BuiltinId::Totalmass) => (1, false, MEASURE_COMBINATORS),
+        Some(
+            BuiltinId::Iid
+            | BuiltinId::Truncate
+            | BuiltinId::Bayesupdate
+            | BuiltinId::Likelihoodof
+            | BuiltinId::Disintegrate,
+        ) => (2, false, MEASURE_COMBINATORS),
+        Some(BuiltinId::Locscale | BuiltinId::Bijection) => (3, false, MEASURE_COMBINATORS),
+        Some(BuiltinId::PoissonProcess) => (1, false, MEASURE_COMBINATORS),
+        Some(BuiltinId::Dist(DistId::BinnedPoissonProcess)) => (2, false, MEASURE_COMBINATORS),
+        Some(BuiltinId::Restrict) => (1, true, MEASURE_COMBINATORS),
+        Some(BuiltinId::Cat) => (
             0,
             false,
             "\"`cat`, `fchain`, `kchain`: Variadic unnamed inputs\"",
         ),
-        "get" => (
+        Some(BuiltinId::Get) => (
             1,
             false,
             "\"`get`: One distinguished input plus variadic unnamed input\"",
@@ -9103,6 +9312,7 @@ fn special_arity_check(
     inf: &mut Inferencer<'_, '_>,
     id: NodeId,
     name: &str,
+    op: Option<BuiltinId>,
     args: &[ArgInfo],
     named: &[NamedInfo],
 ) -> Option<Type> {
@@ -9117,7 +9327,7 @@ fn special_arity_check(
     // "Calling conventions": "a keyword spelling such as `normalize(M = mu)` is a
     // static error"), and `cat` and `get` take unnamed variadic inputs. The count
     // is the catalogue row's business, so only the spelling is checked here.
-    if let Some((distinguished, keywords_after, cite)) = positional_only_inputs(name)
+    if let Some((distinguished, keywords_after, cite)) = positional_only_inputs(op)
         && !named.is_empty()
         && (args.len() < distinguished || !keywords_after)
     {
@@ -9137,7 +9347,7 @@ fn special_arity_check(
             cite,
         );
     }
-    let Some((declared, cite)) = special_arity(name) else {
+    let Some((declared, cite)) = special_arity(op) else {
         // §04: "Nullary calls (`f()`) are not allowed." Only for a head with NO
         // declared arity anywhere: [`arity_check`] returns `Some` on a mismatch
         // and `None` on a fitting call, so a row that ADMITS zero arguments has
@@ -9311,36 +9521,41 @@ fn special_arity_check(
 fn domain_check(
     inf: &mut Inferencer<'_, '_>,
     name: &str,
+    op: Option<BuiltinId>,
     args: &[ArgInfo],
     named: &[NamedInfo],
 ) -> Option<Type> {
-    refuse_operand_outside_operator_domain(inf, name, args, named)
-        .or_else(|| refuse_nonboolean_domain(inf, name, args))
-        .or_else(|| refuse_string_argument(inf, name, args))
-        .or_else(|| refuse_nonmeasure_operand(inf, name, args))
-        .or_else(|| refuse_bad_rand_operands(inf, name, args))
-        .or_else(|| refuse_bad_rng_seed(inf, name, args))
-        .or_else(|| refuse_constant_outside_declared_set(inf, name, args))
-        .or_else(|| crate::boundary::refuse_bad_likelihood_point(inf, name, args))
-        .or_else(|| crate::boundary::refuse_point_outside_variate(inf, name, args))
-        .or_else(|| crate::boundary::refuse_bad_chain_boundary(inf, name, args, named))
+    refuse_operand_outside_operator_domain(inf, name, op, args, named)
+        .or_else(|| refuse_nonboolean_domain(inf, name, op, args))
+        .or_else(|| refuse_string_argument(inf, name, op, args))
+        .or_else(|| refuse_nonmeasure_operand(inf, name, op, args))
+        .or_else(|| refuse_bad_rand_operands(inf, op?, args))
+        .or_else(|| refuse_bad_rng_seed(inf, op?, args))
+        .or_else(|| refuse_constant_outside_declared_set(inf, op?, args))
+        .or_else(|| crate::boundary::refuse_bad_likelihood_point(inf, op?, args))
+        .or_else(|| crate::boundary::refuse_point_outside_variate(inf, op?, args))
+        .or_else(|| crate::boundary::refuse_bad_chain_boundary(inf, op?, args, named))
 }
 
 /// The §07 "Operator-equivalent functions" rows and the Domains cell each states, as
 /// the spec writes it. The cell is quoted in the diagnostic.
-fn operator_domain(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "add" | "sub" => "scalars or arrays of same shape (real or complex)",
-        "mul" => {
+fn operator_domain(op: Option<BuiltinId>) -> Option<&'static str> {
+    Some(match op {
+        Some(BuiltinId::Add | BuiltinId::Sub) => {
+            "scalars or arrays of same shape (real or complex)"
+        }
+        Some(BuiltinId::Mul) => {
             "scalars, matrix-matrix, matrix-vector, scalar-matrix, matrix-scalar, scalar-vector, \
              vector-scalar, scalar–transposed-vector, transposed-vector–scalar, \
              transposed-vector–vector, vector–transposed-vector, transposed-vector–matrix"
         }
-        "divide" => "scalars, array-scalar, transposed-vector–scalar (real or complex)",
-        "neg" => "scalars or arrays (real or complex)",
-        "pow" => "scalars (real or complex; complex extension via principal branch)",
-        "equal" | "unequal" => "`integers`, `booleans`, strings",
-        "lt" | "le" | "gt" | "ge" => "`reals`",
+        Some(BuiltinId::Divide) => {
+            "scalars, array-scalar, transposed-vector–scalar (real or complex)"
+        }
+        Some(BuiltinId::Neg) => "scalars or arrays (real or complex)",
+        Some(BuiltinId::Pow) => "scalars (real or complex; complex extension via principal branch)",
+        Some(BuiltinId::Equal | BuiltinId::Unequal) => "`integers`, `booleans`, strings",
+        Some(BuiltinId::Lt | BuiltinId::Le | BuiltinId::Gt | BuiltinId::Ge) => "`reals`",
         _ => return None,
     })
 }
@@ -9355,7 +9570,7 @@ fn operator_domain(name: &str) -> Option<&'static str> {
 /// `integers` in `reals` "where specified by the language", and the arithmetic rows say
 /// "real or complex". This is the KIND of the operand, not the scalar-embedding question
 /// that [`domain_check`] declines to sweep.
-fn operand_outside_operator_domain(name: &str, ty: &Type) -> Option<&'static str> {
+fn operand_outside_operator_domain(op: BuiltinId, ty: &Type) -> Option<&'static str> {
     match ty {
         Type::Record(_) => Some("a record"),
         Type::Tuple(_) => Some("a tuple"),
@@ -9366,11 +9581,16 @@ fn operand_outside_operator_domain(name: &str, ty: &Type) -> Option<&'static str
         Type::Likelihood { .. } => Some("a likelihood"),
         Type::Module => Some("a module"),
         Type::RngState => Some("an RNG state"),
-        Type::Scalar(ScalarType::Complex) if matches!(name, "lt" | "le" | "gt" | "ge") => {
+        Type::Scalar(ScalarType::Complex)
+            if matches!(
+                op,
+                BuiltinId::Lt | BuiltinId::Le | BuiltinId::Gt | BuiltinId::Ge
+            ) =>
+        {
             Some("a complex number")
         }
         Type::Scalar(ScalarType::Real | ScalarType::Complex)
-            if matches!(name, "equal" | "unequal") =>
+            if matches!(op, BuiltinId::Equal | BuiltinId::Unequal) =>
         {
             Some("a non-discrete number")
         }
@@ -9378,12 +9598,20 @@ fn operand_outside_operator_domain(name: &str, ty: &Type) -> Option<&'static str
         // is not a matrix (§03).
         Type::Array { elem, .. } | Type::TVector { elem, .. }
             if matches!(**elem, Type::Array { .. } | Type::TVector { .. })
-                && matches!(name, "add" | "sub" | "mul" | "divide" | "pow" | "neg") =>
+                && matches!(
+                    op,
+                    BuiltinId::Add
+                        | BuiltinId::Sub
+                        | BuiltinId::Mul
+                        | BuiltinId::Divide
+                        | BuiltinId::Pow
+                        | BuiltinId::Neg
+                ) =>
         {
             Some("an array of arrays")
         }
         Type::Array { elem, .. } | Type::TVector { elem, .. } => {
-            operand_outside_operator_domain(name, elem).map(|_| "an array of non-numbers")
+            operand_outside_operator_domain(op, elem).map(|_| "an array of non-numbers")
         }
         _ => None,
     }
@@ -9428,7 +9656,7 @@ fn shape_of(ty: &Type) -> Shape {
 /// scalar-vector, scalar–transposed-vector, transposed-vector–vector,
 /// vector–transposed-vector, transposed-vector–matrix). Only a definite mismatch is refused: an operand whose
 /// shape is not classified is never an accusation.
-fn operand_shapes_outside_domain(name: &str, a: &Type, b: &Type) -> bool {
+fn operand_shapes_outside_domain(op: Option<BuiltinId>, a: &Type, b: &Type) -> bool {
     use Shape::*;
     let (sa, sb) = (shape_of(a), shape_of(b));
     if sa == Unclassified || sb == Unclassified {
@@ -9447,16 +9675,16 @@ fn operand_shapes_outside_domain(name: &str, a: &Type, b: &Type) -> bool {
         }
         _ => false,
     };
-    match name {
-        "add" | "sub" => match (collection(sa), collection(sb)) {
+    match op {
+        Some(BuiltinId::Add | BuiltinId::Sub) => match (collection(sa), collection(sb)) {
             (false, false) => false,
             (true, true) => !same_extent(a, b),
             _ => true,
         },
         // The divisor is the discriminator: a scalar (§05 "`/` requires a scalar divisor").
-        "divide" => collection(sb),
-        "pow" => collection(sa) || collection(sb),
-        "mul" => {
+        Some(BuiltinId::Divide) => collection(sb),
+        Some(BuiltinId::Pow) => collection(sa) || collection(sb),
+        Some(BuiltinId::Mul) => {
             let listed = matches!(
                 (sa, sb),
                 (Scalar, Scalar)
@@ -9509,29 +9737,40 @@ fn operand_shapes_outside_domain(name: &str, a: &Type, b: &Type) -> bool {
 fn refuse_operand_outside_operator_domain(
     inf: &mut Inferencer<'_, '_>,
     name: &str,
+    op: Option<BuiltinId>,
     args: &[ArgInfo],
     named: &[NamedInfo],
 ) -> Option<Type> {
-    let domain = operator_domain(name)?;
+    let domain = operator_domain(op)?;
+    let id = op?;
     // A comparison over an array, transposed vector or table keeps its own, more
     // specific refusal (`refuse_nonscalar_operand`), which names the elementwise route.
-    if matches!(name, "equal" | "unequal" | "lt" | "le" | "gt" | "ge")
-        && nonscalar_operand(args, named).is_some()
+    if matches!(
+        op,
+        Some(
+            BuiltinId::Equal
+                | BuiltinId::Unequal
+                | BuiltinId::Lt
+                | BuiltinId::Le
+                | BuiltinId::Gt
+                | BuiltinId::Ge
+        )
+    ) && nonscalar_operand(args, named).is_some()
     {
         return None;
     }
     if let ([(a, ta, _), (_, tb, _)], true) = (args, named.is_empty())
-        && operand_outside_operator_domain(name, ta).is_none()
-        && operand_outside_operator_domain(name, tb).is_none()
-        && operand_shapes_outside_domain(name, ta, tb)
+        && operand_outside_operator_domain(id, ta).is_none()
+        && operand_outside_operator_domain(id, tb).is_none()
+        && operand_shapes_outside_domain(op, ta, tb)
     {
         // §05 "No implicit operator broadcasting": the elementwise spelling is the dotted
         // operator, which applies §04 broadcasting.
-        let dotted = match name {
-            "add" => "`a .+ b`",
-            "sub" => "`a .- b`",
-            "mul" => "`a .* b`",
-            "divide" => "`a ./ b`",
+        let dotted = match op {
+            Some(BuiltinId::Add) => "`a .+ b`",
+            Some(BuiltinId::Sub) => "`a .- b`",
+            Some(BuiltinId::Mul) => "`a .* b`",
+            Some(BuiltinId::Divide) => "`a ./ b`",
             _ => "`a .^ b`",
         };
         inf.diags.push(crate::Diagnostic::error_at(
@@ -9572,7 +9811,7 @@ fn refuse_operand_outside_operator_domain(
         if splatting && splats(ty, inf) {
             continue;
         }
-        let what = match operand_outside_operator_domain(name, ty) {
+        let what = match operand_outside_operator_domain(id, ty) {
             Some(what) => what,
             // A set is not a value of any scalar or array type (§03 "Sets"), so no row
             // admits it; it carries no inferred type, so it is read structurally.
@@ -9615,10 +9854,10 @@ fn refuse_operand_outside_operator_domain(
 /// `rand(m, rstate)` accepts one closed measure and one explicit RNG state.
 fn refuse_bad_rand_operands(
     inf: &mut Inferencer<'_, '_>,
-    name: &str,
+    op: BuiltinId,
     args: &[ArgInfo],
 ) -> Option<Type> {
-    if name != "rand" {
+    if op != BuiltinId::Rand {
         return None;
     }
     for (index, (node, ty, _)) in args.iter().enumerate() {
@@ -9680,8 +9919,12 @@ const RNG_SEED_BOUND: i128 = 1 << 64;
 /// literal here — a front-end limit, not an `rnginit` rule. The byte vector's
 /// own $\{0, \ldots, 255\}$ element range is checked for a written vector, by
 /// the same rule: an element outside it is in neither form's set.
-fn refuse_bad_rng_seed(inf: &mut Inferencer<'_, '_>, name: &str, args: &[ArgInfo]) -> Option<Type> {
-    if name != "rnginit" {
+fn refuse_bad_rng_seed(
+    inf: &mut Inferencer<'_, '_>,
+    op: BuiltinId,
+    args: &[ArgInfo],
+) -> Option<Type> {
+    if op != BuiltinId::Rnginit {
         return None;
     }
     let (node, ty, _) = args.first()?;
@@ -9732,7 +9975,7 @@ fn refuse_bad_rng_seed(inf: &mut Inferencer<'_, '_>, name: &str, args: &[ArgInfo
             return Some(Type::Failed("rnginit: seed byte out of range".into()));
         }
         if let Node::Call(call) = inf.module.node(literal)
-            && matches!(call.head, CallHead::Builtin(op) if inf.module.resolve(op) == "vector")
+            && matches!(call.head, CallHead::Builtin(BuiltinId::Vector))
         {
             let elements = call.args.to_vec();
             for element in elements {
@@ -9783,6 +10026,8 @@ fn describe_seed(ty: &Type) -> String {
         Type::Record(fields) => format!("a {}-field record", fields.len()),
         Type::Table { columns, .. } => format!("a {}-column table", columns.len()),
         Type::Tuple(parts) => format!("a {}-component tuple", parts.len()),
+        Type::Tangent(_) => "a tangent".to_string(),
+        Type::Cotangent(_) => "a cotangent".to_string(),
         Type::RngState => "an RNG state".to_string(),
         Type::Module => "a module reference".to_string(),
         Type::Measure { .. } => "a measure".to_string(),
@@ -9826,17 +10071,27 @@ fn written_scalar(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<f64> {
     const MAX_ALIAS_HOPS: usize = 64;
     let mut node = node;
     let mut negate = false;
+    let mut promoted = None;
     for _ in 0..MAX_ALIAS_HOPS {
+        if inf.is_substituted(node) {
+            return None;
+        }
         let v = match inf.module.node(node) {
             Node::Lit(Scalar::Int(n)) => Some(*n as f64),
             Node::Lit(Scalar::Real(x)) => Some(*x),
             Node::Lit(Scalar::Bool(b)) => Some(f64::from(*b)),
-            Node::Const(c) => match inf.module.resolve(*c) {
-                "pi" => Some(std::f64::consts::PI),
-                "inf" => Some(f64::INFINITY),
+            Node::Const(c) => match inf.module.const_of(*c) {
+                Some(ConstRef::Builtin(BuiltinId::Pi)) => Some(std::f64::consts::PI),
+                Some(ConstRef::Builtin(BuiltinId::Inf)) => Some(f64::INFINITY),
                 _ => return None,
             },
             Node::Ref(r) if r.ns == RefNs::SelfMod => {
+                // The caller replaces the entire value at the query input boundary.
+                let inputs = promoted
+                    .get_or_insert_with(|| flatppl_core::query::promoted_input_names(inf.module));
+                if inputs.contains(&r.name) {
+                    return None;
+                }
                 let binding = inf.module.binding_by_name(r.name)?;
                 node = inf.module.binding(binding).rhs;
                 continue;
@@ -9845,7 +10100,7 @@ fn written_scalar(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<f64> {
                 let CallHead::Builtin(op) = c.head else {
                     return None;
                 };
-                if inf.module.resolve(op) != "neg" {
+                if op != BuiltinId::Neg {
                     return None;
                 }
                 negate = !negate;
@@ -9890,11 +10145,12 @@ fn written_scalar(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<f64> {
 /// constraint is per-element rather than a range on one number.
 fn refuse_constant_outside_declared_set(
     inf: &mut Inferencer<'_, '_>,
-    name: &str,
+    op: BuiltinId,
     args: &[ArgInfo],
 ) -> Option<Type> {
+    let name = op.name();
     let cat = crate::catalogue::builtin();
-    let sets: Vec<crate::catalogue::ParamSet> = cat.base_param_sets(name).to_vec();
+    let sets: Vec<crate::catalogue::ParamSet> = cat.base_param_sets(op.name()).to_vec();
     if sets.is_empty() {
         return None;
     }
@@ -9954,18 +10210,22 @@ fn refuse_constant_outside_declared_set(
 /// [`sig_param_shapes`]: crate::catalogue::sig_param_shapes
 fn refuse_argument_outside_declared_shape(
     inf: &mut Inferencer<'_, '_>,
-    name: &str,
+    op: BuiltinId,
     args: &[ArgInfo],
     cell: bool,
 ) -> Option<Type> {
+    let name = op.name();
     // `refuse_nonscalar_operand` owns the connectives' array operands and names their
     // dotted route; the catalogue marks no such class.
-    if matches!(name, "land" | "lor" | "lxor" | "lnot") {
+    if matches!(
+        op,
+        BuiltinId::Land | BuiltinId::Lor | BuiltinId::Lxor | BuiltinId::Lnot
+    ) {
         return None;
     }
     let cat = crate::catalogue::builtin();
-    let sig = cat.base(name)?;
-    let names = cat.base_param_names(name).unwrap_or_default();
+    let sig = cat.base_of(op)?;
+    let names = cat.base_param_names_of(op).unwrap_or_default();
     let who = format!("`{name}`");
     refuse_shape_outside_sig(
         inf,
@@ -10099,15 +10359,16 @@ fn refuse_shape_outside_sig(
 /// bound argument is not read here: only a literal's value is known.
 fn refuse_lossy_literal_conversion(
     inf: &mut Inferencer<'_, '_>,
-    name: &str,
+    op: BuiltinId,
     args: &[ArgInfo],
 ) -> Option<Type> {
-    if !matches!(name, "integer" | "boolean") {
+    let name = op.name();
+    if !matches!(op, BuiltinId::Integer | BuiltinId::Boolean) {
         return None;
     }
     let (node, _, _) = args.first()?;
     let value = written_literal(inf, *node)?;
-    let representable = if name == "integer" {
+    let representable = if op == BuiltinId::Integer {
         value.fract() == 0.0
     } else {
         value == 0.0 || value == 1.0
@@ -10115,7 +10376,7 @@ fn refuse_lossy_literal_conversion(
     if representable {
         return None;
     }
-    let want = if name == "integer" {
+    let want = if op == BuiltinId::Integer {
         "an integral value"
     } else {
         "0 or 1"
@@ -10143,7 +10404,7 @@ fn written_literal(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<f64> {
             let CallHead::Builtin(op) = c.head else {
                 return None;
             };
-            if inf.module.resolve(op) != "neg" || c.args.len() != 1 {
+            if op != BuiltinId::Neg || c.args.len() != 1 {
                 return None;
             }
             written_literal(inf, c.args[0]).map(|x| -x)
@@ -10221,6 +10482,9 @@ fn shape_mismatch(shape: ParamShape, ty: &Type) -> Option<String> {
         Type::Deferred | Type::Any | Type::Var(_) | Type::Failed(_) => return None,
         Type::Scalar(_) if shape == ParamShape::Scalar => return None,
         Type::Scalar(_) => "a scalar",
+        Type::Array { elem, .. } if shape == ParamShape::Array && numeric(elem) => return None,
+        // A reduction over a table reduces each column (a record of per-column results).
+        Type::Table { .. } if shape == ParamShape::Array => return None,
         Type::Array { shape: dims, elem } => match (dims.len(), numeric(elem)) {
             (1, true) if matches!(shape, ParamShape::Vector | ParamShape::VectorOrMatrix) => {
                 return None;
@@ -10237,8 +10501,10 @@ fn shape_mismatch(shape: ParamShape, ty: &Type) -> Option<String> {
         // §03 "Arrays": "The term vector will represent both non-transposed vectors
         // (one-dimensional arrays) and transposed vectors".
         Type::TVector { elem, .. }
-            if matches!(shape, ParamShape::Vector | ParamShape::VectorOrMatrix)
-                && numeric(elem) =>
+            if matches!(
+                shape,
+                ParamShape::Vector | ParamShape::VectorOrMatrix | ParamShape::Array
+            ) && numeric(elem) =>
         {
             return None;
         }
@@ -10246,6 +10512,8 @@ fn shape_mismatch(shape: ParamShape, ty: &Type) -> Option<String> {
         Type::Record(_) => "a record",
         Type::Tuple(_) => "a tuple",
         Type::Table { .. } => "a table",
+        Type::Tangent(_) => "a tangent",
+        Type::Cotangent(_) => "a cotangent",
         Type::Measure { .. } => "a measure",
         Type::Kernel { .. } => "a kernel",
         Type::Function { .. } => "a function",
@@ -10261,7 +10529,10 @@ fn shape_mismatch(shape: ParamShape, ty: &Type) -> Option<String> {
 pub(crate) fn first_failed(ty: &Type) -> Option<Type> {
     match ty {
         Type::Failed(_) => Some(ty.clone()),
-        Type::Array { elem, .. } | Type::TVector { elem, .. } => first_failed(elem),
+        Type::Array { elem, .. }
+        | Type::TVector { elem, .. }
+        | Type::Tangent(elem)
+        | Type::Cotangent(elem) => first_failed(elem),
         Type::Record(fields)
         | Type::Table {
             columns: fields, ..
@@ -10310,11 +10581,11 @@ fn unresolved_shaped_argument(sig: &crate::catalogue::Sig, args: &[ArgInfo]) -> 
 /// `booleans` domain beside its three siblings, and §03's own list names it in
 /// the parenthetical's sibling roster at [`refuse_nonscalar_operand`]. The
 /// omission is a typo in one list, not a licence.
-fn boolean_domain_positions(name: &str) -> Option<&'static [usize]> {
-    match name {
-        "land" | "lor" | "lxor" => Some(&[0, 1]),
-        "lnot" => Some(&[0]),
-        "ifelse" => Some(&[0]),
+fn boolean_domain_positions(op: Option<BuiltinId>) -> Option<&'static [usize]> {
+    match op {
+        Some(BuiltinId::Land | BuiltinId::Lor | BuiltinId::Lxor) => Some(&[0, 1]),
+        Some(BuiltinId::Lnot) => Some(&[0]),
+        Some(BuiltinId::Ifelse) => Some(&[0]),
         _ => None,
     }
 }
@@ -10337,9 +10608,10 @@ fn boolean_domain_positions(name: &str) -> Option<&'static [usize]> {
 fn refuse_nonboolean_domain(
     inf: &mut Inferencer<'_, '_>,
     name: &str,
+    op: Option<BuiltinId>,
     args: &[ArgInfo],
 ) -> Option<Type> {
-    let positions = boolean_domain_positions(name)?;
+    let positions = boolean_domain_positions(op)?;
     let mut offender = None;
     for i in positions {
         let Some((node, ty, _)) = args.get(*i) else {
@@ -10356,7 +10628,7 @@ fn refuse_nonboolean_domain(
             },
             _ => continue,
         };
-        let which = if name == "ifelse" {
+        let which = if op == Some(BuiltinId::Ifelse) {
             "`cond`".to_string()
         } else {
             format!("argument {}", i + 1)
@@ -10370,7 +10642,11 @@ fn refuse_nonboolean_domain(
                  booleans\", and spec §07 \"Logic and conditionals\" gives the same \
                  `booleans` domain. Compare against a value instead, as in \
                  `unequal({which_expr}, 0)`, to get the boolean the domain wants",
-                which_expr = if name == "ifelse" { "cond" } else { "x" },
+                which_expr = if op == Some(BuiltinId::Ifelse) {
+                    "cond"
+                } else {
+                    "x"
+                },
             ),
         ));
         offender = Some(*i);
@@ -10409,14 +10685,14 @@ fn refuse_nonboolean_domain(
 ///
 /// `usize::MAX` in a list means "every position from the previous entry onward",
 /// used for the two variadic rows.
-fn string_domain_positions(name: &str) -> Option<&'static [usize]> {
-    match name {
-        "load_data" | "load_module" => Some(&[0]),
-        "standard_module" => Some(&[0, 1]),
-        "get" | "get0" => Some(&[1, usize::MAX]),
-        "disintegrate" => Some(&[0]),
-        "equal" | "unequal" => Some(&[0, 1]),
-        "vector" | "cat" => Some(&[0, usize::MAX]),
+fn string_domain_positions(op: Option<BuiltinId>) -> Option<&'static [usize]> {
+    match op {
+        Some(BuiltinId::LoadData | BuiltinId::LoadModule) => Some(&[0]),
+        Some(BuiltinId::StandardModule) => Some(&[0, 1]),
+        Some(BuiltinId::Get | BuiltinId::Get0) => Some(&[1, usize::MAX]),
+        Some(BuiltinId::Disintegrate) => Some(&[0]),
+        Some(BuiltinId::Equal | BuiltinId::Unequal) => Some(&[0, 1]),
+        Some(BuiltinId::Vector | BuiltinId::Cat) => Some(&[0, usize::MAX]),
         _ => None,
     }
 }
@@ -10450,9 +10726,10 @@ fn position_admitted(positions: &[usize], i: usize) -> bool {
 fn refuse_string_argument(
     inf: &mut Inferencer<'_, '_>,
     name: &str,
+    op: Option<BuiltinId>,
     args: &[ArgInfo],
 ) -> Option<Type> {
-    let admitted = string_domain_positions(name);
+    let admitted = string_domain_positions(op);
     let mut refused = false;
     for (i, (node, _, _)) in args.iter().enumerate() {
         if admitted.is_some_and(|p| position_admitted(p, i)) {
@@ -10520,18 +10797,20 @@ fn written_string(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<String> {
 /// - `truncate` — "restricts the support of measure `M` to the set `S`".
 /// - `weighted`, `logweighted` — "reweight `base`", the second argument.
 /// - `bayesupdate` — "`prior` reweighted by likelihood `L`", the second argument.
-fn measure_operand(name: &str) -> Option<(usize, &'static str)> {
-    match name {
-        "normalize" => Some((
+fn measure_operand(op: Option<BuiltinId>) -> Option<(usize, &'static str)> {
+    match op {
+        Some(BuiltinId::Normalize) => Some((
             0,
             "`normalize(M)` is \"given a measure $M$ with finite total mass\"",
         )),
-        "truncate" => Some((
+        Some(BuiltinId::Truncate) => Some((
             0,
             "`truncate(M, S)` \"restricts the support of measure `M` to the set `S`\"",
         )),
-        "weighted" | "logweighted" => Some((1, "the second argument is the `base` measure")),
-        "bayesupdate" => Some((1, "the second argument is the `prior` measure")),
+        Some(BuiltinId::Weighted | BuiltinId::Logweighted) => {
+            Some((1, "the second argument is the `base` measure"))
+        }
+        Some(BuiltinId::Bayesupdate) => Some((1, "the second argument is the `prior` measure")),
         _ => None,
     }
 }
@@ -10553,9 +10832,10 @@ fn measure_operand(name: &str) -> Option<(usize, &'static str)> {
 fn refuse_nonmeasure_operand(
     inf: &mut Inferencer<'_, '_>,
     name: &str,
+    op: Option<BuiltinId>,
     args: &[ArgInfo],
 ) -> Option<Type> {
-    let (i, sentence) = measure_operand(name)?;
+    let (i, sentence) = measure_operand(op)?;
     let (node, ty, _) = args.get(i)?;
     let got = match ty {
         Type::Scalar(k) => format!("the {k} scalar"),
@@ -10862,15 +11142,11 @@ fn arg_name_check(
 ///
 /// `arg_scalar` is built from the inferred positional argument types so that
 /// `RealOrComplexOfArg` and `DomainMap` sigs can read the call-site scalar kind.
-fn function_result(
-    module: &mut flatppl_core::Module,
-    name: &str,
-    args: &[ArgInfo],
-) -> Option<Type> {
+fn function_result(inf: &mut Inferencer<'_, '_>, op: BuiltinId, args: &[ArgInfo]) -> Option<Type> {
     use crate::catalogue::{LowerCtx, Sig, lower};
     use std::cell::RefCell;
 
-    let sig = crate::catalogue::builtin().base(name)?;
+    let sig = crate::catalogue::builtin().base_of(op)?;
     // Only Function rows here; Distribution rows are handled by distribution_domain.
     let Sig::Function { .. } = sig else {
         return None;
@@ -10878,7 +11154,7 @@ fn function_result(
     if let Some(ty) = unresolved_shaped_argument(sig, args) {
         return Some(ty);
     }
-    if name == "bincounts"
+    if op == BuiltinId::Bincounts
         && let Some(shape) = arg_ty(args, 0).and_then(crate::catalogue::bin_count_shape)
     {
         return Some(Type::Array {
@@ -10886,11 +11162,16 @@ fn function_result(
             elem: Box::new(Type::Scalar(ScalarType::Integer)),
         });
     }
+    // A computed point count is a shape demand, just like zeros/iid. Keep
+    // the current inference scope and level when resolving it: literal-only
+    // catalogue lowering would erase a known shape before differentiation.
+    let grid_size = matches!(op, BuiltinId::Linspace | BuiltinId::Extlinspace)
+        .then(|| args.get(2).map_or(Dim::Dynamic, |a| resolve_dim(inf, a.0)));
     // `ResultSig::Record` interns field-name Symbols into the module. Behind a
     // RefCell so the `intern` closure is a `Fn` (not `FnMut`), coexisting with
     // the immutable arg accessors. This is the one live function-row lower path,
     // so it gets the real interner (other sites use `no_intern`).
-    let module = RefCell::new(module);
+    let module = RefCell::new(&mut *inf.module);
     let ctx = LowerCtx {
         arg_scalar: &|i| match arg_ty(args, i) {
             Some(Type::Scalar(s)) => Some(*s),
@@ -10902,7 +11183,11 @@ fn function_result(
             _ => Dim::Dynamic,
         },
         arg_type: &|i| arg_ty(args, i).cloned(),
-        written_size: &|i| literal_size(&module.borrow(), args, i),
+        written_size: &|i| {
+            grid_size
+                .filter(|_| i == 2)
+                .unwrap_or_else(|| literal_size(&module.borrow(), args, i))
+        },
         written_integer: &|i| {
             args.get(i)
                 .and_then(|(node, _, _)| crate::fixed_int_value(&mut module.borrow_mut(), *node))
@@ -10931,13 +11216,13 @@ fn literal_size(module: &flatppl_core::Module, args: &[ArgInfo], i: usize) -> Di
 /// support. Mirrors `function_result`, returning the value-set arm of `lower`.
 fn function_valueset(
     module: &mut flatppl_core::Module,
-    name: &str,
+    op: BuiltinId,
     args: &[ArgInfo],
 ) -> Option<ValueSet> {
     use crate::catalogue::{LowerCtx, Sig, lower};
     use std::cell::RefCell;
 
-    let sig = crate::catalogue::builtin().base(name)?;
+    let sig = crate::catalogue::builtin().base_of(op)?;
     let Sig::Function { .. } = sig else {
         return None;
     };
@@ -10971,18 +11256,18 @@ fn function_valueset(
 /// names fall through to `None` unchanged.
 fn distribution_domain(
     inf: &mut Inferencer<'_, '_>,
-    name: &str,
+    op: BuiltinId,
     args: &[ArgInfo],
     named: &[NamedInfo],
 ) -> Option<Type> {
     use crate::catalogue::{LowerCtx, Sig, lower};
 
-    let sig = crate::catalogue::builtin().base(name)?;
+    let sig = crate::catalogue::builtin().base_of(op)?;
     // Confirm it's a distribution sig (Function rows are not distributions).
     let Sig::Distribution { .. } = sig else {
         return None;
     };
-    if matches!(name, "LKJ" | "LKJCholesky") {
+    if matches!(op, BuiltinId::Dist(DistId::LKJ | DistId::LKJCholesky)) {
         let n = named_or_positional_node(inf.module, named, args, "n", 0);
         return Some(lkj_matrix_domain(inf, n));
     }
@@ -11059,7 +11344,7 @@ fn kernel_variate(
 
     let kernel_node = resolve_binding_refs(inf, kernel_node);
     if let Node::Call(call) = inf.module.node(kernel_node)
-        && matches!(call.head, CallHead::Builtin(op) if inf.module.resolve(op) == "broadcasted")
+        && matches!(call.head, CallHead::Builtin(BuiltinId::Broadcasted))
         && let [inner] = call.args.as_ref()
     {
         let inner = *inner;
@@ -11142,14 +11427,11 @@ fn kernel_variate(
     if matches!(name, "LKJ" | "LKJCholesky") {
         let input = kernel_input_node.map(|node| resolve_binding_refs(inf, node));
         let n = input.and_then(|node| match inf.module.node(node) {
-            Node::Call(call)
-                if matches!(call.head, CallHead::Builtin(op) if inf.module.resolve(op) == "record") =>
-            {
-                call.named
-                    .iter()
-                    .find(|field| inf.module.resolve(field.name) == "n")
-                    .map(|field| field.value)
-            }
+            Node::Call(call) if matches!(call.head, CallHead::Builtin(BuiltinId::Record)) => call
+                .named
+                .iter()
+                .find(|field| inf.module.resolve(field.name) == "n")
+                .map(|field| field.value),
             _ => None,
         });
         return Some(lkj_matrix_domain(inf, n));
@@ -11179,7 +11461,7 @@ fn record_field_dim(inf: &Inferencer<'_, '_>, rec: Option<NodeId>, kwarg: &str) 
     let Node::Call(c) = inf.module.node(rec) else {
         return Dim::Dynamic;
     };
-    if !matches!(c.head, CallHead::Builtin(op) if inf.module.resolve(op) == "record") {
+    if !matches!(c.head, CallHead::Builtin(BuiltinId::Record)) {
         return Dim::Dynamic;
     }
     for na in c.named.iter() {
@@ -11246,10 +11528,10 @@ pub(crate) fn literal_valueset(s: &Scalar) -> ValueSet {
     ValueSet::of_literal(s)
 }
 
-pub(crate) fn const_valueset(name: &str) -> ValueSet {
-    match name {
-        "pi" | "inf" => ValueSet::PosReals,
-        "im" => ValueSet::Complexes,
+pub(crate) fn const_valueset(value: Option<ConstRef>) -> ValueSet {
+    match value {
+        Some(ConstRef::Builtin(BuiltinId::Pi | BuiltinId::Inf)) => ValueSet::PosReals,
+        Some(ConstRef::Builtin(BuiltinId::Im)) => ValueSet::Complexes,
         _ => ValueSet::Unknown,
     }
 }
@@ -11296,19 +11578,31 @@ pub(crate) fn call_valueset(
         return Ready(ValueSet::Unknown);
     };
     // Reifications are callables, not values.
-    if call.inputs.is_some() {
+    if call.is_reification() {
         return Ready(ValueSet::Unknown);
     }
-    let name = inf.module.resolve(op).to_string();
-    Ready(match name.as_str() {
+    Ready(match op {
         // A set-constructor used directly as a value binding is a PRESET (spec
         // §03): its value-set is the set it denotes. (Its TYPE is `%any` — a set
         // is not a value type — set in the `cartprod`/`interval`/… type arms.)
-        "interval" | "stdsimplex" | "ordered" | "zerosum" | "corrcholesky" | "cartpow"
-        | "cartprod" => set_call_valueset(inf, call),
+        BuiltinId::Interval
+        | BuiltinId::Stdsimplex
+        | BuiltinId::Ordered
+        | BuiltinId::Zerosum
+        | BuiltinId::Corrcholesky
+        | BuiltinId::Cartpow
+        | BuiltinId::Cartprod => set_call_valueset(inf, call),
+        BuiltinId::TangentSet | BuiltinId::CotangentSet => {
+            let input = ad::set_input(inf.module, call);
+            set_expr_valueset(inf, input)
+                .free_tangent_set()
+                .unwrap_or(ValueSet::Unknown)
+        }
         // Parameters / loaded sets.
-        "elementof" | "external" => set_expr_valueset(inf, args.first().map(|a| a.0)),
-        "ksuperpose" => args
+        BuiltinId::Elementof | BuiltinId::External => {
+            set_expr_valueset(inf, args.first().map(|a| a.0))
+        }
+        BuiltinId::Ksuperpose => args
             .first()
             .map(|(head, ..)| kernel_support(inf, *head))
             .unwrap_or(ValueSet::Unknown),
@@ -11317,7 +11611,7 @@ pub(crate) fn call_valueset(
         // parameters), lifted into a `CartPow` over the result array. So
         // `broadcast(f, v)` with `f(x) = sqrt(x)` is `cartpow(nonnegreals, n)`.
         // Other heads (built-ins / §09 modules) fall back to the natural set.
-        "broadcast" => {
+        BuiltinId::Broadcast => {
             let Some((head_node, _, _)) = args.first() else {
                 return Ready(ValueSet::Unknown);
             };
@@ -11347,31 +11641,31 @@ pub(crate) fn call_valueset(
         }
         // `load_data`'s value lies in the declared `valueset` itself (spec §07:
         // "`valueset` fully determines the result's shape") — no extra row axis.
-        "load_data" => {
+        BuiltinId::LoadData => {
             let vs = named_or_positional_node(inf.module, named, args, "valueset", 1);
             set_expr_valueset(inf, vs)
         }
         // Measure supports (the measure node's value set IS its support).
         // `support` resolves positionally or by keyword, matching `fill_mass`'s
         // Lebesgue/Counting arm — both read the same argument.
-        "Lebesgue" | "Counting" => {
+        BuiltinId::Lebesgue | BuiltinId::Counting => {
             set_expr_valueset(inf, lebesgue_counting_support_node(inf, args, named))
         }
-        "lawof" => args
+        BuiltinId::Lawof => args
             .first()
             .map_or(ValueSet::Unknown, |(n, _, _)| inf.lookup_valueset(*n)),
         // `relabel` renames the variate's entries without moving any (§04
         // "Interface adaptation"): the operand's set, with the new field names.
-        "relabel" => relabel_valueset(inf, args),
+        BuiltinId::Relabel => relabel_valueset(inf, args),
         // The point mass at `value` lies in `value`'s set.
-        "Dirac" => named_or_positional_node(inf.module, named, args, "value", 0)
+        BuiltinId::Dirac => named_or_positional_node(inf.module, named, args, "value", 0)
             .map_or(ValueSet::Unknown, |n| inf.lookup_valueset(n)),
         // §06: the product measure's variate is the `cat` of the components', or a
         // record of them by name, so its support is the product of their supports.
-        "joint" if matches!(ty, Type::Measure { .. }) => joint_support(inf, args, named),
+        BuiltinId::Joint if matches!(ty, Type::Measure { .. }) => joint_support(inf, args, named),
         // §06: the variate is the `cat` (or record) of the first measure's and
         // each kernel's output variates, as with `joint`.
-        "jointchain" if matches!(ty, Type::Measure { .. }) => {
+        BuiltinId::Jointchain if matches!(ty, Type::Measure { .. }) => {
             let mut parts: Vec<ValueSet> = Vec::with_capacity(args.len().max(named.len()));
             let mut names = Vec::with_capacity(named.len());
             let components: Vec<(Option<Symbol>, NodeId, Type)> = if named.is_empty() {
@@ -11397,7 +11691,7 @@ pub(crate) fn call_valueset(
             product_support(parts, &names)
         }
         // §06: each trajectory entry is a draw from the kernel.
-        "markovchain" | "kscan" => match (
+        BuiltinId::Markovchain | BuiltinId::Kscan => match (
             args.first()
                 .map_or(ValueSet::Unknown, |(n, _, _)| kernel_support(inf, *n)),
             ty,
@@ -11413,16 +11707,16 @@ pub(crate) fn call_valueset(
             _ => ValueSet::Unknown,
         },
         // The image of a general function is not known statically.
-        "pushfwd" => ValueSet::Unknown,
+        BuiltinId::Pushfwd => ValueSet::Unknown,
         // A sum of measures is supported on the union of their supports.
-        "superpose" if matches!(ty, Type::Measure { .. }) => {
+        BuiltinId::Superpose if matches!(ty, Type::Measure { .. }) => {
             let sets: Vec<ValueSet> = args
                 .iter()
                 .map(|(n, t, _)| support_or_natural(inf, *n, t))
                 .collect();
             join_scalar_sets(&sets).unwrap_or(ValueSet::Unknown)
         }
-        "truncate" => {
+        BuiltinId::Truncate => {
             // The truncated support lies inside both S and supp(M).
             let base = args
                 .first()
@@ -11435,7 +11729,7 @@ pub(crate) fn call_valueset(
         // A record literal lies in the product of its field sets, so
         // `lawof(record(a = a, b = b))` is the product of the draws' supports.
         // A field with no tighter set keeps its type's natural extent.
-        "record" if args.is_empty() && !named.is_empty() => {
+        BuiltinId::Record if args.is_empty() && !named.is_empty() => {
             let mut fields = Vec::with_capacity(named.len());
             for (name, node, field_ty, _) in named {
                 let set = support_or_natural(inf, *node, field_ty);
@@ -11448,20 +11742,20 @@ pub(crate) fn call_valueset(
         }
         // Reweighting never grows the support. `bayesupdate(L, prior)` keeps
         // the prior's.
-        "normalize" => args
+        BuiltinId::Normalize => args
             .first()
             .map_or(ValueSet::Unknown, |(n, _, _)| inf.lookup_valueset(*n)),
-        "bayesupdate" => args
+        BuiltinId::Bayesupdate => args
             .get(1)
             .map_or(ValueSet::Unknown, |(n, _, _)| inf.lookup_valueset(*n)),
-        "weighted" | "logweighted" | "tilt" => args
+        BuiltinId::Weighted | BuiltinId::Logweighted | BuiltinId::Tilt => args
             .get(1)
             .map_or(ValueSet::Unknown, |(n, _, _)| inf.lookup_valueset(*n)),
         // Drawing yields a value in the measure's support.
-        "draw" => args
+        BuiltinId::Draw => args
             .first()
             .map_or(ValueSet::Unknown, |(n, _, _)| inf.lookup_valueset(*n)),
-        "iid" => {
+        BuiltinId::Iid => {
             let inner = args
                 .first()
                 .map_or(ValueSet::Unknown, |(n, _, _)| inf.lookup_valueset(*n));
@@ -11478,8 +11772,8 @@ pub(crate) fn call_valueset(
             }
         }
         // Normalization functions (spec §07).
-        "softmax" => ValueSet::StdSimplex(vector_dim(arg_ty(args, 0))),
-        "l1unit" => {
+        BuiltinId::Softmax => ValueSet::StdSimplex(vector_dim(arg_ty(args, 0))),
+        BuiltinId::L1unit => {
             let arg_set = args
                 .first()
                 .map_or(ValueSet::Unknown, |(n, _, _)| inf.lookup_valueset(*n));
@@ -11497,7 +11791,7 @@ pub(crate) fn call_valueset(
         // to the strongest named set containing all of them (literal reals
         // are singleton intervals, so without widening `l1unit`'s simplex
         // guard would never fire on literal weight vectors).
-        "vector" => {
+        BuiltinId::Vector => {
             let sets: Vec<ValueSet> = args
                 .iter()
                 .map(|(n, _, _)| inf.lookup_valueset(*n))
@@ -11507,10 +11801,10 @@ pub(crate) fn call_valueset(
                 None => ValueSet::Unknown,
             }
         }
-        "linsolve" | "qr" | "cross" => ValueSet::natural_of(ty),
+        BuiltinId::Linsolve | BuiltinId::Qr | BuiltinId::Cross => ValueSet::natural_of(ty),
         // `checked`/`fixed` are identity (spec §03), so the wrapped value's set
         // rides through — otherwise it would be needlessly lost to `Unknown`.
-        "checked" | "fixed" => args
+        BuiltinId::Checked | BuiltinId::Fixed => args
             .first()
             .map_or(ValueSet::Unknown, |(n, _, _)| inf.lookup_valueset(*n)),
         // §07 "Table reductions" give a RECORD, so the value-set must be the
@@ -11529,19 +11823,27 @@ pub(crate) fn call_valueset(
         // `median`/`lany`/`lall` are `Function` rows too, so they need the arm for
         // the `maximum`/`minimum` reason.
         // Mirrors [`table_reduction_type`] arm for arm.
-        "sum" | "mean" | "var" | "std" | "maximum" | "minimum" | "median" | "lany" | "lall"
+        BuiltinId::Sum
+        | BuiltinId::Mean
+        | BuiltinId::Var
+        | BuiltinId::Std
+        | BuiltinId::Maximum
+        | BuiltinId::Minimum
+        | BuiltinId::Median
+        | BuiltinId::Lany
+        | BuiltinId::Lall
             if matches!(arg_ty(args, 0), Some(Type::Table { .. })) =>
         {
-            table_reduction_valueset(&name, arg_ty(args, 0))
+            table_reduction_valueset(call.head.builtin(), arg_ty(args, 0))
         }
-        "conv" | "crosscorr" => ValueSet::natural_of(ty),
+        BuiltinId::Conv | BuiltinId::Crosscorr => ValueSet::natural_of(ty),
         // Mirrors the `cumsum`/`cumprod` §03-promotion type arm. The catalogue's
         // `SameAsArg(0)` row would hand back the ARGUMENT's set, `cartpow(booleans,
         // n)`, against an integer-element type — a set that excludes the value
         // (`cumsum([true, true, false])` is `[1, 2, 2]`). `sum`/`prod` need no arm:
         // they are `Structural` rows with no `result_set`, so their set already
         // follows the type.
-        "cumsum" | "cumprod" if bool_elem_array(arg_ty(args, 0)) => {
+        BuiltinId::Cumsum | BuiltinId::Cumprod if bool_elem_array(arg_ty(args, 0)) => {
             ValueSet::natural_of(&cumulative_bool_type(arg_ty(args, 0)))
         }
         // Catalogue functions carry their result value-set (`result_set` tag);
@@ -11552,17 +11854,17 @@ pub(crate) fn call_valueset(
         // result threading an unresolved argument) has no set yet.
         _ if matches!(ty, Type::Deferred | Type::Failed(_))
             && matches!(
-                crate::catalogue::builtin().base(&name),
+                crate::catalogue::builtin().base_of(op),
                 Some(crate::catalogue::Sig::Function { .. })
             ) =>
         {
             ValueSet::Unknown
         }
         _ => {
-            if let Some(vs) = function_valueset(&mut *inf.module, &name, args) {
+            if let Some(vs) = function_valueset(&mut *inf.module, op, args) {
                 vs
             } else {
-                distribution_support(inf, &name, args, named)
+                distribution_support(inf, op, args, named)
             }
         }
     })
@@ -11627,9 +11929,9 @@ fn kernel_support(inf: &mut Inferencer<'_, '_>, node: NodeId) -> ValueSet {
     if let Some(body) = reified_body(inf, node) {
         return inf.lookup_valueset(body);
     }
-    match ksuperpose_constructor_name(inf, node) {
-        Some(name) => distribution_support(inf, &name, &[], &[]),
-        None => ValueSet::Unknown,
+    match ksuperpose_constructor(inf, node) {
+        Some(CatalogueId::Base(op)) => distribution_support(inf, op, &[], &[]),
+        _ => ValueSet::Unknown,
     }
 }
 
@@ -11720,19 +12022,14 @@ fn set_call_valueset_at(
         return ValueSet::Unknown;
     };
     match inf.module.resolve(op).to_string().as_str() {
+        "tangentset" | "cotangentset" => {
+            let input = ad::set_input(inf.module, c);
+            set_expr_valueset(inf, input)
+                .free_tangent_set()
+                .unwrap_or(ValueSet::Unknown)
+        }
         "interval" => {
-            let bound = |n: Option<&NodeId>| match n.map(|&n| inf.module.node(n).clone()) {
-                Some(Node::Lit(Scalar::Real(r))) => Some(r),
-                Some(Node::Lit(Scalar::Int(i))) => Some(i as f64),
-                Some(Node::Const(sym)) if inf.module.resolve(sym) == "inf" => Some(f64::INFINITY),
-                Some(Node::Call(neg))
-                    if matches!(neg.head, CallHead::Builtin(op)
-                        if inf.module.resolve(op) == "neg") =>
-                {
-                    bound_of(inf, neg.args.first().copied()).map(|b| -b)
-                }
-                _ => None,
-            };
+            let bound = |node: Option<&NodeId>| node.and_then(|&node| written_scalar(inf, node));
             match (bound(c.args.first()), bound(c.args.get(1))) {
                 (Some(lo), Some(hi)) => ValueSet::Interval(lo, hi),
                 _ => ValueSet::Unknown,
@@ -11828,18 +12125,18 @@ fn set_expr_valueset_at(
     }
     *budget -= 1;
     match inf.module.node(node).clone() {
-        Node::Const(sym) => match inf.module.resolve(sym) {
-            "reals" => ValueSet::Reals,
-            "posreals" => ValueSet::PosReals,
-            "nonnegreals" => ValueSet::NonNegReals,
-            "unitinterval" => ValueSet::UnitInterval,
-            "integers" => ValueSet::Integers,
-            "posintegers" => ValueSet::PosIntegers,
-            "nonnegintegers" => ValueSet::NonNegIntegers,
-            "booleans" => ValueSet::Booleans,
-            "complexes" => ValueSet::Complexes,
-            "rngstates" => ValueSet::RngStates,
-            "anything" => ValueSet::Anything,
+        Node::Const(sym) => match inf.module.const_of(sym) {
+            Some(ConstRef::Builtin(BuiltinId::Reals)) => ValueSet::Reals,
+            Some(ConstRef::Builtin(BuiltinId::Posreals)) => ValueSet::PosReals,
+            Some(ConstRef::Builtin(BuiltinId::Nonnegreals)) => ValueSet::NonNegReals,
+            Some(ConstRef::Builtin(BuiltinId::Unitinterval)) => ValueSet::UnitInterval,
+            Some(ConstRef::Builtin(BuiltinId::Integers)) => ValueSet::Integers,
+            Some(ConstRef::Builtin(BuiltinId::Posintegers)) => ValueSet::PosIntegers,
+            Some(ConstRef::Builtin(BuiltinId::Nonnegintegers)) => ValueSet::NonNegIntegers,
+            Some(ConstRef::Builtin(BuiltinId::Booleans)) => ValueSet::Booleans,
+            Some(ConstRef::Builtin(BuiltinId::Complexes)) => ValueSet::Complexes,
+            Some(ConstRef::Builtin(BuiltinId::Rngstates)) => ValueSet::RngStates,
+            Some(ConstRef::Builtin(BuiltinId::Anything)) => ValueSet::Anything,
             _ => ValueSet::Unknown,
         },
         Node::Call(c) => set_call_valueset_at(inf, &c, budget, depth),
@@ -11861,16 +12158,6 @@ fn set_expr_valueset_at(
     }
 }
 
-/// A literal numeric bound (used by the `interval` reader above for `neg`).
-fn bound_of(inf: &Inferencer<'_, '_>, node: Option<NodeId>) -> Option<f64> {
-    match node.map(|n| inf.module.node(n)) {
-        Some(Node::Lit(Scalar::Real(r))) => Some(*r),
-        Some(Node::Lit(Scalar::Int(i))) => Some(*i as f64),
-        Some(Node::Const(sym)) if inf.module.resolve(*sym) == "inf" => Some(f64::INFINITY),
-        _ => None,
-    }
-}
-
 /// The §08 Domain/Support column as a producer table: the support of a
 /// distribution constructor, or `Unknown` for a non-distribution.
 ///
@@ -11880,19 +12167,19 @@ fn bound_of(inf: &Inferencer<'_, '_>, node: Option<NodeId>) -> Option<f64> {
 /// time rather than from a static tag.
 fn distribution_support(
     inf: &mut Inferencer<'_, '_>,
-    name: &str,
+    op: BuiltinId,
     args: &[ArgInfo],
     named: &[NamedInfo],
 ) -> ValueSet {
     use crate::catalogue::{LowerCtx, lower};
 
-    let Some(sig) = crate::catalogue::builtin().base(name) else {
+    let Some(sig) = crate::catalogue::builtin().base_of(op) else {
         return ValueSet::Unknown;
     };
     // §08 LKJCholesky: "lower-triangular n×n matrices with positive diagonal
     // and unit-norm rows", the fork's `corrcholesky(n)` set. Its `n` sizes the
     // set as it sizes the variate (`lkj_matrix_domain`).
-    if name == "LKJCholesky" {
+    if op == BuiltinId::Dist(DistId::LKJCholesky) {
         let n = named_or_positional_node(inf.module, named, args, "n", 0);
         return ValueSet::CorrCholesky(n.map_or(Dim::Dynamic, |n| resolve_dim(inf, n)));
     }
@@ -11904,7 +12191,7 @@ fn distribution_support(
     }
     // All other distributions: lower via the catalogue to get the support ValueSet.
     // A `BinCounts` support reads its edges by position, so bind keywords first.
-    let declared = normalize_keyword_args(inf.module, name, args, named);
+    let declared = normalize_keyword_args(inf.module, op, args, named);
     let declared = declared.as_deref().unwrap_or(args);
     let ctx = LowerCtx {
         param_dim: &|kwarg| param_dim(inf, args, named, kwarg),
@@ -11991,7 +12278,7 @@ fn simplex_weights_cover_vector(inf: &Inferencer<'_, '_>, weights: &[NodeId]) ->
         let Node::Call(call) = inf.module.node(resolve_binding_refs(inf, weight)) else {
             return false;
         };
-        if !matches!(call.head, CallHead::Builtin(op) if inf.module.resolve(op) == "get")
+        if !matches!(call.head, CallHead::Builtin(BuiltinId::Get))
             || call.args.len() != 2
             || !call.named.is_empty()
         {
@@ -12032,7 +12319,7 @@ fn weighted_parts(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<(NodeId, Nod
     };
     // `logweighted` is deliberately absent: its weight is exp(logweight), so
     // proving a sum of one is a different (and non-linear) question.
-    if inf.module.resolve(op) != "weighted" || c.args.len() != 2 || !c.named.is_empty() {
+    if op != BuiltinId::Weighted || c.args.len() != 2 || !c.named.is_empty() {
         return None;
     }
     Some((c.args[0], c.args[1]))
@@ -12209,7 +12496,7 @@ fn is_complement_of(inf: &Inferencer<'_, '_>, part: NodeId, whole_minus: NodeId)
     let CallHead::Builtin(op) = c.head else {
         return false;
     };
-    if inf.module.resolve(op) != "sub" || c.args.len() != 2 || !c.named.is_empty() {
+    if op != BuiltinId::Sub || c.args.len() != 2 || !c.named.is_empty() {
         return false;
     }
     let subtrahend_is_one = match inf.module.node(c.args[0]) {
@@ -12250,7 +12537,7 @@ pub(crate) fn fill_mass(
     if mass != Mass::Deferred {
         return Type::Measure { domain, mass };
     }
-    if callee.is_some() || call.inputs.is_some() {
+    if callee.is_some() || call.is_reification() {
         // User calls (including applied §09 catalogue distribution references)
         // had their mass set at construction — a catalogue distribution carries
         // its `MassTag`-derived mass (Normalized/Finite) out of
@@ -12262,7 +12549,6 @@ pub(crate) fn fill_mass(
     let CallHead::Builtin(op) = call.head else {
         return Type::Measure { domain, mass };
     };
-    let name = inf.module.resolve(op).to_string();
 
     let arg_mass = |i: usize| match arg_ty(args, i) {
         Some(Type::Measure { mass, .. }) => *mass,
@@ -12272,7 +12558,7 @@ pub(crate) fn fill_mass(
         _ => Mass::Unknown,
     };
 
-    let mass = match name.as_str() {
+    let mass = match op {
         // `"lawof"` passes `mass` through unchanged: `lawof_type` already set
         // the result mass (the gate-admitted argument's own mass, per the
         // no-laundering rider), so this must NOT fall to the `_` catchall
@@ -12283,12 +12569,12 @@ pub(crate) fn fill_mass(
         // `lawof_type` can legitimately produce `%deferred`, an absent arm
         // would re-launder it to `%normalized` right where the no-laundering
         // rider forbids it.
-        "lawof" => mass,
+        BuiltinId::Lawof => mass,
         // The broadcast rule already classified the product, even if deferred.
-        "broadcast" | "ksuperpose" => mass,
+        BuiltinId::Broadcast | BuiltinId::Ksuperpose => mass,
         // §06 gives `intensity` as a "finite-mass measure or kernel". An infinite
         // intensity puts infinitely many events in some bin, so it is refused.
-        "BinnedPoissonProcess" => {
+        BuiltinId::Dist(DistId::BinnedPoissonProcess) => {
             let intensity = args.get(1).map(|(node, t, _)| (*node, t));
             if let Some((
                 node,
@@ -12309,26 +12595,26 @@ pub(crate) fn fill_mass(
         }
         // Every §08 distribution is a probability measure.
         // `Dirac(value)` is a point-mass probability measure (total mass 1).
-        "Dirac" => Mass::Normalized,
+        BuiltinId::Dirac => Mass::Normalized,
         // Reference measures: finite on a bounded support, infinite (but
         // boundedly finite) on an unbounded one.
-        "Lebesgue" | "Counting" => {
+        BuiltinId::Lebesgue | BuiltinId::Counting => {
             let support_node = lebesgue_counting_support_node(inf, args, named);
             reference_mass(&set_expr_valueset(inf, support_node))
         }
-        "iid" => match arg_mass(0) {
+        BuiltinId::Iid => match arg_mass(0) {
             Mass::Normalized => Mass::Normalized,
             Mass::Null => Mass::Null,
             Mass::Finite => Mass::Finite,
             Mass::LocallyFinite => Mass::LocallyFinite,
             _ => Mass::Unknown,
         },
-        "joint" => joint_mass(inf, args, named),
+        BuiltinId::Joint => joint_mass(inf, args, named),
         // `restrict` shares truncate's support-restriction mass behaviour: the
         // result is a sub-measure, so a probability/finite measure becomes
         // merely finite, and an infinite measure stays finite only on a bounded
         // restriction set.
-        "truncate" | "restrict" => match arg_mass(0) {
+        BuiltinId::Truncate | BuiltinId::Restrict => match arg_mass(0) {
             Mass::Null => Mass::Null,
             Mass::Normalized | Mass::Finite => Mass::Finite,
             Mass::LocallyFinite => {
@@ -12342,12 +12628,12 @@ pub(crate) fn fill_mass(
         // Pushforward through a (measurable) map preserves total mass (spec §06
         // image measure): `pushfwd(f, M)` keeps M's mass, `locscale(M, …)` — an
         // affine pushforward — keeps M's mass.
-        "pushfwd" => arg_mass(1),
-        "locscale" => arg_mass(0),
+        BuiltinId::Pushfwd => arg_mass(1),
+        BuiltinId::Locscale => arg_mass(0),
         // `markovchain(kernel, …)` / `kscan(kernel, …)`: a trajectory of a
         // normalized (Markov) kernel is itself a probability measure; a
         // non-normalized step kernel gives an unknown total mass.
-        "markovchain" | "kscan" => match arg_mass(0) {
+        BuiltinId::Markovchain | BuiltinId::Kscan => match arg_mass(0) {
             Mass::Normalized => Mass::Normalized,
             Mass::Null => Mass::Null,
             _ => Mass::Unknown,
@@ -12356,7 +12642,7 @@ pub(crate) fn fill_mass(
         // Markov kernels) is a probability measure; otherwise the total mass is
         // not statically known (the bind carries a generally-intractable
         // marginalization integral). (`jointchain` has its own mass arm below.)
-        "kchain" => {
+        BuiltinId::Kchain => {
             if (0..args.len()).all(|i| matches!(arg_mass(i), Mass::Normalized)) {
                 Mass::Normalized
             } else {
@@ -12371,8 +12657,8 @@ pub(crate) fn fill_mass(
         // recovers a class the folded masses have already lost: a mixture whose
         // component weights PROVABLY sum to one is normalized, even when each
         // `weighted` component folded to `%unknown`.
-        "superpose" if superpose_is_provably_normalized(inf, args) => Mass::Normalized,
-        "superpose" => {
+        BuiltinId::Superpose if superpose_is_provably_normalized(inf, args) => Mass::Normalized,
+        BuiltinId::Superpose => {
             let masses: Vec<Mass> = (0..args.len()).map(arg_mass).collect();
             if masses.iter().any(|m| matches!(m, Mass::Unknown)) {
                 Mass::Unknown
@@ -12386,7 +12672,7 @@ pub(crate) fn fill_mass(
         }
         // A fixed scalar weight rescales: classes survive, except that an
         // unknown constant demotes `%normalized` to `%finite`.
-        "weighted" | "logweighted" => {
+        BuiltinId::Weighted | BuiltinId::Logweighted => {
             let base = arg_mass(1);
             if base == Mass::Null {
                 Mass::Null
@@ -12403,7 +12689,7 @@ pub(crate) fn fill_mass(
                 Mass::Unknown
             }
         }
-        "normalize" => match arg_mass(0) {
+        BuiltinId::Normalize => match arg_mass(0) {
             Mass::Null => {
                 inf.diags.push(crate::Diagnostic::error_at(
                     id,
@@ -12420,8 +12706,8 @@ pub(crate) fn fill_mass(
             }
             _ => Mass::Normalized,
         },
-        "bayesupdate" => Mass::Unknown,
-        "jointchain" => {
+        BuiltinId::Bayesupdate => Mass::Unknown,
+        BuiltinId::Jointchain => {
             // `jointchain(M, K1, …, Kn)` spec §06: the result carries the base
             // measure's mass class (component 0) provided every kernel (components
             // 1..n) is Normalized.  A Finite base + Normalized kernels ⇒ Finite
@@ -12693,6 +12979,8 @@ pub(crate) fn function_type_static(name: &str, arg0_scalar: Option<ScalarType>) 
         // §07 lists `posreals` ALONE for these four, with no `complexes` beside
         // it as `log` and `sqrt` carry, so the result is real for every argument.
         "log2" | "log10" | "gamma" | "loggamma" => Some(Type::Scalar(Real)),
+        // §07 lists `interval(-inf, 0)` and `reals` alone: the result is real.
+        "log1mexp" | "softplus" | "logaddexp" => Some(Type::Scalar(Real)),
         // scalar-complex output
         "cis" | "complex" => Some(Type::Scalar(Complex)),
         // scalar-boolean output

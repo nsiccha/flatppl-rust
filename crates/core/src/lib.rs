@@ -13,11 +13,13 @@
 //! spans) in [`SecondaryMap`] side-tables. See `ARCHITECTURE.md` for the
 //! rationale behind these choices.
 
+pub mod builtin;
 pub mod calling;
 pub mod depth;
 pub mod graph;
 pub mod id;
 pub mod landau;
+pub mod member;
 mod module;
 pub mod node;
 mod packed;
@@ -27,8 +29,10 @@ pub mod ty;
 pub mod voigt;
 pub mod width_classes;
 
+pub use builtin::{BuiltinId, CatalogueId, ConstRef, DistId};
 pub use depth::{DEFAULT_MAX_DEPTH, Depth, TooDeep};
-pub use id::{Arena, BindingId, Idx, Interner, NodeId, SecondaryMap, Symbol};
+pub use id::{Arena, BindingId, Idx, Interner, NodeId, SecondaryMap, Spelled, Symbol};
+pub use member::{MemberId, MemberRef, StdModule};
 pub use module::{Binding, Doc, Markup, Module, Span};
 pub use node::{
     Axis, Call, CallHead, Inputs, NamedArg, NamedKind, Node, Ref, RefNs, Scalar, Variance,
@@ -69,7 +73,7 @@ pub const INTEGRATION_POINT: &str = "%integration_point";
 pub const SORT_VECTOR: &str = "%sort_vector";
 
 /// Compiler-only `builtin_sample` tags for normalized restrictions and hurdle laws.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RestrictedSample {
     NormalInterval,
     PositivePoisson,
@@ -106,6 +110,67 @@ impl RestrictedSample {
             Self::NormalInterval => "Normal",
             Self::PositivePoisson | Self::HurdlePoisson => "Poisson",
             Self::PositiveNegativeBinomial | Self::HurdleNegativeBinomial => "NegativeBinomial",
+        }
+    }
+}
+
+/// Compiler-only `builtin_logdensityof` tags for a law whose parameter is a link
+/// of `eta`: the law scored from `eta` directly. A backend that reads the laws
+/// rewrites to them on its lowered stage; they have no source-language spelling
+/// and no FlatPDL form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LinkDensity {
+    /// `Bernoulli(invlogit(eta))`.
+    BernoulliLogit,
+    /// `Binomial(n, invlogit(eta))`.
+    BinomialLogit,
+    /// `Poisson(exp(eta))`.
+    PoissonLog,
+    /// `ContinuedPoisson(exp(eta))`.
+    ContinuedPoissonLog,
+    /// `Categorical(softmax(eta))`.
+    CategoricalLogit,
+}
+
+impl LinkDensity {
+    pub const ALL: [Self; 5] = [
+        Self::BernoulliLogit,
+        Self::BinomialLogit,
+        Self::PoissonLog,
+        Self::ContinuedPoissonLog,
+        Self::CategoricalLogit,
+    ];
+
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|law| law.tag() == tag)
+    }
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::BernoulliLogit => "%density_bernoulli_logit",
+            Self::BinomialLogit => "%density_binomial_logit",
+            Self::PoissonLog => "%density_poisson_log",
+            Self::ContinuedPoissonLog => "%density_continued_poisson_log",
+            Self::CategoricalLogit => "%density_categorical_logit",
+        }
+    }
+
+    /// The law the tag scores.
+    pub fn constructor(self) -> &'static str {
+        match self {
+            Self::BernoulliLogit => "Bernoulli",
+            Self::BinomialLogit => "Binomial",
+            Self::PoissonLog => "Poisson",
+            Self::ContinuedPoissonLog => "ContinuedPoisson",
+            Self::CategoricalLogit => "Categorical",
+        }
+    }
+
+    /// The record fields of the tag, in order.
+    pub fn fields(self) -> &'static [&'static str] {
+        match self {
+            Self::BinomialLogit => &["n", "eta"],
+            _ => &["eta"],
         }
     }
 }

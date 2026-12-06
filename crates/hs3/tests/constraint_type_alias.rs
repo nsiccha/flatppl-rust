@@ -7,6 +7,7 @@
 //! yield a Normal auxiliary likelihood term, not a (Poisson) ContinuedPoisson.
 
 const GAUSS_CONSTRAINT_TYPE: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     { "name": "ch_model", "type": "histfactory_dist",
       "axes": [{ "name": "obs", "edges": [0.0, 1.0, 2.0] }],

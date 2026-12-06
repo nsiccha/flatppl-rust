@@ -10,12 +10,14 @@ repository.workspace = true
 [dependencies]
 flatppl-bundle = { path = "../bundle", features = ["source"] }
 flatppl-core = { path = "../core" }
+flatppl-coordinates = { path = "../coordinates" }
 flatppl-syntax = { path = "../syntax" }
 flatppl-infer = { path = "../infer" }
 flatppl-determinizer = { path = "../determinizer" }
+flatppl-autodiff = { path = "../autodiff" }
 flatppl-stablehlo = { path = "../stablehlo" }
 flatppl-fileaccess = { path = "../fileaccess" }
-flatppl-hs3 = { path = "../hs3" }
+flatppl-pyhf = { path = "../pyhf" }
 flatppl-formula = { path = "../formula", features = ["arrow"] }
 flatppl-data = { path = "../data", features = ["arrow-compression", "safetensors"] }
 flatppl-mathdoc = { path = "../mathdoc", default-features = false }

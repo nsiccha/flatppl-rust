@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::conjugacy::split_kernel_constructor;
 use flatppl_core::calling::reified_inputs;
 use flatppl_core::graph::{
     build_call as op, declared_binding, draw_argument, expect_builtin_call, resolve_ref,
@@ -10,7 +11,7 @@ use flatppl_core::{
     CallHead, Dim, Module, NamedArg, NamedKind, Node, NodeId, RefNs, Scalar, ScalarType, Symbol,
     Type,
 };
-use flatppl_infer::constructors::{find_parameter, split_kernel_constructor};
+use flatppl_infer::constructors::find_parameter;
 
 use crate::conjugacy::match_scalar_row;
 use crate::record_marginals::match_dirichlet_observation;

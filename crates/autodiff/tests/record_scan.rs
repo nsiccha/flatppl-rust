@@ -63,3 +63,40 @@ outputs = sum(rowstack(trajectory))
         flatppl_determinizer::is_flatpdl(&reparsed).unwrap();
     }
 }
+
+#[test]
+fn a_state_freezing_record_scan_guards_its_local_products() {
+    for branch in [
+        "ifelse(abs(s.update) > 0.001, active(s, p), s)",
+        "ifelse(abs(s.update) <= 0.001, s, active(s, p))",
+    ] {
+        let source = format!(
+            "
+rate = elementof(reals)
+initial = record(y = 1.0, update = 1.0)
+active(s, p) = record(y = s.y - (s.y * s.y - p[1]) / (2 * s.y), update = 0.0)
+step(s, time, p) = {branch}
+trajectory = scan(step, initial, ones(100), [rate]).y
+inputs = rate
+outputs = trajectory[100]
+"
+        );
+        let mut module = flatppl_syntax::parse(&source).unwrap();
+        let diagnostics = flatppl_infer::infer(&mut module);
+        assert!(diagnostics.iter().all(|d| d.severity != Severity::Error));
+        let deterministic = determinize_query(&module, &ModuleBundle::new()).unwrap();
+        for differentiate in [gradient, jvp, vjp] {
+            let mut derivative = differentiate(&deterministic, &["rate"]).unwrap();
+            flatppl_autodiff::prepare_source(&mut derivative);
+            let text = flatppl_syntax::print(&derivative);
+            let mut reparsed = flatppl_syntax::parse(&text).unwrap();
+            let diagnostics = flatppl_infer::infer(&mut reparsed);
+            assert!(
+                diagnostics.iter().all(|d| d.severity != Severity::Error),
+                "{diagnostics:?}\n{text}"
+            );
+            flatppl_determinizer::is_flatpdl(&reparsed).unwrap();
+            assert!(text.contains("scan("), "{text}");
+        }
+    }
+}

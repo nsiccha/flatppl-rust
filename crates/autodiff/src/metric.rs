@@ -1,6 +1,8 @@
 //! Lower real metric axis transformations to ordinary deterministic tensor algebra.
 
-use flatppl_core::graph::{build_call, expect_builtin_call, rebuild_with_children};
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
+use flatppl_core::graph::rebuild_with_children;
 use flatppl_core::{Axis, DEFAULT_MAX_DEPTH, Dim, Module, Node, NodeId, RefNs, Symbol, Variance};
 use std::collections::{HashMap, HashSet};
 
@@ -8,7 +10,7 @@ use crate::contract::{aggregate, axis, indexed};
 use crate::tensor;
 
 pub(super) fn lower(module: &mut Module, node: NodeId) -> Option<NodeId> {
-    let call = expect_builtin_call(module, node, "metricsum")?;
+    let call = graph::expect_call(module, node, BuiltinId::Metricsum)?;
     let [metric, axes, body] = *call.args.as_ref() else {
         return None;
     };
@@ -27,7 +29,7 @@ pub(super) fn lower(module: &mut Module, node: NodeId) -> Option<NodeId> {
 
     let sum = module.intern("sum");
     let sum = module.alloc(Node::Const(sum));
-    let inverse = build_call(module, "inv", &[metric]);
+    let inverse = graph::call(module, BuiltinId::Inv, &[metric]);
     let mut substitutions = HashMap::new();
     for site in sites {
         let mut array = site.array;
@@ -38,7 +40,7 @@ pub(super) fn lower(module: &mut Module, node: NodeId) -> Option<NodeId> {
             }
         }
         let selectors = if rank == 2 && site.axes[0].name == site.axes[1].name {
-            array = build_call(module, "diag", &[array]);
+            array = graph::call(module, BuiltinId::Diag, &[array]);
             vec![plain_axis(module, site.axes[0])]
         } else {
             site.axes
@@ -85,7 +87,7 @@ struct Site {
 }
 
 fn output_axes(module: &Module, node: NodeId) -> Option<Vec<Axis>> {
-    let call = expect_builtin_call(module, node, "vector")?;
+    let call = graph::expect_call(module, node, BuiltinId::Vector)?;
     let mut names = HashSet::new();
     call.args
         .iter()
@@ -104,8 +106,8 @@ fn sites(module: &Module, body: NodeId, extent: u32) -> Option<Vec<Site>> {
         if !visited.insert(node) {
             continue;
         }
-        if let Some(call) = expect_builtin_call(module, node, "get")
-            .or_else(|| expect_builtin_call(module, node, "get0"))
+        if let Some(call) = graph::expect_call(module, node, BuiltinId::Get)
+            .or_else(|| graph::expect_call(module, node, BuiltinId::Get0))
             && let [array, selectors @ ..] = call.args.as_ref()
             && selectors
                 .iter()
@@ -138,9 +140,9 @@ fn sites(module: &Module, body: NodeId, extent: u32) -> Option<Vec<Site>> {
             });
         } else {
             if matches!(module.node(node), Node::Axis(_))
-                || ["aggregate", "metricsum"]
+                || [BuiltinId::Aggregate, BuiltinId::Metricsum]
                     .iter()
-                    .any(|head| expect_builtin_call(module, node, head).is_some())
+                    .any(|&head| graph::expect_call(module, node, head).is_some())
             {
                 return None;
             }
@@ -194,10 +196,10 @@ fn transform_axis(
     position: usize,
 ) -> NodeId {
     match (rank, position) {
-        (1 | 2, 0) => build_call(module, "mul", &[matrix, value]),
+        (1 | 2, 0) => graph::call(module, BuiltinId::Mul, &[matrix, value]),
         (2, 1) => {
-            let matrix = build_call(module, "transpose", &[matrix]);
-            build_call(module, "mul", &[value, matrix])
+            let matrix = graph::call(module, BuiltinId::Transpose, &[matrix]);
+            graph::call(module, BuiltinId::Mul, &[value, matrix])
         }
         _ => {
             let axis_ids: Vec<_> = (0..rank)
@@ -208,7 +210,7 @@ fn transform_axis(
             let mut selectors = axis_ids.clone();
             selectors[position] = contracted;
             let cell = indexed(module, value, &selectors);
-            let body = build_call(module, "mul", &[weight, cell]);
+            let body = graph::call(module, BuiltinId::Mul, &[weight, cell]);
             aggregate(module, sum, &axis_ids, body)
         }
     }

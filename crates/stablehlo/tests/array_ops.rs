@@ -244,6 +244,11 @@ fn fixed_empty_selections_preserve_their_element_type() {
     returns("lengthof(filter(value -> false, [0.0]))", "tensor<i32>");
     returns("indicesof(filter(value -> false, [0.0]))", "tensor<0xi32>");
     returns(
+        "partition(filter(x -> false, v), indicesof(filter(x -> false, v)))",
+        "tensor<0x0xf32>",
+    );
+    returns("tile(A, [lengthof(v) - lengthof(v), 2])", "tensor<0x8xf32>");
+    returns(
         "scan((state, x) -> state, filter(value -> false, [0.0]), [1.0, 2.0])",
         "tensor<2x0xf32>",
     );
@@ -257,6 +262,20 @@ fn what_has_no_static_shape_refuses_with_its_reason() {
     refuses(
         "partition([1.0, 2.0, 3.0, 4.0, 5.0, z0], [2, 2])",
         "the group sizes sum to 4, but the vector has length 6",
+    );
+    refuses("partition(v, [1])", "the group sizes sum to 1");
+    returns("partition(v, [lengthof(v)])", "tensor<1x3xf32>");
+    refuses(
+        "partition(v, lengthof(v) - lengthof(v))",
+        "does not split into groups of 0",
+    );
+    refuses(
+        "splitblocks(v, lengthof(v) - lengthof(v))",
+        "divisible by its block size",
+    );
+    refuses(
+        "broadcast(n -> tile([1.0, 2.0], n), [1, 2])",
+        "statically known integer size",
     );
     refuses(
         "partition([1.0, 2.0, 3.0, 4.0, 5.0, z0], 4)",

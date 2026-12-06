@@ -4,10 +4,12 @@
 //! normalizers. Input vectors and each transition/emission row have the same
 //! width. A tied stabilizing maximum splits its cotangent equally.
 
+use flatppl_core::graph;
 use std::collections::HashSet;
 
-use flatppl_core::graph::{build_call, build_record, expect_builtin_call, resolve_ref};
+use flatppl_core::graph::{build_record, resolve_ref};
 use flatppl_core::{BindingId, Dim, Module, Node, NodeId, Ref, Scalar};
+use flatppl_core::{BuiltinId, ConstRef};
 
 use crate::affine_scan::{function_of, lag, placeholder};
 use crate::contract::{aggregate, axis, indexed};
@@ -20,11 +22,11 @@ pub(super) fn operands(
     inputs: &HashSet<BindingId>,
     node: NodeId,
 ) -> Option<[NodeId; 3]> {
-    let [scan, terminal] = *positional(module, node, "get")? else {
+    let [scan, terminal] = *positional(module, node, BuiltinId::Get)? else {
         return None;
     };
     let scan = callbacks::resolve_unpromoted(module, inputs, scan)?;
-    let [step, initial, sequence, params] = *positional(module, scan, "scan")? else {
+    let [step, initial, sequence, params] = *positional(module, scan, BuiltinId::Scan)? else {
         return None;
     };
     let [Dim::Static(width)] = *tensor::real_shape(module, initial)? else {
@@ -48,25 +50,25 @@ pub(super) fn operands(
     let [state, row, parameter] = *placeholders.as_slice() else {
         return None;
     };
-    let [predictive, emission] = *pointwise(module, body, "add")? else {
+    let [predictive, emission] = *pointwise(module, body, BuiltinId::Add)? else {
         return None;
     };
-    let [max, log] = *pointwise(module, predictive, "add")? else {
+    let [max, log] = *pointwise(module, predictive, BuiltinId::Add)? else {
         return None;
     };
-    let [maximum_arg] = *positional(module, max, "maximum")? else {
+    let [maximum_arg] = *positional(module, max, BuiltinId::Maximum)? else {
         return None;
     };
-    let [mixed] = *pointwise(module, log, "log")? else {
+    let [mixed] = *pointwise(module, log, BuiltinId::Log)? else {
         return None;
     };
-    let [matrix, exp] = *positional(module, mixed, "mul")? else {
+    let [matrix, exp] = *positional(module, mixed, BuiltinId::Mul)? else {
         return None;
     };
-    let [shifted] = *pointwise(module, exp, "exp")? else {
+    let [shifted] = *pointwise(module, exp, BuiltinId::Exp)? else {
         return None;
     };
-    let [previous, center] = *pointwise(module, shifted, "sub")? else {
+    let [previous, center] = *pointwise(module, shifted, BuiltinId::Sub)? else {
         return None;
     };
     if !reference(module, maximum_arg, state)
@@ -75,19 +77,19 @@ pub(super) fn operands(
     {
         return None;
     }
-    let [emissions, index, full] = *positional(module, emission, "get")? else {
+    let [emissions, index, full] = *positional(module, emission, BuiltinId::Get)? else {
         return None;
     };
     if !reference(module, index, row)
-        || !matches!(module.node(full), Node::Const(symbol) if module.resolve(*symbol) == "all")
+        || module.const_ref(full) != Some(ConstRef::Builtin(BuiltinId::All))
     {
         return None;
     }
 
     let params = callbacks::resolve_unpromoted(module, inputs, params)?;
-    let record = expect_builtin_call(module, params, "record")?;
+    let record = graph::expect_call(module, params, BuiltinId::Record)?;
     let field = |node| {
-        let [target, key] = *positional(module, node, "get")? else {
+        let [target, key] = *positional(module, node, BuiltinId::Get)? else {
             return None;
         };
         if !reference(module, target, parameter) {
@@ -114,20 +116,19 @@ pub(super) fn operands(
     Some([initial, matrix, emissions])
 }
 
-fn positional<'a>(module: &'a Module, node: NodeId, op: &str) -> Option<&'a [NodeId]> {
-    let call = expect_builtin_call(module, node, op)?;
+pub(super) fn positional(module: &Module, node: NodeId, op: BuiltinId) -> Option<&[NodeId]> {
+    let call = graph::expect_call(module, node, op)?;
     call.named.is_empty().then_some(&call.args)
 }
 
-fn pointwise<'a>(module: &'a Module, node: NodeId, op: &str) -> Option<&'a [NodeId]> {
+pub(super) fn pointwise(module: &Module, node: NodeId, op: BuiltinId) -> Option<&[NodeId]> {
     positional(module, node, op).or_else(|| {
-        let (&head, args) = positional(module, node, "broadcast")?.split_first()?;
-        matches!(module.node(head), Node::Const(name) if module.resolve(*name) == op)
-            .then_some(args)
+        let (&head, args) = positional(module, node, BuiltinId::Broadcast)?.split_first()?;
+        (module.const_ref(head) == Some(ConstRef::Builtin(op))).then_some(args)
     })
 }
 
-fn reference(module: &Module, node: NodeId, formal: Ref) -> bool {
+pub(super) fn reference(module: &Module, node: NodeId, formal: Ref) -> bool {
     matches!(module.node(node), Node::Ref(reference) if *reference == formal)
 }
 
@@ -144,35 +145,39 @@ fn terminal_index(module: &Module, inputs: &HashSet<BindingId>, node: NodeId) ->
         }
     };
     let source = callbacks::resolve_unpromoted(module, inputs, node)?;
-    if let Some([left, right]) = positional(module, source, "sub") {
+    if let Some([left, right]) = positional(module, source, BuiltinId::Sub) {
         return literal(*left)?.checked_sub(literal(*right)?);
     }
     literal(source)
 }
 
-fn contiguous_rows(
+pub(super) fn contiguous_rows(
     module: &Module,
     inputs: &HashSet<BindingId>,
     sequence: NodeId,
     steps: u32,
 ) -> bool {
-    if let Some(cells) = positional(module, sequence, "vector") {
+    if let Some(cells) = positional(module, sequence, BuiltinId::Vector) {
         return cells.len() == steps as usize
             && cells
                 .iter()
                 .zip(2..)
                 .all(|(&cell, row)| integer(module, cell, row));
     }
-    let Some([indices, offset]) = pointwise(module, sequence, "add") else {
+    let Some(&[left, right]) = pointwise(module, sequence, BuiltinId::Add) else {
         return false;
     };
-    if !integer(module, *offset, 1) {
-        return false;
-    }
-    let Some(indices) = callbacks::resolve_unpromoted(module, inputs, *indices) else {
+    let indices = if integer(module, right, 1) {
+        left
+    } else if integer(module, left, 1) {
+        right
+    } else {
         return false;
     };
-    let Some([source]) = positional(module, indices, "indicesof") else {
+    let Some(indices) = callbacks::resolve_unpromoted(module, inputs, indices) else {
+        return false;
+    };
+    let Some([source]) = positional(module, indices, BuiltinId::Indicesof) else {
         return false;
     };
     tensor::numeric_shape(module, *source) == Some(&[Dim::Static(steps)])
@@ -202,7 +207,7 @@ fn prepare(emitter: &mut Emitter, step: &Step<'_>) -> Option<Prepared> {
         return None;
     };
     let steps = rows.checked_sub(1)?;
-    let &[container, _] = positional(&emitter.module, step.node, "get")? else {
+    let &[container, _] = positional(&emitter.module, step.node, BuiltinId::Get)? else {
         return None;
     };
     let (scan, _) = resolve_ref(&emitter.module, container);
@@ -211,36 +216,36 @@ fn prepare(emitter: &mut Emitter, step: &Step<'_>) -> Option<Prepared> {
     let trajectory = emitter.primal(scan);
     let m = &mut emitter.module;
     let prior = lag(m, initial, trajectory, steps);
-    let prior = build_call(m, "rowstack", &[prior]);
+    let prior = graph::call(m, BuiltinId::Rowstack, &[prior]);
     let prior = emitter.define("_ad_markov_prior", prior);
     let m = &mut emitter.module;
     let time = axis(m, "admarkovtime");
     let state = axis(m, "admarkovstate");
     let cell = indexed(m, prior, &[time, state]);
-    let maximum = constant(m, "maximum");
+    let maximum = constant(m, BuiltinId::Maximum);
     let center = aggregate(m, maximum, &[time], cell);
     let center = emitter.define("_ad_markov_center", center);
     let m = &mut emitter.module;
     let center = indexed(m, center, &[time]);
-    let shifted = build_call(m, "sub", &[cell, center]);
-    let cell_weight = build_call(m, "exp", &[shifted]);
-    let sum = constant(m, "sum");
+    let shifted = graph::call(m, BuiltinId::Sub, &[cell, center]);
+    let cell_weight = graph::call(m, BuiltinId::Exp, &[shifted]);
+    let sum = constant(m, BuiltinId::Sum);
     let weights = aggregate(m, sum, &[time, state], cell_weight);
     let weights = emitter.define("_ad_markov_weights", weights);
     let m = &mut emitter.module;
-    let pivot = build_call(m, "iszero", &[shifted]);
-    let pivot = build_call(m, "real", &[pivot]);
+    let pivot = graph::call(m, BuiltinId::Iszero, &[shifted]);
+    let pivot = graph::call(m, BuiltinId::Real, &[pivot]);
     let maxima = aggregate(m, sum, &[time, state], pivot);
     let maxima = emitter.define("_ad_markov_maxima", maxima);
 
     let m = &mut emitter.module;
-    let transposed = build_call(m, "transpose", &[matrix]);
-    let normalizers = build_call(m, "mul", &[weights, transposed]);
+    let transposed = graph::call(m, BuiltinId::Transpose, &[matrix]);
+    let normalizers = graph::call(m, BuiltinId::Mul, &[weights, transposed]);
     let normalizers = emitter.define("_ad_markov_norm", normalizers);
     let m = &mut emitter.module;
     let length = tensor::int(m, i64::from(steps));
-    let base = build_call(m, "ones", &[length]);
-    let position = build_call(m, "indicesof", &[base]);
+    let base = graph::call(m, BuiltinId::Ones, &[length]);
+    let position = graph::call(m, BuiltinId::Indicesof, &[base]);
     let prepared = Prepared {
         steps,
         position,
@@ -258,7 +263,6 @@ pub(super) fn pullback(
     step: &Step<'_>,
     bar: NodeId,
     slot: usize,
-    masked: bool,
 ) -> Option<NodeId> {
     let prepared = prepare(emitter, step)?;
     let backward = if let Some(&named) = emitter.vector_scan_bars.get(&step.node) {
@@ -271,36 +275,29 @@ pub(super) fn pullback(
     let m = &mut emitter.module;
     let result = if slot == 0 {
         let last = tensor::int(m, i64::from(prepared.steps));
-        build_call(m, "get", &[backward, last])
+        graph::call(m, BuiltinId::Get, &[backward, last])
     } else {
         let before = lag(m, bar, backward, prepared.steps);
-        let chronological = build_call(m, "reverse", &[before]);
+        let chronological = graph::call(m, BuiltinId::Reverse, &[before]);
         match slot {
             1 => {
-                let bars = build_call(m, "rowstack", &[chronological]);
+                let bars = graph::call(m, BuiltinId::Rowstack, &[chronological]);
                 let scaled = divide_cotangent(m, bars, prepared.normalizers);
-                let left = build_call(m, "transpose", &[scaled]);
-                build_call(m, "mul", &[left, prepared.weights])
+                let left = graph::call(m, BuiltinId::Transpose, &[scaled]);
+                graph::call(m, BuiltinId::Mul, &[left, prepared.weights])
             }
             2 => {
                 let zero = real(&mut emitter.module, 0.0);
                 let zero = tensor::fill_like(emitter, zero, step.args[0])?;
                 let m = &mut emitter.module;
-                let initial = build_call(m, "vector", &[zero]);
-                let rows = build_call(m, "cat", &[initial, chronological]);
-                build_call(m, "rowstack", &[rows])
+                let initial = graph::call(m, BuiltinId::Vector, &[zero]);
+                let rows = graph::call(m, BuiltinId::Cat, &[initial, chronological]);
+                graph::call(m, BuiltinId::Rowstack, &[rows])
             }
             _ => return None,
         }
     };
-    if masked {
-        let m = &mut emitter.module;
-        let absolute = tensor::broadcast(m, "abs", &[bar]);
-        let magnitude = build_call(m, "maximum", &[absolute]);
-        Some(tensor::zero_when_masked(m, magnitude, result, true))
-    } else {
-        Some(result)
-    }
+    Some(result)
 }
 
 fn build_reverse(emitter: &mut Emitter, prepared: Prepared, bar: NodeId) -> NodeId {
@@ -311,7 +308,7 @@ fn build_reverse(emitter: &mut Emitter, prepared: Prepared, bar: NodeId) -> Node
     let weights = m.intern("weights");
     let normalizers = m.intern("normalizers");
     let maxima = m.intern("maxima");
-    let transposed = build_call(m, "transpose", &[prepared.matrix]);
+    let transposed = graph::call(m, BuiltinId::Transpose, &[prepared.matrix]);
     let parameters = build_record(
         m,
         &[
@@ -329,20 +326,20 @@ fn build_reverse(emitter: &mut Emitter, prepared: Prepared, bar: NodeId) -> Node
     let s = row(m, s, position);
     let pivot = row(m, pivot, position);
     let scaled = divide_cotangent(m, carry, s);
-    let propagated = build_call(m, "mul", &[a, scaled]);
-    let previous = tensor::broadcast(m, "mul", &[w, propagated]);
+    let propagated = graph::call(m, BuiltinId::Mul, &[a, scaled]);
+    let previous = tensor::broadcast(m, BuiltinId::Mul, &[w, propagated]);
     // The maximum terms cancel over reals. Retain their residual in the
     // working precision so a long reverse scan does not accumulate drift.
-    let incoming = build_call(m, "sum", &[carry]);
-    let outgoing = build_call(m, "sum", &[previous]);
-    let remainder = build_call(m, "sub", &[incoming, outgoing]);
-    let count = build_call(m, "sum", &[pivot]);
-    let remainder = build_call(m, "divide", &[remainder, count]);
-    let correction = tensor::broadcast(m, "mul", &[pivot, remainder]);
-    let previous = build_call(m, "add", &[previous, correction]);
+    let incoming = graph::call(m, BuiltinId::Sum, &[carry]);
+    let outgoing = graph::call(m, BuiltinId::Sum, &[previous]);
+    let remainder = graph::call(m, BuiltinId::Sub, &[incoming, outgoing]);
+    let count = graph::call(m, BuiltinId::Sum, &[pivot]);
+    let remainder = graph::call(m, BuiltinId::Divide, &[remainder, count]);
+    let correction = tensor::broadcast(m, BuiltinId::Mul, &[pivot, remainder]);
+    let previous = graph::call(m, BuiltinId::Add, &[previous, correction]);
     let callback = function_of(m, previous, &formals);
-    let sequence = build_call(m, "reverse", &[prepared.position]);
-    let result = build_call(m, "scan", &[callback, bar, sequence, parameters]);
+    let sequence = graph::call(m, BuiltinId::Reverse, &[prepared.position]);
+    let result = graph::call(m, BuiltinId::Scan, &[callback, bar, sequence, parameters]);
     emitter.define("_ad_markov_reverse", result)
 }
 
@@ -383,55 +380,54 @@ pub(super) fn pushforward(
     let w = row(m, w, position);
     let s = row(m, s, position);
     let pivot = row(m, pivot, position);
-    let numerator = tensor::broadcast(m, "mul", &[pivot, carry]);
-    let numerator = build_call(m, "sum", &[numerator]);
-    let count = build_call(m, "sum", &[pivot]);
-    let center = build_call(m, "divide", &[numerator, count]);
-    let difference = tensor::broadcast(m, "sub", &[carry, center]);
-    let weighted = tensor::broadcast(m, "mul", &[w, difference]);
-    let mut propagated = build_call(m, "mul", &[a, weighted]);
+    let numerator = tensor::broadcast(m, BuiltinId::Mul, &[pivot, carry]);
+    let numerator = graph::call(m, BuiltinId::Sum, &[numerator]);
+    let count = graph::call(m, BuiltinId::Sum, &[pivot]);
+    let center = graph::call(m, BuiltinId::Divide, &[numerator, count]);
+    let difference = tensor::broadcast(m, BuiltinId::Sub, &[carry, center]);
+    let weighted = tensor::broadcast(m, BuiltinId::Mul, &[w, difference]);
+    let mut propagated = graph::call(m, BuiltinId::Mul, &[a, weighted]);
     if slot == 1 {
         let dot_a = field(m, params, perturbation);
-        let changed = build_call(m, "mul", &[dot_a, w]);
-        propagated = build_call(m, "add", &[propagated, changed]);
+        let changed = graph::call(m, BuiltinId::Mul, &[dot_a, w]);
+        propagated = graph::call(m, BuiltinId::Add, &[propagated, changed]);
     }
-    let tangent = tensor::broadcast(m, "divide", &[propagated, s]);
-    let mut tangent = tensor::broadcast(m, "add", &[center, tangent]);
+    let tangent = tensor::broadcast(m, BuiltinId::Divide, &[propagated, s]);
+    let mut tangent = tensor::broadcast(m, BuiltinId::Add, &[center, tangent]);
     if slot == 2 {
         let emissions = field(m, params, perturbation);
         let one = tensor::int(m, 1);
-        let index = build_call(m, "add", &[position, one]);
+        let index = graph::call(m, BuiltinId::Add, &[position, one]);
         let change = row(m, emissions, index);
-        tangent = build_call(m, "add", &[tangent, change]);
+        tangent = graph::call(m, BuiltinId::Add, &[tangent, change]);
     }
     let callback = function_of(m, tangent, &formals);
     let parameters = build_record(m, &fields);
-    let path = build_call(
+    let path = graph::call(
         m,
-        "scan",
+        BuiltinId::Scan,
         &[callback, initial, prepared.position, parameters],
     );
     let last = tensor::int(m, i64::from(prepared.steps));
-    Some(build_call(m, "get", &[path, last]))
+    Some(graph::call(m, BuiltinId::Get, &[path, last]))
 }
 
-fn constant(module: &mut Module, name: &str) -> NodeId {
-    let symbol = module.intern(name);
+fn constant(module: &mut Module, op: BuiltinId) -> NodeId {
+    let symbol = module.intern(op.name());
     module.alloc(Node::Const(symbol))
 }
 
-fn row(module: &mut Module, array: NodeId, index: NodeId) -> NodeId {
-    let all = constant(module, "all");
-    build_call(module, "get", &[array, index, all])
+pub(super) fn row(module: &mut Module, array: NodeId, index: NodeId) -> NodeId {
+    let all = constant(module, BuiltinId::All);
+    graph::call(module, BuiltinId::Get, &[array, index, all])
 }
 
-fn field(module: &mut Module, value: NodeId, name: flatppl_core::Symbol) -> NodeId {
+pub(super) fn field(module: &mut Module, value: NodeId, name: flatppl_core::Symbol) -> NodeId {
     let name = module.resolve(name).into();
     let key = module.alloc(Node::Lit(Scalar::Str(name)));
-    build_call(module, "get", &[value, key])
+    graph::call(module, BuiltinId::Get, &[value, key])
 }
 
 fn divide_cotangent(module: &mut Module, bar: NodeId, scale: NodeId) -> NodeId {
-    let quotient = tensor::broadcast(module, "divide", &[bar, scale]);
-    tensor::zero_when_masked(module, bar, quotient, true)
+    tensor::broadcast(module, BuiltinId::Divide, &[bar, scale])
 }

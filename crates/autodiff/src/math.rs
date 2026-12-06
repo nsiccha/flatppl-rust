@@ -1,6 +1,7 @@
 //! Graph construction for the shape-dependent terms in math.egg.
 
-use flatppl_core::graph::build_call;
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
 use flatppl_core::{Call, CallHead, Dim, Inputs, Module, Node, NodeId, Ref, RefNs};
 
 use crate::{Emitter, real, tensor};
@@ -50,15 +51,15 @@ pub(super) fn structural(op: &str) -> bool {
 }
 
 pub(super) fn dot(module: &mut Module, left: NodeId, right: NodeId) -> NodeId {
-    let products = tensor::broadcast(module, "mul", &[left, right]);
-    build_call(module, "sum", &[products])
+    let products = tensor::broadcast(module, BuiltinId::Mul, &[left, right]);
+    graph::call(module, BuiltinId::Sum, &[products])
 }
 
 pub(super) fn symmetric(module: &mut Module, value: NodeId) -> NodeId {
-    let transpose = build_call(module, "transpose", &[value]);
-    let sum = build_call(module, "add", &[value, transpose]);
+    let transpose = graph::call(module, BuiltinId::Transpose, &[value]);
+    let sum = graph::call(module, BuiltinId::Add, &[value, transpose]);
     let half = real(module, 0.5);
-    build_call(module, "mul", &[half, sum])
+    graph::call(module, BuiltinId::Mul, &[half, sum])
 }
 
 pub(super) fn square_size(module: &Module, primal: NodeId) -> Option<i64> {
@@ -116,26 +117,26 @@ pub(super) fn matrix_exp_frechet_block(
 
     // Bound the direction before building the block. A large direction would
     // otherwise force excess squarings and lose small diagonal perturbations.
-    let magnitude = tensor::broadcast(m, "abs", &[direction]);
-    let magnitude = build_call(m, "maximum", &[magnitude]);
+    let magnitude = tensor::broadcast(m, BuiltinId::Abs, &[direction]);
+    let magnitude = graph::call(m, BuiltinId::Maximum, &[magnitude]);
     let one = real(m, 1.0);
-    let scale = build_call(m, "max", &[one, magnitude]);
-    let direction = tensor::broadcast(m, "divide", &[direction, scale]);
+    let scale = graph::call(m, BuiltinId::Max, &[one, magnitude]);
+    let direction = tensor::broadcast(m, BuiltinId::Divide, &[direction, scale]);
 
     // The upper-right block of exp([[A, H], [0, A]]) is D exp(A)[H].
     let all = m.intern("all");
     let all = m.alloc(Node::Const(all));
     let zero = real(m, 0.0);
     let size = tensor::int(m, n);
-    let zeros = build_call(m, "fill", &[zero, size]);
+    let zeros = graph::call(m, BuiltinId::Fill, &[zero, size]);
     let mut top = Vec::new();
     let mut bottom = Vec::new();
     for index in 1..=n {
         let index = tensor::int(m, index);
-        let a_row = build_call(m, "get", &[base, index, all]);
-        let h_row = build_call(m, "get", &[direction, index, all]);
-        top.push(build_call(m, "cat", &[a_row, h_row]));
-        bottom.push(build_call(m, "cat", &[zeros, a_row]));
+        let a_row = graph::call(m, BuiltinId::Get, &[base, index, all]);
+        let h_row = graph::call(m, BuiltinId::Get, &[direction, index, all]);
+        top.push(graph::call(m, BuiltinId::Cat, &[a_row, h_row]));
+        bottom.push(graph::call(m, BuiltinId::Cat, &[zeros, a_row]));
     }
     top.extend(bottom);
     let block = stack_rows(m, &top);
@@ -147,9 +148,9 @@ pub(super) fn matrix_exp_frechet_block(
     }));
     let rows = index_vector(m, 1..=n);
     let cols = index_vector(m, n + 1..=2 * n);
-    let top = build_call(m, "get", &[exponential, rows, all]);
-    let derivative = build_call(m, "get", &[top, all, cols]);
-    build_call(m, "mul", &[scale, derivative])
+    let top = graph::call(m, BuiltinId::Get, &[exponential, rows, all]);
+    let derivative = graph::call(m, BuiltinId::Get, &[top, all, cols]);
+    graph::call(m, BuiltinId::Mul, &[scale, derivative])
 }
 
 pub(super) fn identity(emitter: &mut Emitter, primal: NodeId) -> Option<NodeId> {
@@ -157,8 +158,8 @@ pub(super) fn identity(emitter: &mut Emitter, primal: NodeId) -> Option<NodeId> 
     let m = &mut emitter.module;
     let one = real(m, 1.0);
     let n = tensor::int(m, n);
-    let ones = build_call(m, "fill", &[one, n]);
-    Some(build_call(m, "diagmat", &[ones]))
+    let ones = graph::call(m, BuiltinId::Fill, &[one, n]);
+    Some(graph::call(m, BuiltinId::Diagmat, &[ones]))
 }
 
 pub(super) fn triangle_half(
@@ -171,15 +172,19 @@ pub(super) fn triangle_half(
     let indices = index_vector(m, 1..=n);
     let zero_axes = tensor::int(m, 0);
     let one_axis = tensor::int(m, 1);
-    let rows = build_call(m, "addaxes", &[indices, zero_axes, one_axis]);
-    let cols = build_call(m, "addaxes", &[indices, one_axis, zero_axes]);
-    let below = tensor::broadcast(m, "lt", &[cols, rows]);
-    let diag = tensor::broadcast(m, "equal", &[cols, rows]);
+    let rows = graph::call(m, BuiltinId::Addaxes, &[indices, zero_axes, one_axis]);
+    let cols = graph::call(m, BuiltinId::Addaxes, &[indices, one_axis, zero_axes]);
+    let below = tensor::broadcast(m, BuiltinId::Lt, &[cols, rows]);
+    let diag = tensor::broadcast(m, BuiltinId::Equal, &[cols, rows]);
     let zero = real(m, 0.0);
     let half = real(m, 0.5);
-    let halved = build_call(m, "mul", &[half, value]);
-    let diag = tensor::broadcast(m, "ifelse", &[diag, halved, zero]);
-    Some(tensor::broadcast(m, "ifelse", &[below, value, diag]))
+    let halved = graph::call(m, BuiltinId::Mul, &[half, value]);
+    let diag = tensor::broadcast(m, BuiltinId::Ifelse, &[diag, halved, zero]);
+    Some(tensor::broadcast(
+        m,
+        BuiltinId::Ifelse,
+        &[below, value, diag],
+    ))
 }
 
 // The native determinant handles singular minors, so no inverse or division
@@ -197,7 +202,7 @@ pub(super) fn cofactors(emitter: &mut Emitter, primal: NodeId) -> Option<NodeId>
     let m = &mut emitter.module;
     if n == 1 {
         let one = real(m, 1.0);
-        let row = build_call(m, "vector", &[one]);
+        let row = graph::call(m, BuiltinId::Vector, &[one]);
         return Some(stack_rows(m, &[row]));
     }
     let exclusions: Vec<_> = (1..=n)
@@ -209,21 +214,21 @@ pub(super) fn cofactors(emitter: &mut Emitter, primal: NodeId) -> Option<NodeId>
         .iter()
         .enumerate()
         .map(|(i, &row)| {
-            let selected = build_call(m, "get", &[primal, row]);
+            let selected = graph::call(m, BuiltinId::Get, &[primal, row]);
             let cells: Vec<_> = exclusions
                 .iter()
                 .enumerate()
                 .map(|(j, &col)| {
-                    let minor = build_call(m, "get", &[selected, all, col]);
-                    let value = build_call(m, "det", &[minor]);
+                    let minor = graph::call(m, BuiltinId::Get, &[selected, all, col]);
+                    let value = graph::call(m, BuiltinId::Det, &[minor]);
                     if (i + j) % 2 == 0 {
                         value
                     } else {
-                        build_call(m, "neg", &[value])
+                        graph::call(m, BuiltinId::Neg, &[value])
                     }
                 })
                 .collect();
-            build_call(m, "vector", &cells)
+            graph::call(m, BuiltinId::Vector, &cells)
         })
         .collect();
     Some(stack_rows(m, &rows))
@@ -234,12 +239,12 @@ fn index_vector(module: &mut Module, indices: impl IntoIterator<Item = i64>) -> 
         .into_iter()
         .map(|i| tensor::int(module, i))
         .collect();
-    build_call(module, "vector", &indices)
+    graph::call(module, BuiltinId::Vector, &indices)
 }
 
 fn stack_rows(module: &mut Module, rows: &[NodeId]) -> NodeId {
-    let rows = build_call(module, "vector", rows);
-    build_call(module, "rowstack", &[rows])
+    let rows = graph::call(module, BuiltinId::Vector, rows);
+    graph::call(module, BuiltinId::Rowstack, &[rows])
 }
 
 pub(super) fn scalar_complex(module: &Module, node: NodeId) -> bool {
@@ -308,64 +313,6 @@ pub(super) fn complex_pushforward(op: &str) -> bool {
         )
 }
 
-// The output and operand can have different scalar kinds and therefore
-// different kinds of cotangent. Select real components before rejoining.
-pub(super) fn zero_when_masked_complex(
-    module: &mut Module,
-    bar: NodeId,
-    contribution: NodeId,
-    complex_bar: bool,
-    complex_operand: bool,
-) -> NodeId {
-    let inactive = if complex_bar {
-        let re = build_call(module, "real", &[bar]);
-        let im = build_call(module, "imag", &[bar]);
-        let re_zero = build_call(module, "iszero", &[re]);
-        let im_zero = build_call(module, "iszero", &[im]);
-        build_call(module, "land", &[re_zero, im_zero])
-    } else {
-        build_call(module, "iszero", &[bar])
-    };
-    let zero = real(module, 0.0);
-    if complex_operand {
-        let re = build_call(module, "real", &[contribution]);
-        let im = build_call(module, "imag", &[contribution]);
-        let re = build_call(module, "ifelse", &[inactive, zero, re]);
-        let im = build_call(module, "ifelse", &[inactive, zero, im]);
-        build_call(module, "complex", &[re, im])
-    } else {
-        build_call(module, "ifelse", &[inactive, zero, contribution])
-    }
-}
-
-pub(super) fn requires_unmasked(op: &str) -> bool {
-    matches!(
-        op,
-        "inv" | "logabsdet" | "linsolve" | "lower_cholesky" | "matrix exponential"
-    )
-}
-
-pub(super) fn scalar_reduction(op: &str) -> bool {
-    matches!(
-        op,
-        "polynomial"
-            | "quantile"
-            | "median"
-            | "bernstein"
-            | "stepwise"
-            | "l2norm"
-            | "l1norm"
-            | "linfnorm"
-            | "prod"
-            | "var"
-            | "std"
-            | "maximum"
-            | "minimum"
-            | "trace"
-            | "det"
-    )
-}
-
 fn coefficient_count(emitter: &Emitter, coefficients: NodeId, x: NodeId) -> Option<i64> {
     match tensor::numeric_shape(&emitter.module, coefficients)? {
         [Dim::Static(n)] if tensor::real_shape(&emitter.module, x) == Some(&[]) => {
@@ -389,9 +336,9 @@ pub(super) fn polynomial_slope(
     let m = &mut emitter.module;
     let degrees = index_vector(m, 1..n);
     let tail_indices = index_vector(m, 2..=n);
-    let tail = build_call(m, "get", &[coefficients, tail_indices]);
-    let slopes = tensor::broadcast(m, "mul", &[degrees, tail]);
-    Some(build_call(m, "polynomial", &[slopes, x]))
+    let tail = graph::call(m, BuiltinId::Get, &[coefficients, tail_indices]);
+    let slopes = tensor::broadcast(m, BuiltinId::Mul, &[degrees, tail]);
+    Some(graph::call(m, BuiltinId::Polynomial, &[slopes, x]))
 }
 
 pub(super) fn polynomial_basis(
@@ -406,7 +353,7 @@ pub(super) fn polynomial_basis(
     let x = emitter.primal(x);
     let m = &mut emitter.module;
     let degrees = index_vector(m, 0..n);
-    Some(tensor::broadcast(m, "pow", &[x, degrees]))
+    Some(tensor::broadcast(m, BuiltinId::Pow, &[x, degrees]))
 }
 
 pub(super) fn sample_degrees(module: &Module, primal: NodeId) -> Option<u64> {
@@ -432,21 +379,21 @@ pub(super) fn product_partials(emitter: &mut Emitter, primal: NodeId) -> Option<
     let accumulate = multiply_callback(&mut emitter.module);
     let accumulate = emitter.define("_ad_product_step", accumulate);
     let m = &mut emitter.module;
-    let prefix = build_call(m, "scan", &[accumulate, one, primal]);
-    let reversed = build_call(m, "reverse", &[primal]);
-    let suffix = build_call(m, "scan", &[accumulate, one, reversed]);
-    let suffix = build_call(m, "reverse", &[suffix]);
+    let prefix = graph::call(m, BuiltinId::Scan, &[accumulate, one, primal]);
+    let reversed = graph::call(m, BuiltinId::Reverse, &[primal]);
+    let suffix = graph::call(m, BuiltinId::Scan, &[accumulate, one, reversed]);
+    let suffix = graph::call(m, BuiltinId::Reverse, &[suffix]);
     let size = tensor::int(m, i64::from(length - 1));
-    let extent = build_call(m, "fill", &[one, size]);
-    let head = build_call(m, "indicesof", &[extent]);
+    let extent = graph::call(m, BuiltinId::Fill, &[one, size]);
+    let head = graph::call(m, BuiltinId::Indicesof, &[extent]);
     let offset = tensor::int(m, 1);
-    let tail = tensor::broadcast(m, "add", &[head, offset]);
-    let prefix = build_call(m, "get", &[prefix, head]);
-    let suffix = build_call(m, "get", &[suffix, tail]);
-    let unit = build_call(m, "vector", &[one]);
-    let prefix = build_call(m, "cat", &[unit, prefix]);
-    let suffix = build_call(m, "cat", &[suffix, unit]);
-    Some(tensor::broadcast(m, "mul", &[prefix, suffix]))
+    let tail = tensor::broadcast(m, BuiltinId::Add, &[head, offset]);
+    let prefix = graph::call(m, BuiltinId::Get, &[prefix, head]);
+    let suffix = graph::call(m, BuiltinId::Get, &[suffix, tail]);
+    let unit = graph::call(m, BuiltinId::Vector, &[one]);
+    let prefix = graph::call(m, BuiltinId::Cat, &[unit, prefix]);
+    let suffix = graph::call(m, BuiltinId::Cat, &[suffix, unit]);
+    Some(tensor::broadcast(m, BuiltinId::Mul, &[prefix, suffix]))
 }
 
 fn multiply_callback(module: &mut Module) -> NodeId {
@@ -462,8 +409,8 @@ fn multiply_callback(module: &mut Module) -> NodeId {
         )
     });
     let args = inputs.map(|(_, reference)| module.alloc(Node::Ref(reference)));
-    let body = build_call(module, "mul", &args);
-    let function = module.intern("functionof");
+    let body = graph::call(module, BuiltinId::Mul, &args);
+    let function = flatppl_core::BuiltinId::Functionof;
     module.alloc(Node::Call(Call {
         head: CallHead::Builtin(function),
         args: Box::new([body]),

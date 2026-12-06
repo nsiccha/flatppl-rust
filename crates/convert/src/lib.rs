@@ -1,4 +1,8 @@
 //! Ergonomic helpers for building flatppl_core IR.
+mod logpdf;
+
+pub use logpdf::exponentially_modified_normal_logpdf;
+
 use flatppl_core::id::{NodeId, Symbol};
 use flatppl_core::node::{
     Axis, Call, CallHead, Inputs, NamedArg, NamedKind, Node, Ref, RefNs, Scalar,
@@ -138,9 +142,9 @@ impl<'m> Builder<'m> {
     }
 
     pub fn call(&mut self, head: &str, args: &[NodeId]) -> NodeId {
-        let head = self.sym(head);
+        let head = CallHead::bare(self.m, head);
         self.m.alloc(Node::Call(Call {
-            head: CallHead::Builtin(head),
+            head,
             args: args.to_vec().into(),
             named: Vec::new().into(),
             inputs: None,
@@ -148,7 +152,7 @@ impl<'m> Builder<'m> {
     }
 
     pub fn call_kw(&mut self, head: &str, kw: &[(&str, NodeId)]) -> NodeId {
-        let head = self.sym(head);
+        let head = CallHead::bare(self.m, head);
         let named = kw
             .iter()
             .map(|(k, v)| NamedArg {
@@ -158,7 +162,7 @@ impl<'m> Builder<'m> {
             })
             .collect::<Vec<_>>();
         self.m.alloc(Node::Call(Call {
-            head: CallHead::Builtin(head),
+            head,
             args: Vec::new().into(),
             named: named.into(),
             inputs: None,
@@ -171,7 +175,7 @@ impl<'m> Builder<'m> {
     /// (`Normal(mu = …)`); the field form is the record/table/set-product
     /// constructor syntax (spec §03).
     pub fn call_fields(&mut self, head: &str, fields: &[(&str, NodeId)]) -> NodeId {
-        let head = self.sym(head);
+        let head = CallHead::bare(self.m, head);
         let named = fields
             .iter()
             .map(|(k, v)| NamedArg {
@@ -181,7 +185,7 @@ impl<'m> Builder<'m> {
             })
             .collect::<Vec<_>>();
         self.m.alloc(Node::Call(Call {
-            head: CallHead::Builtin(head),
+            head,
             args: Vec::new().into(),
             named: named.into(),
             inputs: None,
@@ -326,9 +330,8 @@ impl<'m> Builder<'m> {
     /// converter deliberately imposes no parameter order (a pyhf workspace has no
     /// canonical one).
     pub fn functionof(&mut self, body: NodeId) -> NodeId {
-        let head = self.m.intern("functionof");
         self.m.alloc(Node::Call(Call {
-            head: CallHead::Builtin(head),
+            head: CallHead::Builtin(flatppl_core::BuiltinId::Functionof),
             args: vec![body].into(),
             named: Vec::new().into(),
             inputs: Some(Inputs::Auto),

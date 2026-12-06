@@ -38,7 +38,7 @@ optimise = ["dep:flatppl-optimise", "infer"]
 # by fetching its remote deps into the cache, so it turns on
 # `flatppl-fileaccess/net` (ureq + rustls).
 prepare = ["dep:flatppl-fileaccess", "dep:flatppl-flatpir", "flatppl-fileaccess/net", "flatppl-bundle/source"]
-hs3 = ["dep:flatppl-hs3", "dep:flatppl-flatpir"]
+hs3 = ["dep:flatppl-hs3", "dep:flatppl-pyhf", "dep:flatppl-flatpir"]
 formula = ["dep:flatppl-formula", "convert"]
 formula-arrow = ["formula", "flatppl-formula/arrow"]
 fmtlint = ["dep:flatppl-lint"]
@@ -47,8 +47,8 @@ fmtlint = ["dep:flatppl-lint"]
 # `infer` too: before lowering it assembles the cross-module bundle (resolve
 # `load_module` refs from the cache) and runs the type/shape trace so a
 # mistyped model refuses loudly instead of being lowered blind.
-determinize = ["dep:flatppl-determinizer", "dep:flatppl-host", "dep:flatppl-optimise", "infer"]
-# Source AD is opt-in and runs before FlatPDL optimization.
+determinize = ["dep:flatppl-determinizer", "dep:flatppl-host", "dep:flatppl-optimise", "dep:flatppl-autodiff", "infer"]
+# Query-oriented AD verbs are opt-in; expression products use normal lowering.
 autodiff = ["determinize", "dep:flatppl-autodiff"]
 # `mathdoc` renders a model as mathematics: `convert model.flatppl model.html`.
 # It needs `infer` for the typed module (index ranges, kernel inputs) and the
@@ -57,7 +57,7 @@ mathdoc = ["dep:flatppl-mathdoc", "infer"]
 # `stablehlo` prints textual StableHLO from post-`determinize` FlatPDL; it
 # always determinizes first, so it pulls in the determiniser and (like
 # `determinize`) `infer` for cross-module bundle assembly too.
-stablehlo = ["dep:flatppl-stablehlo", "dep:flatppl-determinizer", "dep:flatppl-host", "dep:flatppl-optimise", "infer"]
+stablehlo = ["dep:flatppl-stablehlo", "dep:flatppl-determinizer", "dep:flatppl-host", "dep:flatppl-optimise", "dep:flatppl-autodiff", "infer"]
 # `stan` writes a Stan program for one target of an inferred model. It needs
 # `infer` for types and the cross-module bundle, and `flatppl-host` to read
 # `load_data` sources into the data JSON.
@@ -71,6 +71,7 @@ flatppl-flatpir = { path = "../flatpir", optional = true }
 flatppl-infer = { path = "../infer", optional = true }
 flatppl-optimise = { path = "../optimise", optional = true }
 flatppl-hs3 = { path = "../hs3", optional = true }
+flatppl-pyhf = { path = "../pyhf", optional = true }
 flatppl-formula = { path = "../formula", optional = true }
 flatppl-lint = { path = "../lint", optional = true }
 flatppl-determinizer = { path = "../determinizer", optional = true }

@@ -3,6 +3,7 @@
 use std::fmt;
 
 use super::{call, resolve};
+use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{Inputs, Module, Node, NodeId, Symbol};
 use std::collections::HashSet;
 
@@ -101,8 +102,7 @@ pub(super) fn family(m: &Module, id: NodeId, boundary: &HashSet<Symbol>) -> Opti
     let [arg] = *sum.args else { return None };
     let c = call(m, resolve(m, arg, boundary), "broadcast")?;
     let (head, args) = c.args.split_first()?;
-    let kernel = if matches!(m.node(*head),Node::Const(s) if m.resolve(*s)=="builtin_logdensityof")
-    {
+    let kernel = if m.const_ref(*head) == Some(ConstRef::Builtin(BuiltinId::BuiltinLogdensityof)) {
         *args.first()?
     } else {
         let function = call(m, resolve(m, *head, boundary), "functionof")?;

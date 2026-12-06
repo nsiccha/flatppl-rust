@@ -84,3 +84,28 @@ fn singleton_stack_keeps_a_promoted_data_field() {
     let source = "data = record(income = [1.0, 2.0, 3.0])\nactual_data = data\ninputs = actual_data\noutputs = colstack([data.income])\n";
     assert!(optimise_model(source).is_none());
 }
+
+#[test]
+fn stacking_every_row_or_column_again_is_the_matrix() {
+    let input = "P = external(cartpow(reals, [3, 2]))\ninputs = P\n";
+    for stack in [
+        "rowstack([P[1, :], P[2, :], P[3, :]])",
+        "colstack([P[:, 1], P[:, 2]])",
+    ] {
+        let model = optimise_model(&format!("{input}outputs = {stack}\n")).unwrap();
+        assert!(
+            matches!(model.node(outputs(&model)), Node::Ref(r) if model.resolve(r.name) == "P"),
+            "{stack}"
+        );
+    }
+    for stack in [
+        "rowstack([P[1, :], P[2, :]])",
+        "rowstack([P[1, :], P[3, :], P[2, :]])",
+        "colstack([P[:, 2], P[:, 1]])",
+    ] {
+        assert!(
+            optimise_model(&format!("{input}outputs = {stack}\n")).is_none(),
+            "{stack}"
+        );
+    }
+}

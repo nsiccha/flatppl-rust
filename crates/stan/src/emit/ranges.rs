@@ -98,7 +98,9 @@ impl<'m> Emitter<'m> {
             _ => return None,
         };
         let scalar = |me: &Self, a: NodeId| me.shape(a).is_some_and(|s| s.rank == 0 && s.int);
-        let lit = |me: &Self, a: NodeId| match me.m.node(me.resolve(a)) {
+        // Named scalar data may change independently of its source literal.
+        // Only a written literal is a compile-time stride.
+        let lit = |me: &Self, a: NodeId| match me.m.node(a) {
             Node::Lit(Scalar::Int(k)) => Some(*k),
             _ => None,
         };

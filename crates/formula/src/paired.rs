@@ -218,7 +218,7 @@ pub(crate) fn pointwise(b: &mut Builder<'_>, family: Family, links: Option<[Link
         (first_score, second_score)
     };
     let score = b.call("add", &[first_score, second_score]);
-    let head = b.sym("functionof");
+    let head = flatppl_core::BuiltinId::Functionof;
     let inputs = names.iter().map(|name| b.sym(name)).zip(refs).collect();
     let row_score = b.m.alloc(Node::Call(Call {
         head: CallHead::Builtin(head),

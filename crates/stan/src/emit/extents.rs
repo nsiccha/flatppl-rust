@@ -624,6 +624,11 @@ impl<'m> Emitter<'m> {
             return None;
         }
         let d = depth + 1;
+        if let Some(name) = self.recall(id)
+            && let Some(extent) = self.ext_lin.get(&name).and_then(|axes| axes.get(axis))
+        {
+            return Some(extent.clone());
+        }
         // An unknown rank (an untyped body) stops the derivation.
         let rank = |me: &Self, x: NodeId| me.arank(x).unwrap_or(usize::MAX);
         if let Node::Ref(r) = self.m.node(id) {
@@ -663,11 +668,29 @@ impl<'m> Emitter<'m> {
                 RefNs::SelfMod => {}
                 RefNs::Local => {
                     // A parameter of a body being sized: its argument.
-                    let (arg, offset) = *self.esubst.last()?.get(&r.name)?;
-                    let top = self.esubst.pop();
-                    let out = self.sym_extent(arg, axis + offset, d);
-                    self.esubst.extend(top);
-                    return out;
+                    if let Some(&(arg, offset)) = self.esubst.last().and_then(|s| s.get(&r.name)) {
+                        let top = self.esubst.pop();
+                        let out = self.sym_extent(arg, axis + offset, d);
+                        self.esubst.extend(top);
+                        return out;
+                    }
+                    let ctx = self.fctx.as_ref()?;
+                    if !ctx.specialized {
+                        return None;
+                    }
+                    let value = &ctx.locals.get(&r.name)?.s;
+                    let ty = self.decls.get(value)?;
+                    if axis >= ty.rank() {
+                        return None;
+                    }
+                    let size = match (ty.array.is_empty(), ty.base, axis) {
+                        (true, "vector" | "complex_vector" | "matrix" | "complex_matrix", 0) => {
+                            format!("rows({value})")
+                        }
+                        (true, "matrix" | "complex_matrix", 1) => format!("cols({value})"),
+                        _ => format!("dims({value})[{}]", axis + 1),
+                    };
+                    return Some(Lin::term(size));
                 }
                 RefNs::Module(_) => return None,
             }
@@ -793,6 +816,15 @@ impl<'m> Emitter<'m> {
                 0 => self.stack_inner(args[0], 1, d),
                 _ => self.sym_extent(args[0], 0, d),
             },
+            "joinblocks" if axis == 0 => {
+                let n = self.sym_extent(args[0], 0, d)?;
+                let k = self.sym_extent(args[0], 1, d)?;
+                Some(match (n.as_const(), k.as_const()) {
+                    (Some(n), _) => k.scale(n),
+                    (_, Some(k)) => n.scale(k),
+                    _ => Lin::term(format!("({}) * ({})", n.print(), k.print())),
+                })
+            }
             // `cat(x, y, ...)`: the outer lengths add (a scalar counts one),
             // and the inner axes are the operands' common extent.
             "cat" if axis == 0 => {
@@ -1460,6 +1492,22 @@ impl<'m> Emitter<'m> {
             // A field of a data record: its declared set.
             let f = f.to_string();
             let rec = self.resolve(x);
+            // A record scan has one row per input and preserves each
+            // accumulator field's axes, including through user calls.
+            if self.head(rec) == Some("scan") && self.record_scan(rec) {
+                let scan = self.call(rec)?;
+                if axis == 0 {
+                    return self.sym_extent(scan.args[2], 0, d);
+                }
+                let init = self.resolve(scan.args[1]);
+                let value = self
+                    .call(init)?
+                    .named
+                    .iter()
+                    .find(|na| self.name(na.name) == f)?
+                    .value;
+                return self.sym_extent(value, axis - 1, d);
+            }
             if let Some(set) = self.load_set(rec) {
                 let set = self.resolve(set);
                 let fset = self

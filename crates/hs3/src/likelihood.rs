@@ -1,8 +1,8 @@
 //! likelihoods -> likelihoodof / joint_likelihood (06-measure-algebra.md).
-use crate::builder::Builder;
 use crate::data::DataShape;
 use crate::error::{Error, Result};
 use crate::model::Likelihood;
+use flatppl_convert::Builder;
 use flatppl_core::id::NodeId;
 use std::collections::BTreeMap;
 
@@ -99,8 +99,8 @@ pub fn emit_likelihood(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::builder::Builder;
     use crate::model::Likelihood;
+    use flatppl_convert::Builder;
     use flatppl_syntax::{Syntax, print_with};
 
     fn shape(columns: &[&str], n_rows: usize) -> DataShape {

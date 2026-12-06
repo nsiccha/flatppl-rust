@@ -251,6 +251,7 @@ impl<'m> Emitter<'m> {
         }
         let mut tys = Vec::new();
         let mut locals = HashMap::new();
+        let mut linked_inputs = HashMap::new();
         for ((_, r), &a) in entries.iter().zip(&args) {
             let t = self
                 .ty(a)
@@ -264,10 +265,14 @@ impl<'m> Emitter<'m> {
             let e = self.expr(a)?;
             tys.push(t);
             locals.insert(r.name, e.operand());
+            if let Some(link) = self.linked_input(a) {
+                linked_inputs.insert(r.name, link);
+            }
         }
         let scoped = self.instantiate(s, body, &entries, &tys)?;
         let mut ctx = FnCtx {
             locals,
+            linked_inputs,
             scoped,
             inline_only: true,
             ..Default::default()

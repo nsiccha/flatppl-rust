@@ -1,8 +1,10 @@
 //! Recover lexical surface callbacks from compiler-only integral coordinates.
 
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
 use std::collections::{HashMap, HashSet};
 
-use flatppl_core::graph::{build_call, build_record, expect_builtin_call, rebuild_with_children};
+use flatppl_core::graph::{build_record, rebuild_with_children};
 use flatppl_core::{
     Call, CallHead, INTEGRATION_POINT, Idx, Inputs, LOG_INTEGRAL, MASS_INTEGRAL, Module, Node,
     NodeId, Phase, Ref, RefNs, Scalar, Symbol,
@@ -110,15 +112,15 @@ fn mass_expression(
     let mut coordinates = Vec::with_capacity(axes.len());
     let mut intervals = Vec::with_capacity(axes.len());
     for (axis, &[point, lower, upper]) in axes.iter().enumerate() {
-        expect_builtin_call(module, point, INTEGRATION_POINT)?;
+        graph::expect_call(module, point, BuiltinId::IntegrationPoint)?;
         let value = if axes.len() == 1 {
             variate
         } else {
             let index = module.alloc(Node::Lit(Scalar::Int(axis as i64 + 1)));
-            build_call(module, "get", &[variate, index])
+            graph::call(module, BuiltinId::Get, &[variate, index])
         };
         coordinates.push((point, value));
-        intervals.push(build_call(module, "interval", &[lower, upper]));
+        intervals.push(graph::call(module, BuiltinId::Interval, &[lower, upper]));
     }
     let mut inputs = vec![(label, reference)];
     let mut substitutions = Vec::new();
@@ -135,7 +137,7 @@ fn mass_expression(
             let field_name = module.intern(&field);
             fields.push((field_name, value));
             let key = module.alloc(Node::Lit(Scalar::Str(field.into())));
-            let local = build_call(module, "get", &[parameter, key]);
+            let local = graph::call(module, BuiltinId::Get, &[parameter, key]);
             substitutions.push((captured, local));
         }
         Some(build_record(module, &fields))
@@ -145,7 +147,7 @@ fn mass_expression(
             return Some(value);
         }
         match module.node(id) {
-            Node::Call(call) if call.inputs.is_some() => Some(id),
+            Node::Call(call) if call.is_reification() => Some(id),
             Node::Ref(reference) => substitutions
                 .iter()
                 .find(|(captured, _)| captured == reference)
@@ -153,7 +155,7 @@ fn mass_expression(
             _ => None,
         }
     });
-    let function = module.intern("functionof");
+    let function = flatppl_core::BuiltinId::Functionof;
     let weight = module.alloc(Node::Call(Call {
         head: CallHead::Builtin(function),
         args: Box::new([body]),
@@ -163,19 +165,19 @@ fn mass_expression(
     let support = if intervals.len() == 1 {
         intervals[0]
     } else {
-        build_call(module, "cartprod", &intervals)
+        graph::call(module, BuiltinId::Cartprod, &intervals)
     };
-    let reference = build_call(module, "Lebesgue", &[support]);
+    let reference = graph::call(module, BuiltinId::Lebesgue, &[support]);
     let weighting = if logarithmic {
-        "logweighted"
+        BuiltinId::Logweighted
     } else {
-        "weighted"
+        BuiltinId::Weighted
     };
     let args: Vec<_> = [weight, reference].into_iter().chain(parameters).collect();
-    let measure = build_call(module, weighting, &args);
-    let mass = build_call(module, "totalmass", &[measure]);
+    let measure = graph::call(module, weighting, &args);
+    let mass = graph::call(module, BuiltinId::Totalmass, &[measure]);
     Some(if logarithmic {
-        build_call(module, "log", &[mass])
+        graph::call(module, BuiltinId::Log, &[mass])
     } else {
         mass
     })
@@ -205,7 +207,7 @@ fn captures(module: &Module, root: NodeId) -> Vec<(Ref, NodeId)> {
                     captures.push((*reference, id));
                 }
             }
-            Node::Call(call) if call.inputs.is_some() => {}
+            Node::Call(call) if call.is_reification() => {}
             node => node.for_each_child(|child| pending.push(child)),
         }
     }

@@ -445,3 +445,26 @@ fn arithmetic_over_an_array_of_arrays_refuses() {
         "{nested}y = n .+ n\nz = n .* 2.0\nm = rowstack(n) * [1.0, 2.0]"
     ));
 }
+
+/// §07 "Reductions": `maximum`, `minimum`, `median` and `quantile` take real arrays of
+/// any rank. A scalar has no order statistics; it typed before and failed later (an
+/// internal derivative type mismatch, an emitter refusal).
+#[test]
+fn a_scalar_where_section_07_declares_an_array_is_refused() {
+    for call in [
+        "maximum(1.5)",
+        "minimum(1.5)",
+        "median(1.5)",
+        "quantile(1.5, 0.6)",
+    ] {
+        let head = &call[..call.find('(').unwrap()];
+        assert_refuses(
+            &format!("x = {call}"),
+            &format!("`{head}`'s `xs` is a scalar, but spec §07 declares it an array"),
+        );
+    }
+    assert_clean(&format!(
+        "{V}x = maximum(v)\ny = quantile(v, 0.3)\nz = median(v)"
+    ));
+    assert_clean(&format!("{M}x = minimum(M)\ny = quantile(M, 0.3)"));
+}

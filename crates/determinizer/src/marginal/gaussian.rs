@@ -1,7 +1,11 @@
 //! Exact affine Gaussian integration with the original covariance checks.
 
 use super::{MarginalForm, RefuseError, build_constructor, find_kwarg, is_input_ref, real};
-use crate::density::{build_call, build_record, draw_argument, split_kernel_constructor};
+use crate::density::{build_record, draw_argument, split_kernel_constructor};
+use flatppl_core::CatalogueId;
+use flatppl_core::DistId;
+use flatppl_core::graph;
+use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{
     CallHead, Dim, Module, Node, NodeId, Ref, RefNs, Scalar, ScalarType, Symbol, Type,
 };
@@ -88,7 +92,7 @@ fn product(m: &Module, node: NodeId, latent: Symbol) -> Option<NodeId> {
     let CallHead::Builtin(head) = call.head else {
         return None;
     };
-    if m.resolve(head) != "mul"
+    if head != BuiltinId::Mul
         || call.args.len() != 2
         || !call.named.is_empty()
         || call.inputs.is_some()
@@ -117,7 +121,7 @@ fn affine(m: &Module, node: NodeId, latent: Symbol) -> Option<(NodeId, Option<No
         "add" if call.args.len() == 2 => &call.args[..],
         "broadcast"
             if call.args.len() == 3
-                && matches!(m.node(call.args[0]), Node::Const(name) if m.resolve(*name) == "add") =>
+                && m.const_ref(call.args[0]) == Some(ConstRef::Builtin(BuiltinId::Add)) =>
         {
             &call.args[1..]
         }
@@ -141,19 +145,19 @@ pub(super) fn marginal(
     let rows = shape(m, params[4])?[0];
     // The original A*z is real even when the authored arrays are integers.
     let [mu, covariance, matrix, offset, noise] = params.map(|value| real_array(m, value));
-    let mean = build_call(m, "mul", &[matrix, mu]);
-    let mean = build_call(m, "add", &[mean, offset]);
-    let ac = build_call(m, "mul", &[matrix, covariance]);
-    let transpose = build_call(m, "transpose", &[matrix]);
-    let propagated = build_call(m, "mul", &[ac, transpose]);
-    let marginal_cov = build_call(m, "add", &[propagated, noise]);
+    let mean = graph::call(m, BuiltinId::Mul, &[matrix, mu]);
+    let mean = graph::call(m, BuiltinId::Add, &[mean, offset]);
+    let ac = graph::call(m, BuiltinId::Mul, &[matrix, covariance]);
+    let transpose = graph::call(m, BuiltinId::Transpose, &[matrix]);
+    let propagated = graph::call(m, BuiltinId::Mul, &[ac, transpose]);
+    let marginal_cov = graph::call(m, BuiltinId::Add, &[propagated, noise]);
     // A valid propagated covariance must not hide invalid source covariances,
     // including when another edge composes this measure through a zero map.
     let valid = component_valid(m, mu, covariance, offset, noise);
     let size = m.alloc(Node::Lit(Scalar::Int(i64::from(rows))));
-    let identity = build_call(m, "eye", &[size]);
-    let invalid = build_call(m, "neg", &[identity]);
-    let marginal_cov = build_call(m, "ifelse", &[valid, marginal_cov, invalid]);
+    let identity = graph::call(m, BuiltinId::Eye, &[size]);
+    let invalid = graph::call(m, BuiltinId::Neg, &[identity]);
+    let marginal_cov = graph::call(m, BuiltinId::Ifelse, &[valid, marginal_cov, invalid]);
     // Recursive marginal recognition runs before the next inference pass.
     for (node, shape) in [(mean, vec![rows]), (marginal_cov, vec![rows, rows])] {
         m.set_type(
@@ -199,7 +203,7 @@ fn parameters(
     let offset = offset.unwrap_or_else(|| {
         let zero = real(m, 0.0);
         let size = m.alloc(Node::Lit(Scalar::Int(i64::from(rows))));
-        build_call(m, "fill", &[zero, size])
+        graph::call(m, BuiltinId::Fill, &[zero, size])
     });
     Some([mu, covariance, matrix, offset, noise])
 }
@@ -210,13 +214,13 @@ fn native_score(m: &mut Module, mean: NodeId, cov: NodeId, value: NodeId) -> Nod
     let params = build_record(m, &[(mu, mean), (covariance, cov)]);
     let kernel = m.intern("MvNormal");
     let kernel = m.alloc(Node::Const(kernel));
-    build_call(m, "builtin_logdensityof", &[kernel, params, value])
+    graph::call(m, BuiltinId::BuiltinLogdensityof, &[kernel, params, value])
 }
 
 fn real_array(m: &mut Module, value: NodeId) -> NodeId {
     let head = m.intern("real");
     let head = m.alloc(Node::Const(head));
-    build_call(m, "broadcast", &[head, value])
+    graph::call(m, BuiltinId::Broadcast, &[head, value])
 }
 
 fn component_valid(
@@ -228,9 +232,9 @@ fn component_valid(
 ) -> NodeId {
     let prior_check = native_score(m, mu, covariance, mu);
     let noise_check = native_score(m, offset, noise, offset);
-    let valid_prior = build_call(m, "isfinite", &[prior_check]);
-    let valid_noise = build_call(m, "isfinite", &[noise_check]);
-    build_call(m, "land", &[valid_prior, valid_noise])
+    let valid_prior = graph::call(m, BuiltinId::Isfinite, &[prior_check]);
+    let valid_noise = graph::call(m, BuiltinId::Isfinite, &[noise_check]);
+    graph::call(m, BuiltinId::Land, &[valid_prior, valid_noise])
 }
 
 fn declared_draw(m: &Module, mut value: NodeId) -> Option<(Symbol, NodeId)> {
@@ -279,7 +283,9 @@ pub(crate) fn conditional_draw(
     }
     let (prior_family, prior_kwargs) = split_kernel_constructor(m, prior)?;
     let (lik_family, lik_kwargs) = split_kernel_constructor(m, likelihood)?;
-    if m.resolve(prior_family) != "MvNormal" || m.resolve(lik_family) != "MvNormal" {
+    if prior_family != CatalogueId::Base(BuiltinId::Dist(DistId::MvNormal))
+        || lik_family != CatalogueId::Base(BuiltinId::Dist(DistId::MvNormal))
+    {
         return None;
     }
     let params = parameters(m, latent, &prior_kwargs, &lik_kwargs)?;
@@ -291,46 +297,46 @@ pub(crate) fn conditional_draw(
     }
     let [mu, covariance, matrix, offset, noise] = params.map(|value| real_array(m, value));
     let observed = real_array(m, *observation);
-    let mean = build_call(m, "mul", &[matrix, mu]);
-    let mean = build_call(m, "add", &[mean, offset]);
-    let ac = build_call(m, "mul", &[matrix, covariance]);
-    let at = build_call(m, "transpose", &[matrix]);
-    let propagated = build_call(m, "mul", &[ac, at]);
-    let marginal_cov = build_call(m, "add", &[propagated, noise]);
+    let mean = graph::call(m, BuiltinId::Mul, &[matrix, mu]);
+    let mean = graph::call(m, BuiltinId::Add, &[mean, offset]);
+    let ac = graph::call(m, BuiltinId::Mul, &[matrix, covariance]);
+    let at = graph::call(m, BuiltinId::Transpose, &[matrix]);
+    let propagated = graph::call(m, BuiltinId::Mul, &[ac, at]);
+    let marginal_cov = graph::call(m, BuiltinId::Add, &[propagated, noise]);
     let zero = real(m, 0.0);
     let one = real(m, 1.0);
     let mut basis = Vec::new();
     let mut gain_rows = Vec::new();
     for i in 0..n {
         let entries: Vec<_> = (0..n).map(|j| if i == j { one } else { zero }).collect();
-        let axis = build_call(m, "vector", &entries);
+        let axis = graph::call(m, BuiltinId::Vector, &entries);
         basis.push(axis);
-        let column = build_call(m, "mul", &[ac, axis]);
-        gain_rows.push(build_call(m, "linsolve", &[marginal_cov, column]));
+        let column = graph::call(m, BuiltinId::Mul, &[ac, axis]);
+        gain_rows.push(graph::call(m, BuiltinId::Linsolve, &[marginal_cov, column]));
     }
-    let rows = build_call(m, "vector", &gain_rows);
-    let gain = build_call(m, "rowstack", &[rows]);
-    let residual = build_call(m, "sub", &[observed, mean]);
-    let adjustment = build_call(m, "mul", &[gain, residual]);
-    let posterior_mu = build_call(m, "add", &[mu, adjustment]);
-    let basis = build_call(m, "vector", &basis);
-    let identity = build_call(m, "rowstack", &[basis]);
-    let ka = build_call(m, "mul", &[gain, matrix]);
-    let b = build_call(m, "sub", &[identity, ka]);
-    let bc = build_call(m, "mul", &[b, covariance]);
-    let bt = build_call(m, "transpose", &[b]);
-    let propagated = build_call(m, "mul", &[bc, bt]);
-    let kr = build_call(m, "mul", &[gain, noise]);
-    let kt = build_call(m, "transpose", &[gain]);
-    let measurement = build_call(m, "mul", &[kr, kt]);
-    let posterior_cov = build_call(m, "add", &[propagated, measurement]);
+    let rows = graph::call(m, BuiltinId::Vector, &gain_rows);
+    let gain = graph::call(m, BuiltinId::Rowstack, &[rows]);
+    let residual = graph::call(m, BuiltinId::Sub, &[observed, mean]);
+    let adjustment = graph::call(m, BuiltinId::Mul, &[gain, residual]);
+    let posterior_mu = graph::call(m, BuiltinId::Add, &[mu, adjustment]);
+    let basis = graph::call(m, BuiltinId::Vector, &basis);
+    let identity = graph::call(m, BuiltinId::Rowstack, &[basis]);
+    let ka = graph::call(m, BuiltinId::Mul, &[gain, matrix]);
+    let b = graph::call(m, BuiltinId::Sub, &[identity, ka]);
+    let bc = graph::call(m, BuiltinId::Mul, &[b, covariance]);
+    let bt = graph::call(m, BuiltinId::Transpose, &[b]);
+    let propagated = graph::call(m, BuiltinId::Mul, &[bc, bt]);
+    let kr = graph::call(m, BuiltinId::Mul, &[gain, noise]);
+    let kt = graph::call(m, BuiltinId::Transpose, &[gain]);
+    let measurement = graph::call(m, BuiltinId::Mul, &[kr, kt]);
+    let posterior_cov = graph::call(m, BuiltinId::Add, &[propagated, measurement]);
     let valid = component_valid(m, mu, covariance, offset, noise);
-    let invalid = build_call(m, "neg", &[identity]);
-    let posterior_cov = build_call(m, "ifelse", &[valid, posterior_cov, invalid]);
+    let invalid = graph::call(m, BuiltinId::Neg, &[identity]);
+    let posterior_cov = graph::call(m, BuiltinId::Ifelse, &[valid, posterior_cov, invalid]);
     let measure = build_constructor(
         m,
         "MvNormal",
         &[("mu", posterior_mu), ("cov", posterior_cov)],
     );
-    Some(build_call(m, "draw", &[measure]))
+    Some(graph::call(m, BuiltinId::Draw, &[measure]))
 }

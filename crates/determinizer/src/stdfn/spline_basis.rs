@@ -2,6 +2,8 @@
 
 use super::spline_interpolation::{choose, entries};
 use super::*;
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
 
 pub(super) fn lower(m: &mut Module, args: &[NodeId], member: &str) -> Option<(NodeId, NodeId)> {
     let (knots, degree_arg, order_arg) = match (member, args) {
@@ -33,44 +35,44 @@ pub(super) fn lower(m: &mut Module, args: &[NodeId], member: &str) -> Option<(No
     let n = knots.len() - degree - 1;
     let mut valid = m.alloc(Node::Lit(Scalar::Bool(true)));
     for &knot in &knots {
-        let finite = build_call(m, "isfinite", &[knot]);
-        valid = build_call(m, "land", &[valid, finite]);
+        let finite = graph::call(m, BuiltinId::Isfinite, &[knot]);
+        valid = graph::call(m, BuiltinId::Land, &[valid, finite]);
     }
     for pair in knots.windows(2) {
-        let ordered = build_call(m, "le", pair);
-        valid = build_call(m, "land", &[valid, ordered]);
+        let ordered = graph::call(m, BuiltinId::Le, pair);
+        valid = graph::call(m, BuiltinId::Land, &[valid, ordered]);
     }
-    let nonempty = build_call(m, "lt", &[knots[degree], knots[n]]);
-    valid = build_call(m, "land", &[valid, nonempty]);
+    let nonempty = graph::call(m, BuiltinId::Lt, &[knots[degree], knots[n]]);
+    valid = graph::call(m, BuiltinId::Land, &[valid, nonempty]);
     // Multiplicity may not exceed degree+1, including at the boundary.
     for i in 0..knots.len().saturating_sub(degree + 1) {
-        let distinct = build_call(m, "lt", &[knots[i], knots[i + degree + 1]]);
-        valid = build_call(m, "land", &[valid, distinct]);
+        let distinct = graph::call(m, BuiltinId::Lt, &[knots[i], knots[i + degree + 1]]);
+        valid = graph::call(m, BuiltinId::Land, &[valid, distinct]);
     }
     if member == "bspline_penalty" {
         let gap = degree - order + 1;
         for i in degree + 1..n {
             if i + gap < knots.len() {
-                let left = build_call(m, "gt", &[knots[i], knots[degree]]);
-                let right = build_call(m, "lt", &[knots[i], knots[n]]);
-                let interior = build_call(m, "land", &[left, right]);
-                let distinct = build_call(m, "lt", &[knots[i], knots[i + gap]]);
-                let boundary = build_call(m, "lnot", &[interior]);
-                let allowed = build_call(m, "lor", &[boundary, distinct]);
-                valid = build_call(m, "land", &[valid, allowed]);
+                let left = graph::call(m, BuiltinId::Gt, &[knots[i], knots[degree]]);
+                let right = graph::call(m, BuiltinId::Lt, &[knots[i], knots[n]]);
+                let interior = graph::call(m, BuiltinId::Land, &[left, right]);
+                let distinct = graph::call(m, BuiltinId::Lt, &[knots[i], knots[i + gap]]);
+                let boundary = graph::call(m, BuiltinId::Lnot, &[interior]);
+                let allowed = graph::call(m, BuiltinId::Lor, &[boundary, distinct]);
+                valid = graph::call(m, BuiltinId::Land, &[valid, allowed]);
             }
         }
     }
     let values = match member {
         "bspline_basis" | "bspline_derivative" => {
-            let finite = build_call(m, "isfinite", &[args[0]]);
-            valid = build_call(m, "land", &[valid, finite]);
+            let finite = graph::call(m, BuiltinId::Isfinite, &[args[0]]);
+            valid = graph::call(m, BuiltinId::Land, &[valid, finite]);
             basis(m, args[0], &knots, degree, order)
         }
         "bspline_integral" => {
             for &bound in &args[..2] {
-                let finite = build_call(m, "isfinite", &[bound]);
-                valid = build_call(m, "land", &[valid, finite]);
+                let finite = graph::call(m, BuiltinId::Isfinite, &[bound]);
+                valid = graph::call(m, BuiltinId::Land, &[valid, finite]);
             }
             integrate(m, args[0], args[1], &knots, degree)
         }
@@ -85,11 +87,11 @@ pub(super) fn lower(m: &mut Module, args: &[NodeId], member: &str) -> Option<(No
     if member == "bspline_penalty" {
         let rows: Vec<_> = values
             .chunks(n)
-            .map(|row| build_call(m, "vector", row))
+            .map(|row| graph::call(m, BuiltinId::Vector, row))
             .collect();
-        Some((build_call(m, "vector", &rows), valid))
+        Some((graph::call(m, BuiltinId::Vector, &rows), valid))
     } else {
-        Some((build_call(m, "vector", &values), valid))
+        Some((graph::call(m, BuiltinId::Vector, &values), valid))
     }
 }
 
@@ -100,20 +102,20 @@ fn basis(m: &mut Module, x: NodeId, knots: &[NodeId], degree: usize, order: usiz
     if order > degree {
         return vec![zero; n];
     }
-    let inside_left = build_call(m, "ge", &[x, knots[degree]]);
-    let inside_right = build_call(m, "le", &[x, knots[n]]);
-    let inside = build_call(m, "land", &[inside_left, inside_right]);
+    let inside_left = graph::call(m, BuiltinId::Ge, &[x, knots[degree]]);
+    let inside_right = graph::call(m, BuiltinId::Le, &[x, knots[n]]);
+    let inside = graph::call(m, BuiltinId::Land, &[inside_left, inside_right]);
     let endpoint_difference = sub(m, x, knots[n]);
-    let endpoint = build_call(m, "iszero", &[endpoint_difference]);
+    let endpoint = graph::call(m, BuiltinId::Iszero, &[endpoint_difference]);
     let mut values = Vec::with_capacity(knots.len() - 1);
     for i in 0..knots.len() - 1 {
-        let lower = build_call(m, "ge", &[x, knots[i]]);
-        let upper = build_call(m, "lt", &[x, knots[i + 1]]);
-        let ordinary = build_call(m, "land", &[lower, upper]);
+        let lower = graph::call(m, BuiltinId::Ge, &[x, knots[i]]);
+        let upper = graph::call(m, BuiltinId::Lt, &[x, knots[i + 1]]);
+        let ordinary = graph::call(m, BuiltinId::Land, &[lower, upper]);
         // Left limit at the upper base endpoint, even for non-clamped knots.
-        let lower_left = build_call(m, "lt", &[knots[i], x]);
-        let upper_left = build_call(m, "le", &[x, knots[i + 1]]);
-        let left_limit = build_call(m, "land", &[lower_left, upper_left]);
+        let lower_left = graph::call(m, BuiltinId::Lt, &[knots[i], x]);
+        let upper_left = graph::call(m, BuiltinId::Le, &[x, knots[i + 1]]);
+        let left_limit = graph::call(m, BuiltinId::Land, &[lower_left, upper_left]);
         let active = choose(m, endpoint, left_limit, ordinary);
         values.push(vec![choose(m, active, one, zero)]);
     }
@@ -149,7 +151,7 @@ fn basis(m: &mut Module, x: NodeId, knots: &[NodeId], degree: usize, order: usiz
 fn safe_ratio(m: &mut Module, numerator: NodeId, denominator: NodeId) -> NodeId {
     let zero = lit(m, 0.0);
     let one = lit(m, 1.0);
-    let nonzero = build_call(m, "gt", &[denominator, zero]);
+    let nonzero = graph::call(m, BuiltinId::Gt, &[denominator, zero]);
     let safe = choose(m, nonzero, denominator, one);
     let value = divide(m, numerator, safe);
     choose(m, nonzero, value, zero)
@@ -163,10 +165,10 @@ fn integrate(m: &mut Module, a: NodeId, b: NodeId, knots: &[NodeId], degree: usi
     for span in degree..n {
         // Clip each endpoint separately. A signed span width handles reversal
         // and preserves the two endpoint derivatives even when a == b.
-        let left = build_call(m, "max", &[a, knots[span]]);
-        let left = build_call(m, "min", &[left, knots[span + 1]]);
-        let right = build_call(m, "max", &[b, knots[span]]);
-        let right = build_call(m, "min", &[right, knots[span + 1]]);
+        let left = graph::call(m, BuiltinId::Max, &[a, knots[span]]);
+        let left = graph::call(m, BuiltinId::Min, &[left, knots[span + 1]]);
+        let right = graph::call(m, BuiltinId::Max, &[b, knots[span]]);
+        let right = graph::call(m, BuiltinId::Min, &[right, knots[span + 1]]);
         let width = sub(m, right, left);
         let radius = mul(m, half, width);
         let center = add(m, left, radius);

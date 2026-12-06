@@ -42,7 +42,7 @@ fn density(
     if !broadcast {
         return score;
     }
-    let head = m.intern("functionof");
+    let head = flatppl_core::BuiltinId::Functionof;
     let function = m.alloc(Node::Call(Call {
         head: CallHead::Builtin(head),
         args: Box::new([score]),

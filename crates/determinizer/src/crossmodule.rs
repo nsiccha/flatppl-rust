@@ -6,6 +6,7 @@
 //! bindings therefore belong to an instance and a source binding, not to a
 //! file/name pair. Host names are allocated independently of that identity.
 
+use flatppl_core::BuiltinId;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -26,7 +27,6 @@ pub(crate) struct ResolvedRef<'a> {
     path: String,
 }
 
-pub(crate) use flatppl_infer::constructors::std_module_member;
 pub(crate) fn resolve_module_ref<'a>(
     bundle: &'a ModuleBundle,
     host: &Module,
@@ -51,9 +51,7 @@ fn resolve_member<'a>(
 ) -> Option<ResolvedRef<'a>> {
     let load = src.alias_target(alias)?;
     let call = match src.node(src.binding(load).rhs) {
-        Node::Call(c) if matches!(c.head, CallHead::Builtin(s) if src.resolve(s) == "load_module") => {
-            c
-        }
+        Node::Call(c) if matches!(c.head, CallHead::Builtin(BuiltinId::LoadModule)) => c,
         _ => return None,
     };
     let literal = flatppl_infer::module_source(src, call)?;
@@ -513,7 +511,7 @@ fn collect_draw_measure_module_refs(host: &Module) -> Vec<NodeId> {
         }
         let under_draw = under_draw
             || matches!(host.node(id), Node::Call(c)
-            if matches!(c.head, CallHead::Builtin(s) if host.resolve(s) == "draw"));
+            if matches!(c.head, CallHead::Builtin(BuiltinId::Draw)));
         if under_draw
             && matches!(
                 host.node(id),
@@ -552,7 +550,9 @@ fn graft_node(
         Node::Ref(r) => Node::Ref(graft_ref(host, src, r, ctx)?),
         Node::Call(c) => {
             let head = match c.head {
-                CallHead::Builtin(s) => CallHead::Builtin(host.intern(src.resolve(s))),
+                CallHead::Builtin(id) => CallHead::Builtin(id),
+                CallHead::Member(member) => CallHead::Member(member),
+                CallHead::Unresolved(s) => CallHead::Unresolved(host.intern(src.resolve(s))),
                 CallHead::User(callee) => CallHead::User(graft_node(host, src, callee, ctx)?),
             };
             let args = c
@@ -629,7 +629,16 @@ fn graft_node(
             return Ok(result);
         }
     };
-    Ok(host.alloc(node))
+    let grafted = host.alloc(node);
+    // A bundle dependency was never inferred here, so read the member off its
+    // `standard_module` binding when the copy has no recorded entry.
+    if let Some(member) = src
+        .member_ref_of(id)
+        .or_else(|| flatppl_core::graph::standard_member_of_ref(src, id))
+    {
+        host.set_member(grafted, member);
+    }
+    Ok(grafted)
 }
 
 fn graft_inputs(
@@ -673,8 +682,8 @@ fn graft_ref(
         }
         RefNs::Module(alias) => {
             if let Some(bid) = src.alias_target(alias)
-                && crate::density::builtin_name(src, src.binding(bid).rhs)
-                    == Some("standard_module")
+                && crate::density::builtin_op(src, src.binding(bid).rhs)
+                    == Some(BuiltinId::StandardModule)
             {
                 let alias = graft_binding(host, src, bid, ctx)?;
                 return Ok(Ref {

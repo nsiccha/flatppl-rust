@@ -398,6 +398,9 @@ pub(crate) enum MassTag {
 pub(crate) enum ParamSig {
     Scalar(ScalarTag),
     Vector(ScalarTag),
+    /// An array of any rank of this element kind: §07's "real arrays". A table also
+    /// fits: a reduction over a table reduces each column.
+    Array(ScalarTag),
     VectorOrMatrix,
     Matrix,
     Callable,
@@ -538,8 +541,8 @@ pub(crate) fn builtin() -> &'static Catalogue {
         let mut cat = parse_catalogue(include_str!("../../catalogue.ron"))
             .expect("built-in catalogue.ron must parse");
         // Standard modules (spec §09) each live in their own RON file under
-        // `catalogues/`; parse and merge them into the base catalogue here.
-        cat.modules = STD_MODULE_SRCS
+        // `flatppl-core/catalogues/`, which also generates their member ids.
+        cat.modules = flatppl_core::member::STD_MODULE_SOURCES
             .iter()
             .map(|src| {
                 ron::from_str::<Module>(src).expect("built-in standard-module .ron must parse")
@@ -548,18 +551,6 @@ pub(crate) fn builtin() -> &'static Catalogue {
         cat
     })
 }
-
-/// Per-module RON sources for the spec-§09 standard modules, embedded at build.
-const STD_MODULE_SRCS: &[&str] = &[
-    include_str!("../../catalogues/particle-physics.ron"),
-    include_str!("../../catalogues/regression.ron"),
-    include_str!("../../catalogues/pyhf-helpers.ron"),
-    include_str!("../../catalogues/ext-linear-algebra.ron"),
-    include_str!("../../catalogues/special-functions.ron"),
-    include_str!("../../catalogues/polynomials.ron"),
-    include_str!("../../catalogues/splines.ron"),
-    include_str!("../../catalogues/distances.ron"),
-];
 
 /// The declared call arity of any catalogue row, base or §09 module member, or
 /// `None` when the row declares no parameter list.
@@ -602,6 +593,7 @@ pub(crate) enum ParamShape {
     Vector,
     Matrix,
     VectorOrMatrix,
+    Array,
 }
 
 impl ParamShape {
@@ -611,6 +603,7 @@ impl ParamShape {
             ParamShape::Vector => "a vector",
             ParamShape::Matrix => "a matrix",
             ParamShape::VectorOrMatrix => "a vector or matrix",
+            ParamShape::Array => "an array",
         }
     }
 }
@@ -634,6 +627,7 @@ pub(crate) fn sig_param_shapes(sig: &Sig, count: usize) -> Vec<Option<ParamShape
         match p {
             ParamSig::Scalar(_) => Some(ParamShape::Scalar),
             ParamSig::Vector(_) => Some(ParamShape::Vector),
+            ParamSig::Array(_) => Some(ParamShape::Array),
             ParamSig::Matrix => Some(ParamShape::Matrix),
             ParamSig::VectorOrMatrix => Some(ParamShape::VectorOrMatrix),
             ParamSig::Optional(inner) | ParamSig::Variadic(inner) => of(inner),
@@ -723,7 +717,9 @@ pub(crate) fn sig_param_integral(sig: &Sig, count: usize) -> Vec<Option<ScalarTa
 pub(crate) fn sig_param_excludes_complex(sig: &Sig, index: usize) -> bool {
     fn real(p: &ParamSig) -> bool {
         match p {
-            ParamSig::Scalar(ScalarTag::Real) | ParamSig::Vector(ScalarTag::Real) => true,
+            ParamSig::Scalar(ScalarTag::Real)
+            | ParamSig::Vector(ScalarTag::Real)
+            | ParamSig::Array(ScalarTag::Real) => true,
             ParamSig::Optional(inner) | ParamSig::Variadic(inner) => real(inner),
             _ => false,
         }
@@ -756,6 +752,11 @@ pub(crate) fn sig_param_names(sig: &Sig) -> Option<&[String]> {
 
 impl Catalogue {
     /// Look up a base (built-in) distribution signature by name.
+    /// The base row of a built-in, if it has one.
+    pub(crate) fn base_of(&self, id: flatppl_core::BuiltinId) -> Option<&Sig> {
+        self.base(id.name())
+    }
+
     pub(crate) fn base(&self, name: &str) -> Option<&Sig> {
         let index = self.base_index.get_or_init(|| {
             let mut index = HashMap::with_capacity(self.base.len());
@@ -775,6 +776,31 @@ impl Catalogue {
     /// that "the names and order of the distribution parameters specified below
     /// define the names and positional order of the kernel arguments", and no
     /// §08 entry gives a parameter a default, so every one is required.
+    /// [`Self::base_arity`] of a built-in.
+    pub fn base_arity_of(&self, op: flatppl_core::BuiltinId) -> Option<Arity> {
+        self.base_arity(op.name())
+    }
+
+    /// [`Self::base_param_names`] of a built-in.
+    pub fn base_param_names_of(&self, op: flatppl_core::BuiltinId) -> Option<&[String]> {
+        self.base_param_names(op.name())
+    }
+
+    /// [`Self::base_param_section`] of a built-in.
+    pub fn base_param_section_of(&self, op: flatppl_core::BuiltinId) -> &'static str {
+        self.base_param_section(op.name())
+    }
+
+    /// [`Self::base_takes_aggregate_whole`] of a built-in.
+    pub(crate) fn base_takes_aggregate_whole_of(&self, op: flatppl_core::BuiltinId) -> bool {
+        self.base_takes_aggregate_whole(op.name())
+    }
+
+    /// [`Self::base_has_unnamed_variadic`] of a built-in.
+    pub(crate) fn base_has_unnamed_variadic_of(&self, op: flatppl_core::BuiltinId) -> bool {
+        self.base_has_unnamed_variadic(op.name())
+    }
+
     pub fn base_arity(&self, name: &str) -> Option<Arity> {
         sig_arity(self.base(name)?)
     }
@@ -991,6 +1017,23 @@ impl Catalogue {
     }
 
     /// Declared mass of a distribution constructor, including standard modules.
+    /// The declared mass of the distribution row `id`.
+    pub fn distribution_mass_of(
+        &self,
+        id: flatppl_core::CatalogueId,
+    ) -> Option<flatppl_core::Mass> {
+        let sig = match id {
+            flatppl_core::CatalogueId::Base(op) => self.base_of(op),
+            flatppl_core::CatalogueId::Member(member) => self
+                .module(member.module().name(), member.member())
+                .map(|(sig, _)| sig),
+        }?;
+        match sig {
+            Sig::Distribution { mass, .. } => Some(lower::mass(*mass)),
+            _ => None,
+        }
+    }
+
     pub fn distribution_mass(&self, name: &str) -> Option<flatppl_core::Mass> {
         let sig = self.base(name).or_else(|| {
             self.modules.iter().find_map(|module| {
@@ -1005,6 +1048,47 @@ impl Catalogue {
             Sig::Distribution { mass, .. } => Some(lower::mass(*mass)),
             _ => None,
         }
+    }
+
+    /// The fixed scalar support of a distribution, including standard modules:
+    /// `Gamma` → `NonNegReals`, `Beta` → `UnitInterval`. `None` for a vector,
+    /// matrix, structural or unknown support and for a name that is no distribution.
+    pub fn distribution_scalar_support(&self, name: &str) -> Option<ParamSet> {
+        let Some(Sig::Distribution { support, .. }) = self.distribution(name) else {
+            return None;
+        };
+        Some(match support {
+            SupportTag::Reals => ParamSet::Reals,
+            SupportTag::PosReals => ParamSet::PosReals,
+            SupportTag::NonNegReals => ParamSet::NonNegReals,
+            SupportTag::UnitInterval => ParamSet::UnitInterval,
+            SupportTag::Integers => ParamSet::Integers,
+            SupportTag::PosIntegers => ParamSet::PosIntegers,
+            SupportTag::NonNegIntegers => ParamSet::NonNegIntegers,
+            SupportTag::Booleans => ParamSet::Booleans,
+            _ => return None,
+        })
+    }
+
+    /// [`Self::distribution_scalar_support`] for the row `id`.
+    pub fn distribution_scalar_support_of(
+        &self,
+        id: flatppl_core::CatalogueId,
+    ) -> Option<ParamSet> {
+        let Some(Sig::Distribution { support, .. }) = self.distribution_sig_of(id) else {
+            return None;
+        };
+        Some(match support {
+            SupportTag::Reals => ParamSet::Reals,
+            SupportTag::PosReals => ParamSet::PosReals,
+            SupportTag::NonNegReals => ParamSet::NonNegReals,
+            SupportTag::UnitInterval => ParamSet::UnitInterval,
+            SupportTag::Integers => ParamSet::Integers,
+            SupportTag::PosIntegers => ParamSet::PosIntegers,
+            SupportTag::NonNegIntegers => ParamSet::NonNegIntegers,
+            SupportTag::Booleans => ParamSet::Booleans,
+            _ => return None,
+        })
     }
 
     /// The value set of every real result of base function `name`, when its row
@@ -1045,6 +1129,58 @@ impl Catalogue {
     /// [`Self::distribution_param_names`]. A row that states no set reports
     /// [`ParamSet::Unconstrained`]. `None` under the same conditions as
     /// `distribution_param_names`.
+    /// The signature of the distribution row `id`.
+    fn distribution_sig_of(&self, id: flatppl_core::CatalogueId) -> Option<&Sig> {
+        let sig = match id {
+            flatppl_core::CatalogueId::Base(op) => self.base_of(op),
+            flatppl_core::CatalogueId::Member(member) => self
+                .module(member.module().name(), member.member())
+                .map(|(sig, _)| sig),
+        }?;
+        matches!(sig, Sig::Distribution { .. }).then_some(sig)
+    }
+
+    /// [`Self::distribution_param_names`] for the row `id`.
+    pub fn distribution_param_names_of(
+        &self,
+        id: flatppl_core::CatalogueId,
+    ) -> Option<Vec<String>> {
+        match self.distribution_sig_of(id)? {
+            Sig::Distribution { params, .. } => Some(params.clone()),
+            _ => None,
+        }
+    }
+
+    /// [`Self::distribution_param_sets`] for the row `id`.
+    pub fn distribution_param_sets_of(
+        &self,
+        id: flatppl_core::CatalogueId,
+    ) -> Option<Vec<ParamSet>> {
+        match self.distribution_sig_of(id)? {
+            Sig::Distribution {
+                params, param_sets, ..
+            } => Some(
+                (0..params.len())
+                    .map(|i| param_sets.get(i).copied().unwrap_or_default())
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
+    /// [`Self::distribution_param_ranks`] for the row `id`.
+    pub fn distribution_param_ranks_of(&self, id: flatppl_core::CatalogueId) -> Option<Vec<usize>> {
+        match self.distribution_sig_of(id)? {
+            Sig::Distribution {
+                params,
+                param_ranks,
+                ..
+            } if param_ranks.is_empty() => Some(vec![0; params.len()]),
+            Sig::Distribution { param_ranks, .. } => Some(param_ranks.clone()),
+            _ => None,
+        }
+    }
+
     pub fn distribution_param_sets(&self, name: &str) -> Option<Vec<ParamSet>> {
         let sets = |sig: &Sig| match sig {
             Sig::Distribution {
@@ -1362,6 +1498,10 @@ mod tests {
             ("loggamma", None),
             ("loggamma", Some(ScalarType::Complex)),
             ("loggamma", Some(ScalarType::Integer)),
+            ("log1mexp", None),
+            ("softplus", None),
+            ("softplus", Some(ScalarType::Integer)),
+            ("logaddexp", None),
             // scalar-complex output
             ("cis", None),
             ("complex", None),

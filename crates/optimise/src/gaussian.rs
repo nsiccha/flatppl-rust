@@ -1,5 +1,6 @@
 //! Read the original Gaussian constructor or kernel fields without changing the IR.
 
+use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{
     Call, CallHead, Idx, Module, NamedKind, Node, NodeId, Scalar, ScalarType, Type,
 };
@@ -321,7 +322,9 @@ fn direct_literal(m: &Module, id: NodeId) -> Option<f64> {
     match m.node(id) {
         Node::Lit(Scalar::Real(value)) => Some(*value),
         Node::Lit(Scalar::Int(value)) => i32::try_from(*value).ok().map(f64::from),
-        Node::Const(name) if m.resolve(*name) == "inf" => Some(f64::INFINITY),
+        Node::Const(name) if m.const_of(*name) == Some(ConstRef::Builtin(BuiltinId::Inf)) => {
+            Some(f64::INFINITY)
+        }
         _ => None,
     }
 }

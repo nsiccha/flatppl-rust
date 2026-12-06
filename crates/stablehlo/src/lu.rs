@@ -22,9 +22,9 @@ impl Emitter<'_> {
             }
             _ => return None,
         };
-        let (module, member) = flatppl_determinizer::standard_function(self.m, callee)?;
+        let member = self.member(callee)?;
         let [matrix] = args else { return None };
-        (module == "ext-linear-algebra" && member == "lu").then_some((*matrix, broadcast))
+        (member == MemberId::ExtLinearAlgebra(La::Lu)).then_some((*matrix, broadcast))
     }
 
     pub(super) fn lower_lu_record(

@@ -43,6 +43,16 @@ fn sizeof_value_resolves_a_multidim_shape() {
     );
 }
 
+#[test]
+fn runtime_size_vector_retains_its_known_rank() {
+    let src = "n = elementof(cartpow(posintegers, 2))\nA = fill(1, n)";
+    let out = ir_at(src, Level::Shape);
+    assert!(
+        out.contains("(%bind A (%meta ((%array 2 (%dynamic %dynamic) (%scalar integer))"),
+        "{out}"
+    );
+}
+
 /// A reduction over a fixed shape vector resolves a scalar dim: `prod(sizeof(M))`
 /// = 2·5 = 10 (the total element count), driving an `iid` length. Exercises the
 /// value-domain past scalars — a `prod` folding a `FixedValue::Vec`.
@@ -257,4 +267,24 @@ fn an_extreme_index_is_out_of_range_not_an_overflow() {
             "an out-of-range index must leave the dim dynamic, got:\n{out}"
         );
     }
+}
+
+#[test]
+fn data_shape_observer_resolves_grid_counts_at_shape_level() {
+    let source = "data=load_data(\"data.json\",cartprod(cases=cartpow(nonnegintegers,5)))\n\
+                  n=lengthof(data.cases)-1\nx=linspace(-1.0,1.0,n)\ne=extlinspace(-1.0,1.0,n)";
+    let shaped = ir_at(source, Level::Shape);
+    assert!(
+        shaped.contains("(%bind x (%meta ((%array 1 (4) (%scalar real))"),
+        "{shaped}"
+    );
+    assert!(
+        shaped.contains("(%bind e (%meta ((%array 1 (6) (%scalar real))"),
+        "{shaped}"
+    );
+    let typed = ir_at(source, Level::Type);
+    assert!(
+        typed.contains("(%bind x (%meta ((%array 1 (%dynamic) (%scalar real))"),
+        "{typed}"
+    );
 }

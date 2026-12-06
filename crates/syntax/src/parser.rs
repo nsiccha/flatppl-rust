@@ -21,8 +21,8 @@
 use std::collections::{HashMap, HashSet};
 
 use flatppl_core::{
-    Axis, Binding, BindingId, Call, CallHead, Doc as CoreDoc, Idx, Inputs, Markup, Module,
-    NamedArg, NamedKind, Node, NodeId, Ref, RefNs, Scalar, Span, Variance,
+    Axis, Binding, BindingId, BuiltinId, Call, CallHead, Doc as CoreDoc, Idx, Inputs, Markup,
+    Module, NamedArg, NamedKind, Node, NodeId, Ref, RefNs, Scalar, Span, Variance,
 };
 
 use crate::error::{Error, Result};
@@ -93,6 +93,7 @@ fn parse_source(
             assignments.push((BindingId::from_usize(first), span));
         }
     }
+    flatppl_core::graph::derive_members(&mut module);
     Ok(module)
 }
 
@@ -492,7 +493,7 @@ fn next_synthetic_name(names: &Names, synth: &mut u64) -> String {
 /// synthetic `draw` call has no token of its own, so it takes the statement's
 /// span.
 fn wrap_draw(module: &mut Module, measure: NodeId, span: Span) -> NodeId {
-    let draw = CallHead::Builtin(module.intern("draw"));
+    let draw = CallHead::Builtin(BuiltinId::Draw);
     let id = module.alloc(Node::Call(Call {
         head: draw,
         args: Box::new([measure]),
@@ -551,7 +552,7 @@ fn lower_decomposition(
             name: tmp_sym,
         }));
         module.set_span(tmp_ref, span);
-        let get = CallHead::Builtin(module.intern("get"));
+        let get = CallHead::Builtin(BuiltinId::Get);
         let proj = module.alloc(Node::Call(Call {
             head: get,
             args: Box::new([tmp_ref, idx]),
@@ -673,6 +674,7 @@ struct CallArgs {
     /// The span of each `named` entry's keyword. A bare boundary name has none.
     keyword_spans: Vec<Option<Span>>,
     reify: bool,
+    boundary_start: Option<usize>,
     /// For a reification, whether its boundary inputs so far were bare names
     /// (`Some(true)`) or keywords (`Some(false)`); spec §04 forbids mixing them.
     bare_boundaries: Option<bool>,
@@ -780,7 +782,7 @@ impl<'a> ExprParser<'a> {
     }
 
     fn builtin_call(&mut self, op: &str, args: Vec<NodeId>, start: usize) -> NodeId {
-        let head = CallHead::Builtin(self.module.intern(op));
+        let head = CallHead::bare(self.module, op);
         self.alloc_spanned(
             Node::Call(Call {
                 head,
@@ -1086,7 +1088,10 @@ impl<'a> ExprParser<'a> {
                                      argument name (spec §05)"
                                 )));
                             }
-                            if call.reify && !call.positional.is_empty() {
+                            if call
+                                .boundary_start
+                                .is_some_and(|n| call.positional.len() >= n)
+                            {
                                 self.boundary_form(&mut call, false)?;
                             }
                             let token = &self.toks[self.pos];
@@ -1097,7 +1102,10 @@ impl<'a> ExprParser<'a> {
                             self.advance();
                             self.advance();
                             Some((key, Some(span)))
-                        } else if call.reify && !call.positional.is_empty() {
+                        } else if call
+                            .boundary_start
+                            .is_some_and(|n| call.positional.len() >= n)
+                        {
                             match (self.peek(), self.peek_at(1)) {
                                 (
                                     Some(TokenKind::Name(n)),
@@ -1185,6 +1193,15 @@ impl<'a> ExprParser<'a> {
                 if reify {
                     self.reify_frames.push(ReifyFrame::Explicit);
                 }
+                let boundary_start = match &target {
+                    CallTarget::Name(name) if self.names.bound.contains(name) => None,
+                    CallTarget::Name(name) | CallTarget::Builtin(name) => match name.as_str() {
+                        "functionof" | "kernelof" | "gradient" => Some(1),
+                        "jvp" | "vjp" => Some(2),
+                        _ => None,
+                    },
+                    _ => None,
+                };
                 work.push(ExprFrame::Call(CallArgs {
                     target,
                     start,
@@ -1192,6 +1209,7 @@ impl<'a> ExprParser<'a> {
                     named: Vec::new(),
                     keyword_spans: Vec::new(),
                     reify,
+                    boundary_start,
                     bare_boundaries: None,
                 }));
             }
@@ -1277,7 +1295,7 @@ impl<'a> ExprParser<'a> {
             CallTarget::Broadcast(callee) => {
                 let mut args = vec![callee];
                 args.extend(positional);
-                let head = CallHead::Builtin(self.module.intern("broadcast"));
+                let head = CallHead::Builtin(BuiltinId::Broadcast);
                 Ok(self.alloc_spanned(
                     Node::Call(Call {
                         head,
@@ -1423,7 +1441,7 @@ impl<'a> ExprParser<'a> {
                 },
             ));
         }
-        let head = CallHead::Builtin(self.module.intern("functionof"));
+        let head = CallHead::Builtin(BuiltinId::Functionof);
         self.alloc_spanned(
             Node::Call(Call {
                 head,
@@ -1447,7 +1465,7 @@ impl<'a> ExprParser<'a> {
         if entries.is_empty() {
             return Err(self.err_prev("`fn(…)` requires at least one `_` hole in its expression"));
         }
-        let head = CallHead::Builtin(self.module.intern("functionof"));
+        let head = CallHead::Builtin(BuiltinId::Functionof);
         Ok(self.alloc_spanned(
             Node::Call(Call {
                 head,
@@ -1792,6 +1810,43 @@ impl<'a> ExprParser<'a> {
         named: Vec<NamedArg>,
         start: usize,
     ) -> Result<NodeId> {
+        if matches!(name, "gradient" | "jvp" | "vjp") {
+            let count = if name == "gradient" { 1 } else { 2 };
+            if positional.len() != count || named.is_empty() {
+                return Err(self.err_here(format!(
+                    "`{name}` needs {count} positional arguments and a nonempty named boundary"
+                )));
+            }
+            let mut entries = Vec::with_capacity(named.len());
+            for n in &named {
+                let Node::Ref(r) = self.module.node(n.value) else {
+                    return Err(self.err_here(format!(
+                        "`{name}` boundary input `{}` must name a graph node",
+                        self.module.resolve(n.name)
+                    )));
+                };
+                entries.push((n.name, *r));
+            }
+            let mut args = positional;
+            if name == "gradient" {
+                args.push(self.alloc_spanned(Node::Lit(Scalar::Real(1.0)), start));
+            }
+            let head = CallHead::bare(self.module, if name == "jvp" { "jvp" } else { "vjp" });
+            let product = self.alloc_spanned(
+                Node::Call(Call {
+                    head,
+                    args: args.into(),
+                    named: Box::new([]),
+                    inputs: Some(Inputs::Spec(entries.into())),
+                }),
+                start,
+            );
+            return Ok(if name == "gradient" {
+                self.builtin_call("untangent", vec![product], start)
+            } else {
+                product
+            });
+        }
         // Reification (spec §11 "Reified callables"): the single positional is
         // the reified output; boundary kwargs become the `%specinputs` entries
         // (each value must be a module binding or a placeholder — already
@@ -1819,7 +1874,7 @@ impl<'a> ExprParser<'a> {
                 }
                 Inputs::Spec(entries.into())
             };
-            let head = CallHead::Builtin(self.module.intern(name));
+            let head = CallHead::bare(self.module, name);
             return Ok(self.alloc_spanned(
                 Node::Call(Call {
                     head,
@@ -1833,12 +1888,12 @@ impl<'a> ExprParser<'a> {
 
         // Built-in data/binding constructors use ordered `%field` / `%assign`
         // entries, not order-insignificant `%kwarg` (spec §11).
-        let sym = self.module.intern(name);
+        let head = CallHead::bare(self.module, name);
         let kind = named_kind_for(name);
         let named: Vec<NamedArg> = named.into_iter().map(|a| NamedArg { kind, ..a }).collect();
         Ok(self.alloc_spanned(
             Node::Call(Call {
-                head: CallHead::Builtin(sym),
+                head,
                 args: positional.into(),
                 named: named.into(),
                 inputs: None,

@@ -17,6 +17,27 @@
 use flatppl_core::{Type, ValueSet};
 use flatppl_infer::infer;
 
+#[test]
+fn interval_support_reads_predefined_and_named_scalar_bounds() {
+    let mut module = flatppl_syntax::parse(
+        "lo=-pi\nhi=pi\nalias=hi\na=Uniform(interval(-pi,pi))\nb=Uniform(interval(lo,alias))",
+    )
+    .unwrap();
+    let _ = infer(&mut module);
+    for name in ["a", "b"] {
+        let binding = module
+            .binding_by_name(module.symbol(name).unwrap())
+            .unwrap();
+        assert_eq!(
+            module.valueset_of(module.binding(binding).rhs),
+            Some(&ValueSet::Interval(
+                -std::f64::consts::PI,
+                std::f64::consts::PI
+            ))
+        );
+    }
+}
+
 fn check_invariant(src: &str) {
     let mut m = flatppl_syntax::parse(src).unwrap();
     let _ = infer(&mut m);

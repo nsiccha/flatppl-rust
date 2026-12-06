@@ -19,9 +19,9 @@ impl Emitter<'_> {
             }
             _ => return None,
         };
-        let (module, member) = flatppl_determinizer::standard_function(self.m, callee)?;
+        let member = self.member(callee)?;
         let [arg] = args else { return None };
-        (module == "ext-linear-algebra" && member == "eigh").then_some((*arg, broadcast))
+        (member == MemberId::ExtLinearAlgebra(La::Eigh)).then_some((*arg, broadcast))
     }
 
     fn emit_hermitian(
@@ -115,23 +115,23 @@ impl Emitter<'_> {
         args: &[NodeId],
         broadcast: bool,
     ) -> Option<Result<Value, EmitError>> {
-        let (module, member) = flatppl_determinizer::standard_function(self.m, callee)?;
-        if module != "ext-linear-algebra"
-            || !matches!(
-                member.as_str(),
-                "solve_triangular" | "lu_solve" | "cholesky_solve" | "eigvalsh"
+        let member = self.member(callee)?;
+        if !matches!(
+            member,
+            MemberId::ExtLinearAlgebra(
+                La::SolveTriangular | La::LuSolve | La::CholeskySolve | La::Eigvalsh
             )
-        {
+        ) {
             return None;
         }
         Some((|| {
-            if member == "eigvalsh" {
+            if member == MemberId::ExtLinearAlgebra(La::Eigvalsh) {
                 let [arg] = args else {
                     return Err(EmitError::at(id, "eigvalsh requires one matrix"));
                 };
                 return Ok(self.emit_hermitian(id, *arg, broadcast, false)?.values);
             }
-            let result = self.emit_factor_solve(id, &member, args, broadcast)?;
+            let result = self.emit_factor_solve(id, member.member(), args, broadcast)?;
             if crate::complex::complex_leaf(self.type_of(id)) {
                 return Err(EmitError::at(
                     id,
@@ -149,16 +149,14 @@ impl Emitter<'_> {
         args: &[NodeId],
         broadcast: bool,
     ) -> Option<Result<Pair, EmitError>> {
-        let (module, member) = flatppl_determinizer::standard_function(self.m, callee)?;
-        if module != "ext-linear-algebra"
-            || !matches!(
-                member.as_str(),
-                "solve_triangular" | "lu_solve" | "cholesky_solve"
-            )
-        {
+        let member = self.member(callee)?;
+        if !matches!(
+            member,
+            MemberId::ExtLinearAlgebra(La::SolveTriangular | La::LuSolve | La::CholeskySolve)
+        ) {
             return None;
         }
-        Some(self.emit_factor_solve(id, &member, args, broadcast))
+        Some(self.emit_factor_solve(id, member.member(), args, broadcast))
     }
 
     fn fixed_solve_flag(

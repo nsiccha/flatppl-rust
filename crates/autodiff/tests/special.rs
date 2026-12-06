@@ -113,17 +113,37 @@ outputs = sum(sf.airy.(x))
 }
 
 #[test]
-fn beta_shapes_and_bounded_bessel_orders_round_trip_with_numerical_integration() {
+fn large_argument_bessel_y_and_k_orders_use_default_source_ad() {
+    for (member, argument) in [
+        ("bessel_y", "x"),
+        ("bessel_k", "x"),
+        ("bessel_k_scaled", "20.0"),
+        ("log_bessel_k", "64"),
+    ] {
+        let module = lower(&format!(
+            r#"
+sf = standard_module("special-functions", "0.1")
+v = elementof(interval(-16.0, 16.0))
+x = elementof(interval(20.0, 64.0))
+inputs = (v, x)
+outputs = sf.{member}(v, {argument})
+"#
+        ));
+        for differentiate in [gradient, jvp, vjp] {
+            let derivative = differentiate(&module, &["v"]).unwrap();
+            lower(&flatppl_syntax::print(&derivative));
+        }
+    }
+}
+
+#[test]
+fn bounded_bessel_orders_round_trip_with_numerical_integration() {
     use flatppl_autodiff::{
         NUMERICAL_SOURCE_OPTIONS, determinize_query_with_options, gradient_with_options,
         jvp_with_options, prepare_source_with_options, vjp_with_options,
     };
 
-    for call in [
-        "sf.log_betaincc(a, b, x)",
-        "sf.bessel_y(a, x)",
-        "sf.log_bessel_k(a, x)",
-    ] {
+    for call in ["sf.bessel_y(a, x)", "sf.log_bessel_k(a, x)"] {
         let source = format!(
             r#"
 sf = standard_module("special-functions", "0.1")

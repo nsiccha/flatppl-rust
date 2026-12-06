@@ -633,7 +633,7 @@ impl<'m> Emitter<'m> {
             ));
         }
         self.integer_data(m, &law, lhs)?;
-        let mut out = vec![law.statement(m, &law.lhs(lhs), &law.call_text(None))?];
+        let mut out = vec![law.statement(m, &law.lhs(lhs), &law.call_text(None), None)?];
         out.extend(law.extra.iter().cloned());
         self.unchecked_guard(lhs, true, &law, out)
     }

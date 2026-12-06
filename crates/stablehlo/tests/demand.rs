@@ -55,24 +55,89 @@ fn demand_keeps_arithmetic_on_unused_runtime_inputs() {
 }
 
 #[test]
-fn a_syntactic_shape_requirement_survives_direct_flatpdl_emission() {
+fn fixed_sizes_resolve_during_direct_flatpdl_emission() {
     let query = |size| {
         format!("x = external(cartpow(reals, 4))\nn = {size}\ninputs = x\noutputs = tile(x, n)")
     };
-    for size in ["[1]", "1 + 0", "0"] {
-        let error = emit(&query(size), Dtype::F64).unwrap_err().to_string();
-        assert!(
-            error.contains("size written as positive integer literals"),
-            "{size}: {error}"
-        );
+    for size in ["[1]", "1 + 0", "1", "lengthof(x)"] {
+        assert!(emit(&query(size), Dtype::F64).is_ok(), "{size}");
     }
-    assert!(emit(&query("1"), Dtype::F64).is_ok());
-    let literal = "x = external(cartpow(reals, 4))\ninputs = x\noutputs = tile(x, 1)";
-    assert!(emit(literal, Dtype::F64).is_ok());
+    let zero = emit(&query("0"), Dtype::F64).unwrap_err().to_string();
+    assert!(
+        zero.contains("written `tile` size must be positive"),
+        "{zero}"
+    );
+    let cached = query("[0]").replace("outputs = tile(x, n)", "outputs = (n, tile(x, n))");
+    let zero = emit(&cached, Dtype::F64).unwrap_err().to_string();
+    assert!(
+        zero.contains("written `tile` size must be positive"),
+        "{zero}"
+    );
+    for source in ["external(posintegers)", "4", "[4]"] {
+        let query = format!(
+            "x = external(cartpow(reals, 4))\nn = {source}\ninputs = (x, n)\noutputs = tile(x, n)"
+        );
+        let error = emit(&query, Dtype::F64).unwrap_err().to_string();
+        assert!(error.contains("statically known integer size"), "{error}");
+    }
 
     let split = "x = external(cartpow(reals, 4))\nn = [2]\ninputs = x\noutputs = joinblocks(splitblocks(x, n))";
-    let error = emit(split, Dtype::F64).unwrap_err().to_string();
-    assert!(error.contains("size written as positive integer literals"));
-    let direct = split.replace("splitblocks(x, n)", "splitblocks(x, 2)");
-    assert!(emit(&direct, Dtype::F64).unwrap().contains("return %arg0"));
+    let by_name = emit(split, Dtype::F64).unwrap();
+    assert!(by_name.contains("-> tensor<4xf64>"), "{by_name}");
+    let literal = split.replace("splitblocks(x, n)", "splitblocks(x, 2)");
+    assert!(emit(&literal, Dtype::F64).unwrap().contains("return %arg0"));
+}
+
+#[test]
+fn input_lengths_and_literals_emit_the_same_banded_matrix() {
+    for n in [3, 5] {
+        for input in ["x", "t"] {
+            let query = format!(
+                "v = external(cartpow(reals, 2))\nx = external(cartpow(reals, {n}))\nt = table(y = x)\ninputs = (v, {input})\noutputs = bandedmat(v, lengthof({input}))"
+            );
+            let literal = query.replace(&format!("lengthof({input})"), &n.to_string());
+            assert_eq!(
+                emit(&query, Dtype::F64).unwrap(),
+                emit(&literal, Dtype::F64).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn shape_literals_keep_their_width_in_f32_modules() {
+    for size in ["2147483648", "[2147483648]", "lengthof(y)"] {
+        let query = format!(
+            "x = external(cartpow(reals, 1))\ny = external(cartpow(reals, 2147483648))\ninputs = (x, y)\noutputs = tile(x, {size})"
+        );
+        let hlo = emit(&query, Dtype::F32).unwrap();
+        assert!(hlo.contains("-> tensor<2147483648xf32>"), "{hlo}");
+    }
+}
+
+#[test]
+fn folded_point_counts_include_only_the_finite_grid() {
+    for (head, length) in [("linspace", 4), ("extlinspace", 6)] {
+        let query = format!(
+            "x = external(cartpow(reals, 3))\nn = lengthof(x) + 1\ninputs = x\noutputs = {head}(0.0, 1.0, n)"
+        );
+        let hlo = emit(&query, Dtype::F64).unwrap();
+        assert!(hlo.contains(&format!("-> tensor<{length}xf64>")), "{hlo}");
+    }
+}
+
+#[test]
+fn derived_zero_sizes_emit_empty_arrays() {
+    for (output, shape) in [
+        ("tile(x, n)", "0"),
+        ("bandedmat(x, n)", "0x3"),
+        ("linspace(0.0, 1.0, n)", "0"),
+        ("extlinspace(0.0, 1.0, n)", "2"),
+    ] {
+        let query = format!(
+            "x = external(cartpow(reals, 4))\nn = lengthof(x) - lengthof(x)\ninputs = x\noutputs = {output}"
+        );
+        let hlo = emit(&query, Dtype::F64).unwrap();
+        assert!(hlo.contains(&format!("-> tensor<{shape}xf64>")), "{hlo}");
+    }
 }

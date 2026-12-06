@@ -1,15 +1,17 @@
 //! Resolve exact log masses after specialization has bound each query's inputs.
 
+use flatppl_core::BuiltinId;
 use flatppl_core::calling::reified_inputs;
-use flatppl_core::graph::{
-    build_call, expect_builtin_call, rebuild_with_children, resolve_ref_one,
-};
-use flatppl_core::{CallHead, MASS_FROM_LOG, Module, Node, NodeId, RefNs, Symbol};
+use flatppl_core::graph;
+use flatppl_core::graph::{rebuild_with_children, resolve_ref_one};
+use flatppl_core::{CallHead, Module, Node, NodeId, RefNs, Symbol};
 use std::collections::{HashMap, HashSet};
 
 pub(super) fn lower(m: &mut Module) -> bool {
-    if crate::driver::find_node(m, |id| expect_builtin_call(m, id, MASS_FROM_LOG).is_some())
-        .is_none()
+    if crate::driver::find_node(m, |id| {
+        graph::expect_call(m, id, BuiltinId::MassFromLog).is_some()
+    })
+    .is_none()
     {
         return false;
     }
@@ -44,7 +46,7 @@ impl MassReads {
             if self.boundaries.contains(&value) {
                 return None;
             }
-            if let Some(c) = expect_builtin_call(m, value, MASS_FROM_LOG) {
+            if let Some(c) = graph::expect_call(m, value, BuiltinId::MassFromLog) {
                 return Some(c.args[0]);
             }
             let (next, binding) = resolve_ref_one(m, value);
@@ -60,14 +62,14 @@ impl MassReads {
         if let Some(&value) = self.mapped.get(&id) {
             return value;
         }
-        let result = if let Some(c) = expect_builtin_call(m, id, "log")
+        let result = if let Some(c) = graph::expect_call(m, id, BuiltinId::Log)
             && let [arg] = *c.args
             && let Some(value) = self.log_value(m, arg)
         {
             self.rewrite(m, value)
-        } else if let Some(c) = expect_builtin_call(m, id, MASS_FROM_LOG) {
+        } else if let Some(c) = graph::expect_call(m, id, BuiltinId::MassFromLog) {
             let value = self.rewrite(m, c.args[0]);
-            build_call(m, "exp", &[value])
+            graph::call(m, BuiltinId::Exp, &[value])
         } else {
             let original = m.node(id).children();
             let mut children = original.clone();

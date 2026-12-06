@@ -1,6 +1,7 @@
 use flatppl_syntax::{Syntax, parse, print_with};
 
 const POLY_FN_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {"name": "model", "type": "gaussian_dist", "mean": "fy", "sigma": "sx", "x": "x"}
   ],

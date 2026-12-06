@@ -6,6 +6,7 @@
 //! singleton axes collapse, and each shared integer-vector selector replaces
 //! its own axis. Callable batch prefixes are carried but never selected.
 
+use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{Node, NodeId, Scalar};
 
 use crate::emitter::Emitter;
@@ -229,8 +230,10 @@ fn lower_selectors(
                 }
                 TensorSelector::Scalar(zero as u64)
             }
-            Node::Const(name) if e.resolve(*name) == "all" => TensorSelector::All,
-            Node::Const(name) if e.resolve(*name) == "only" => {
+            Node::Const(_) if e.const_ref(node) == Some(ConstRef::Builtin(BuiltinId::All)) => {
+                TensorSelector::All
+            }
+            Node::Const(_) if e.const_ref(node) == Some(ConstRef::Builtin(BuiltinId::Only)) => {
                 if extent != Some(1) {
                     return Err(EmitError::at(
                         id,

@@ -1103,7 +1103,7 @@ impl<'m> Emitter<'m> {
             }
         }
         // An unnormalized base prints `target += …_lpdf(…)` (`Law::statement`).
-        let mut out = vec![law.statement(m, &y, &law.call_text(None))?];
+        let mut out = vec![law.statement(m, &y, &law.call_text(None), None)?];
         out.extend(map.jacobians(lhs));
         // Outside the image the inverse leaves its domain or the line gives
         // a finite value (`log(-0.1)`, `square(-0.1)`): wherever the variate's

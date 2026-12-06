@@ -782,6 +782,7 @@ impl NativeModule {
         let options = EmitOptions {
             dtype,
             restrict_enzyme_compatible: autodiff,
+            source_derivative: false,
             integration: integration.map(|(rtol, atol, max_intervals)| IntegrationOptions {
                 rtol,
                 atol,

@@ -773,9 +773,8 @@ fn derives_from_sample(m: &Module, id: NodeId) -> bool {
     let Node::Call(c) = m.node(id) else {
         return false;
     };
-    let head = match c.head {
-        CallHead::Builtin(sym) => m.resolve(sym),
-        CallHead::User(_) => return false,
+    let Some(head) = c.head.bare_name(m) else {
+        return false;
     };
     let base = match head {
         "get0" => 0,

@@ -1,0 +1,7 @@
+flatppl_compat = "0.1"
+mu ~ Normal(0, 2)
+theta ~ normalize(truncate(Normal.([mu, -mu], [1.0, 2.0]), cartpow(posreals, 2)))
+prior = lawof(record(mu = mu, theta = theta))
+y ~ Normal(theta[1], 1)
+L = likelihoodof(kernelof(record(y = y), mu = mu, theta = theta), record(y = 0.0))
+post = bayesupdate(L, prior)

@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use flatppl_core::BuiltinId;
 use flatppl_core::{
     BindingId, CallHead, Idx, Module, NamedKind, Node, NodeId, Phase, Ref, Scalar, Symbol, Type,
     ValueSet,
@@ -83,6 +84,10 @@ pub struct ModuleBundle {
 }
 
 impl ModuleBundle {
+    /// Resolved source modules, for passes that inspect features across imports.
+    pub fn modules(&self) -> impl Iterator<Item = &Module> {
+        self.by_id.values().map(Arc::as_ref)
+    }
     pub fn new() -> Self {
         Self::default()
     }
@@ -185,6 +190,13 @@ impl ModuleBundle {
         self.get_arc_from("", path)
     }
 
+    /// Parsed dependencies with the resolved identities supplied by the host.
+    pub fn module_entries(&self) -> impl Iterator<Item = (&str, &Module)> {
+        self.by_id
+            .iter()
+            .map(|(path, module)| (path.as_str(), module.as_ref()))
+    }
+
     fn insert_by_id(&mut self, literal: String, identity: String, module: Arc<Module>) {
         self.input_metadata.clear();
         match self.by_literal.get(&literal) {
@@ -239,6 +251,8 @@ fn map_type_symbols(ty: &Type, f: &mut dyn FnMut(Symbol) -> Symbol) -> Type {
             elem: Box::new(map_type_symbols(elem, f)),
         },
         Type::Record(fields) => Type::Record(map_fields(fields, f)),
+        Type::Tangent(inner) => Type::Tangent(Box::new(map_type_symbols(inner, f))),
+        Type::Cotangent(inner) => Type::Cotangent(Box::new(map_type_symbols(inner, f))),
         Type::Tuple(parts) => Type::Tuple(parts.iter().map(|t| map_type_symbols(t, f)).collect()),
         Type::Table { columns, nrows } => Type::Table {
             columns: map_fields(columns, f),
@@ -402,6 +416,8 @@ pub(crate) struct Dependency {
 pub(crate) struct CatalogueRef {
     pub(crate) module: String,
     pub(crate) member: String,
+    /// The compiled-in member id. `None` for a host-supplied external catalogue.
+    pub(crate) id: Option<flatppl_core::MemberId>,
     pub(crate) sig: crate::catalogue::Sig,
     pub(crate) degraded: Option<String>,
 }
@@ -521,7 +537,7 @@ impl<'b> InferSession<'b> {
                         ns: flatppl_core::RefNs::Module(_),
                         ..
                     }) => return Some(()),
-                    Node::Call(c) if c.inputs.is_some() => return Some(()),
+                    Node::Call(c) if c.is_reification() => return Some(()),
                     _ => return None,
                 }
             }
@@ -632,11 +648,10 @@ impl<'b> InferSession<'b> {
         let CallHead::Builtin(head) = call.head else {
             return Err(format!("`{alias_name}` is not a module"));
         };
-        let head_name = importer.resolve(head);
-        if head_name != "load_module" && head_name != "standard_module" {
+        if !matches!(head, BuiltinId::LoadModule | BuiltinId::StandardModule) {
             return Err(format!("`{alias_name}` is not a module"));
         }
-        let standard = head_name == "standard_module";
+        let standard = head == BuiltinId::StandardModule;
         let path = module_source(importer, call)
             .ok_or_else(|| format!("`{alias_name}` load is missing a path string"))?
             .to_owned();
@@ -900,6 +915,7 @@ fn resolve_standard(
         catalogue: Some(CatalogueRef {
             module: path.clone(),
             member: binding_name.to_string(),
+            id: flatppl_core::MemberId::from_names(path, known_version, binding_name),
             sig: sig.clone(),
             degraded: degraded.map(str::to_string),
         }),
@@ -913,14 +929,16 @@ fn resolve_standard(
 /// — the local machinery looks the body type up by node, but the body lives in
 /// the dependency's interner, so we read it here and ride it over in `Resolved`.
 ///
-/// **Mirror note:** the body-probe (`call.inputs.is_some()` + `args.first()`)
+/// **Mirror note:** the body-probe (`call.is_reification()` + `args.first()`)
 /// mirrors the identical probe in `ops::reified_body` (the single-module twin).
 /// If the probe shape ever changes there, update this function in lock-step.
 fn callable_body_result(dep: &Module, rhs: NodeId) -> Option<Type> {
     let Node::Call(call) = dep.node(rhs) else {
         return None;
     };
-    call.inputs.as_ref()?;
+    if !call.is_reification() {
+        return None;
+    }
     let body = *call.args.first()?;
     dep.type_of(body).cloned()
 }

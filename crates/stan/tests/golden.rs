@@ -117,6 +117,23 @@ outputs = logdensityof(Normal(0, 1), theta) + logdensityof(Normal(mu, 1), 0.0)
 }
 
 #[test]
+fn log_space_builtins_use_the_stan_library_functions() {
+    // Stan Math (stanc3 2.39) declares log1m_exp(real), log1p_exp(real) and
+    // log_sum_exp(real, real), each elementwise over vectors too.
+    let source = r#"# emit: target=outputs
+flatppl_compat = "0.1"
+theta = elementof(reals)
+mu = softplus(theta) + log1mexp(-1.0 - softplus(theta)) + logaddexp(theta, 1.0)
+inputs = theta
+outputs = logdensityof(Normal(0, 1), theta) + logdensityof(Normal(mu, 1), 0.0)
+"#;
+    let code = emit(source).code;
+    assert!(code.contains("log1p_exp(theta)"), "{code}");
+    assert!(code.contains("log1m_exp("), "{code}");
+    assert!(code.contains("log_sum_exp(theta, 1"), "{code}");
+}
+
+#[test]
 fn stan_gram_preserves_a_named_random_matrix() {
     let source = r#"
 flatppl_compat = "0.1"
@@ -238,7 +255,22 @@ fn a_linear_predictor_on_data_uses_the_stan_glm_functions() {
         let (default, unrewritten) = emit_glm(&source);
         assert!(default.contains(glm), "{law}:\n{default}");
         assert!(unrewritten.contains(written), "{law}:\n{unrewritten}");
+        assert!(
+            default.contains("flatppl_regression_finite(beta)"),
+            "{default}"
+        );
+        assert!(
+            unrewritten.contains("flatppl_regression_finite(beta)"),
+            "{unrewritten}"
+        );
     }
+}
+
+#[test]
+fn raw_scalar_bernoulli_keeps_its_probability_domain() {
+    let code = emit("# emit: target=outputs\np = elementof(unitinterval)\ninputs = p\noutputs = logdensityof(Bernoulli(p), 1)\n").code;
+    assert!(code.contains("bernoulli(p)"), "{code}");
+    assert!(!code.contains("flatppl_regression"), "{code}");
 }
 
 /// The design matrix is a field of a record, read by its name.
@@ -307,6 +339,8 @@ L = likelihoodof(K, record(y = {observed}))
         let code = emit(&source).code;
         assert!(code.contains(statement), "{law}:\n{code}");
         assert!(!code.contains("_glm"), "{law}:\n{code}");
+        assert!(code.contains("flatppl_regression_finite(x)"), "{code}");
+        assert!(code.contains("flatppl_regression_finite(beta)"), "{code}");
     }
 }
 
@@ -365,17 +399,16 @@ fn goldens_without_optimisation() {
         let expected = std::fs::read_to_string(path.with_extension("stan")).unwrap();
         let stem = path.file_stem().unwrap().to_str().unwrap();
         if let Some(&(_, written)) = LAW_REPLACED.iter().find(|(name, _)| *name == stem) {
-            let changed: Vec<_> = program
-                .code
-                .lines()
-                .zip(expected.lines())
-                .filter(|(unoptimised, golden)| unoptimised != golden)
-                .map(|(unoptimised, _)| unoptimised.trim())
-                .collect();
-            let same_length = program.code.lines().count() == expected.lines().count();
-            if !same_length || changed != [written] {
+            // Disabling GLM recognition preserves the written scalar law;
+            // the recognized law also has its §09 argument-domain checks.
+            let mut expected_statements = tildes(&expected);
+            let last = expected_statements
+                .last_mut()
+                .expect("likelihood statement");
+            *last = written.to_string();
+            if tildes(&program.code) != expected_statements {
                 failures.push(format!(
-                    "{name}: expected only `{written}` to differ\n{}",
+                    "{name}: expected the written likelihood `{written}`\n{}",
                     program.code
                 ));
             }

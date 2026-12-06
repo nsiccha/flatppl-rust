@@ -53,6 +53,7 @@
 //! primitives, still unimplemented until a later task adds a matching
 //! registry gate for it).
 
+use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{CallHead, Dim, Node, NodeId, Scalar, Symbol, Type};
 
 use crate::emitter::{Axes, Emitter, IntegralKind, elem_rank};
@@ -168,7 +169,7 @@ pub(crate) fn lower_builtin(
         //   `atan` and `expm1` are needed too, even though nothing inverts to
         //   them.
         "logit" => unary(e, id, args, Emitter::logit),
-        "probit" if e.restrict_enzyme_compatible() => Err(EmitError::at(
+        "probit" if e.refuse_for_enzyme() => Err(EmitError::at(
             id,
             "probit has no qualified Enzyme derivative lowering",
         )),
@@ -178,6 +179,9 @@ pub(crate) fn lower_builtin(
         "atan" => unary(e, id, args, Emitter::atan),
         "log1p" => unary(e, id, args, Emitter::log1p),
         "expm1" => unary(e, id, args, Emitter::expm1),
+        "log1mexp" => unary(e, id, args, Emitter::log1mexp),
+        "softplus" => unary(e, id, args, Emitter::softplus),
+        "logaddexp" => binary(e, id, args, Emitter::logaddexp),
         "sinh" => unary(e, id, args, Emitter::sinh),
         "cosh" => unary(e, id, args, Emitter::cosh),
         "asinh" => unary(e, id, args, Emitter::asinh),
@@ -243,36 +247,8 @@ pub(crate) fn lower_builtin(
         }
         "lengthof" => {
             let [value] = args_exact(id, args)?;
-            let length = match e.type_of(value) {
-                Some(Type::Array { shape, .. }) if shape.len() == 1 => Some(shape[0]),
-                Some(Type::TVector { len, .. }) => Some(*len),
-                Some(Type::Table { nrows, .. }) => Some(*nrows),
-                _ => None,
-            };
-            match length {
-                Some(Dim::Static(n)) => Ok(e.int_value_const(n.into())),
-                Some(Dim::Dynamic)
-                    if matches!(
-                        e.type_of(value),
-                        Some(Type::Array { .. } | Type::TVector { .. })
-                    ) =>
-                {
-                    let lowered = e.lower_node(value)?;
-                    match e.cell_ty(&lowered) {
-                        MlirTy::Ranked(dims) if dims.len() == 1 && dims[0].is_some() => {
-                            Ok(e.int_value_const(dims[0].expect("static extent") as i64))
-                        }
-                        _ => Err(EmitError::at(
-                            id,
-                            "lengthof requires a statically-sized vector",
-                        )),
-                    }
-                }
-                _ => Err(EmitError::at(
-                    id,
-                    "lengthof requires a statically-sized vector or table",
-                )),
-            }
+            let n = static_length(e, id, value)?;
+            Ok(e.int_value_const(n as i64))
         }
         "sizeof" => {
             let [value] = args_exact(id, args)?;
@@ -1898,6 +1874,33 @@ fn lower_convolution(
         let zero = e.convert(&zero, target);
         return Ok(e.axes_view(&zero, e.axes_of(&v)));
     }
+    if e.target() == crate::Target::Cpu
+        && v.elem == ElemKind::Real
+        && kernel.elem == ElemKind::Real
+        && e.batch_rank(&v) == 0
+        && e.batch_rank(&kernel) == 0
+        && k.checked_mul(length).is_some_and(|cells| cells <= 4096)
+    {
+        if head == "conv" {
+            kernel = e.reverse(&kernel, &[0]);
+        }
+        // The native convolution also computes both adjoints without
+        // materializing all overlapping windows.
+        if *k >= 8 && length >= 8 {
+            return Ok(e.valid_correlation(&v, &kernel, *n, *k));
+        }
+        let windows = (0..*k)
+            .map(|i| {
+                let mut start = vec![0; vdims.len()];
+                let mut end = vdims.clone();
+                *start.last_mut().expect("vector") = i;
+                *end.last_mut().expect("vector") = i + length;
+                e.slice(&v, &start, &end, &vec![1; vdims.len()])
+            })
+            .collect::<Vec<_>>();
+        let matrix = e.vector(&windows);
+        return Ok(e.row_matrix_product(&kernel, &matrix));
+    }
     let mut sum = None;
     for i in 0..*k {
         let mut start = vec![0; vdims.len()];
@@ -2659,18 +2662,48 @@ fn lower_fill(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, Emi
     })
 }
 
+/// The vector length or table row count used by `lengthof`.
+pub(crate) fn static_length(e: &mut Emitter, id: NodeId, value: NodeId) -> Result<u64, EmitError> {
+    let length = match e.type_of(value) {
+        Some(Type::Array { shape, .. }) if shape.len() == 1 => shape[0],
+        Some(Type::TVector { len, .. }) => *len,
+        Some(Type::Table {
+            nrows: Dim::Static(n),
+            ..
+        }) => return Ok(u64::from(*n)),
+        _ => {
+            return Err(EmitError::at(
+                id,
+                "lengthof requires a statically-sized vector or table",
+            ));
+        }
+    };
+    if let Dim::Static(n) = length {
+        return Ok(n.into());
+    }
+    let value = e.lower_node(value)?;
+    if let MlirTy::Ranked(dims) = e.cell_ty(&value)
+        && let [Some(n)] = dims[..]
+    {
+        return Ok(n);
+    }
+    Err(EmitError::at(
+        id,
+        "lengthof requires a statically-sized vector",
+    ))
+}
+
 /// §07 `linspace(from, to, n)`: `n` evenly spaced reals with both ends included,
-/// and `extlinspace` is `cat([-inf], linspace(from, to, n), [inf])`. The count is
-/// static from the result type. Both ends are selected exactly, so no rounding of
-/// the step moves them. `n = 1` is `[from]` when `from == to`, and `[NaN]`
-/// otherwise.
+/// and `extlinspace` is `cat([-inf], linspace(from, to, n), [inf])`. Both ends
+/// are selected exactly, so rounding the step preserves them. `n = 1` is
+/// `[from]` when `from == to`, and `[NaN]` otherwise.
 fn lower_linspace(
     e: &mut Emitter,
     id: NodeId,
     args: &[NodeId],
     overflow: bool,
 ) -> Result<Value, EmitError> {
-    let points = linspace_points(e, id, args, overflow)?;
+    let points = linspace_points(e, id, args)?;
     if !overflow {
         return Ok(points);
     }
@@ -2687,17 +2720,9 @@ pub(crate) fn linspace_points(
     e: &mut Emitter,
     id: NodeId,
     args: &[NodeId],
-    overflow: bool,
 ) -> Result<Value, EmitError> {
-    let [from, to, _] = args_exact(id, args)?;
-    let total = match e.node_ty(id)?.0 {
-        MlirTy::Ranked(dims) if dims.len() == 1 => dims[0],
-        _ => None,
-    };
-    let n = total
-        .and_then(|total| total.checked_sub(if overflow { 2 } else { 0 }))
-        .filter(|&n| n >= 1)
-        .ok_or_else(|| EmitError::at(id, "linspace requires a static point count"))?;
+    let [from, to, count] = args_exact(id, args)?;
+    let n = crate::arrays::fixed_extent(e, count, "linspace")?;
     let from = e.lower_node(from)?;
     let to = e.lower_node(to)?;
     if from.ty != MlirTy::Scalar || to.ty != MlirTy::Scalar {
@@ -2708,6 +2733,9 @@ pub(crate) fn linspace_points(
     }
     let from = e.convert(&from, ElemKind::Real);
     let to = e.convert(&to, ElemKind::Real);
+    if n == 0 {
+        return Ok(e.fill_cell(&from, MlirTy::Ranked(vec![Some(0)])));
+    }
     let points = if n == 1 {
         // §07 requires `from == to`. Infer checks written ends; runtime ends
         // poison the point with NaN, as an undefined interval mass does.
@@ -3061,8 +3089,10 @@ fn lower_get(e: &mut Emitter, id: NodeId, args: &[NodeId], base: i64) -> Result<
     if let Ok(selector) = literal_index(e, id, index) {
         return lower_get_literal(e, id, container, selector, base);
     }
-    let axis_keyword =
-        matches!(e.node(index), Node::Const(name) if matches!(e.resolve(*name), "all" | "only"));
+    let axis_keyword = matches!(
+        e.const_ref(index),
+        Some(ConstRef::Builtin(BuiltinId::All | BuiltinId::Only))
+    );
     if matches!(e.type_of(container), Some(Type::Array { shape, .. }) if shape.len() > 1 || axis_keyword)
     {
         return crate::indexing::lower_multi_axis(e, id, args, base);
@@ -3798,15 +3828,15 @@ fn classify_elem_set(e: &Emitter, id: NodeId, set_id: NodeId) -> Result<ElemSet,
         )
     };
     match e.node(set_id) {
-        Node::Const(sym) => match e.resolve(*sym) {
-            "reals" => Ok(ElemSet::Reals),
-            "complexes" => Ok(ElemSet::Complexes),
-            "posreals" => Ok(ElemSet::PosReals),
-            "nonnegreals" => Ok(ElemSet::NonNegReals),
-            "unitinterval" => Ok(ElemSet::UnitInterval),
-            "integers" => Ok(ElemSet::Integers),
-            "posintegers" => Ok(ElemSet::PosIntegers),
-            "nonnegintegers" => Ok(ElemSet::NonNegIntegers),
+        Node::Const(_) => match e.const_ref(set_id) {
+            Some(ConstRef::Builtin(BuiltinId::Reals)) => Ok(ElemSet::Reals),
+            Some(ConstRef::Builtin(BuiltinId::Complexes)) => Ok(ElemSet::Complexes),
+            Some(ConstRef::Builtin(BuiltinId::Posreals)) => Ok(ElemSet::PosReals),
+            Some(ConstRef::Builtin(BuiltinId::Nonnegreals)) => Ok(ElemSet::NonNegReals),
+            Some(ConstRef::Builtin(BuiltinId::Unitinterval)) => Ok(ElemSet::UnitInterval),
+            Some(ConstRef::Builtin(BuiltinId::Integers)) => Ok(ElemSet::Integers),
+            Some(ConstRef::Builtin(BuiltinId::Posintegers)) => Ok(ElemSet::PosIntegers),
+            Some(ConstRef::Builtin(BuiltinId::Nonnegintegers)) => Ok(ElemSet::NonNegIntegers),
             _ => Err(refuse()),
         },
         Node::Call(c) => match c.head {

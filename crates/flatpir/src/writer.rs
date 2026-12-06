@@ -197,7 +197,9 @@ fn render_node(module: &Module, id: NodeId) -> String {
                         pending.push(RenderStep::Text(" "));
                     }
                     match call.head {
-                        CallHead::Builtin(sym) => out.push_str(module.resolve(sym)),
+                        CallHead::Builtin(id) => out.push_str(id.name()),
+                        CallHead::Member(member) => out.push_str(member.member()),
+                        CallHead::Unresolved(sym) => out.push_str(module.resolve(sym)),
                         CallHead::User(callee) => {
                             out.push_str("%call ");
                             pending.push(RenderStep::Node(callee));
@@ -394,6 +396,8 @@ fn render_type(module: &Module, ty: &Type) -> String {
             )
         }
         Type::Record(fields) => format!("(%record {})", render_named_types(module, fields)),
+        Type::Tangent(inner) => format!("(%tangent {})", render_type(module, inner)),
+        Type::Cotangent(inner) => format!("(%cotangent {})", render_type(module, inner)),
         Type::Tuple(elems) => format!(
             "(%tuple {})",
             elems

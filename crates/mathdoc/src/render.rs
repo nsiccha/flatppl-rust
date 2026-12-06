@@ -193,7 +193,7 @@ pub fn attach_inference_diagnostics(
 }
 
 /// Parse modules reached through `load_module`, leaving bundled data opaque.
-fn resolve_bundle(
+pub fn resolve_bundle(
     root: &Module,
     root_path: &str,
     bundle: &HashMap<String, String>,

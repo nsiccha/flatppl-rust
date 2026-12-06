@@ -2,6 +2,42 @@ use flatppl_host::{Context, EmitOptions};
 use serde_json::json;
 
 #[test]
+fn transformed_density_runs_model_checks_inside_its_chart() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut context = Context::default();
+    let query = context.parse(
+        "s = standard_module(\"special-functions\", \"0.1\")\n\
+         x = elementof(posreals)\ninputs = x\noutputs = log(s.gammaincc(1.0, x - 2.0))",
+        None,
+        None,
+    )?;
+    let options = EmitOptions::default();
+    let raw = query.compile(&options)?;
+    let free = context
+        .transform(&query, true)?
+        .unconstrained
+        .compile(&options)?;
+    let codes = raw.runtime_status.unwrap().codes;
+    assert!(codes.contains(&12));
+    assert_eq!(free.runtime_status.unwrap().codes, codes);
+    // Both the floating-point score and its integer status use the chart
+    // predicate, so an out-of-chart proposal cannot report a model error.
+    let returned = free
+        .stablehlo
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("return "))
+        .unwrap();
+    let (operands, _) = returned.split_once(" :").unwrap();
+    for operand in operands.split(", ") {
+        assert!(
+            free.stablehlo
+                .contains(&format!("{operand} = stablehlo.select"))
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn coordinate_queries_retain_imports_and_change_only_free_dimensions()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut context = Context::default();

@@ -2,15 +2,17 @@
 //! explicit singleton arguments, so nested reifications do not capture them.
 
 use super::*;
+use crate::density::builtin_op;
+use flatppl_core::BuiltinId;
+use flatppl_core::ConstRef;
 use flatppl_core::Idx;
+use flatppl_core::graph;
 
-pub(crate) fn query_head(m: &Module, id: NodeId) -> Option<Symbol> {
-    let call = expect_builtin_call(m, id, "broadcast")?;
+pub(crate) fn query_head(m: &Module, id: NodeId) -> Option<BuiltinId> {
+    let call = graph::expect_call(m, id, BuiltinId::Broadcast)?;
     let (head, _) = resolve_ref_chain(m, *call.args.first()?);
-    match m.node(head) {
-        Node::Const(head) if matches!(m.resolve(*head), "logdensityof" | "densityof") => {
-            Some(*head)
-        }
+    match m.const_ref(head) {
+        Some(ConstRef::Builtin(op @ (BuiltinId::Logdensityof | BuiltinId::Densityof))) => Some(op),
         _ => None,
     }
 }
@@ -19,13 +21,13 @@ pub(crate) fn query_head(m: &Module, id: NodeId) -> Option<Symbol> {
 /// the scalar query so the ordinary density rules eliminate it before emission.
 pub(crate) fn lower_query(m: &mut Module, id: NodeId) -> Option<NodeId> {
     let op = query_head(m, id)?;
-    lower_held_measure(m, id, op)
+    lower_held_measure(m, id, CallHead::Builtin(op))
 }
 
 /// `broadcast(op, M, values)` with measure `M` held constant: a per-cell function
 /// of `op(M, point)`, mapped over `values`.
-pub(crate) fn lower_held_measure(m: &mut Module, id: NodeId, op: Symbol) -> Option<NodeId> {
-    let call = expect_builtin_call(m, id, "broadcast")?;
+pub(crate) fn lower_held_measure(m: &mut Module, id: NodeId, op: CallHead) -> Option<NodeId> {
+    let call = graph::expect_call(m, id, BuiltinId::Broadcast)?;
     let [_, measure, values] = *call.args else {
         return None;
     };
@@ -41,7 +43,7 @@ pub(crate) fn lower_held_measure(m: &mut Module, id: NodeId, op: Symbol) -> Opti
     };
     if rank == 0 {
         return Some(m.alloc(Node::Call(Call {
-            head: CallHead::Builtin(op),
+            head: op,
             args: vec![measure, values].into(),
             named: vec![].into(),
             inputs: None,
@@ -49,7 +51,7 @@ pub(crate) fn lower_held_measure(m: &mut Module, id: NodeId, op: Symbol) -> Opti
     }
     let (label, reference, point) = placeholder(m, cell);
     let query = m.alloc(Node::Call(Call {
-        head: CallHead::Builtin(op),
+        head: op,
         args: vec![measure, point].into(),
         named: vec![].into(),
         inputs: None,
@@ -72,7 +74,7 @@ enum Capture {
 
 /// Find the root reference of a literal record or tuple projection path.
 fn capture_projection(m: &Module, id: NodeId) -> Option<Ref> {
-    let call = expect_builtin_call(m, id, "get")?;
+    let call = graph::expect_call(m, id, BuiltinId::Get)?;
     let [source, field] = *call.args else {
         return None;
     };
@@ -146,7 +148,7 @@ fn captures(
                     result.push((capture, id));
                 }
             }
-            Node::Call(c) if c.inputs.is_some() => {}
+            Node::Call(c) if c.is_reification() => {}
             node => node.for_each_child(|child| stack.push(child)),
         }
     }
@@ -259,7 +261,7 @@ fn specialize_sequences(m: &mut Module, callable_only: bool) -> bool {
                     pending.push(m.binding(binding).rhs);
                 }
             }
-            if !matches!(m.node(id), Node::Call(call) if call.inputs.is_some()) {
+            if !matches!(m.node(id), Node::Call(call) if call.is_reification()) {
                 pending.extend(m.node(id).children());
             }
         }
@@ -378,7 +380,7 @@ fn specialize_sequences(m: &mut Module, callable_only: bool) -> bool {
                     point
                 } else {
                     let index = m.alloc(Node::Lit(Scalar::Int((i + 1) as i64)));
-                    let value = build_call(m, "get", &[point, index]);
+                    let value = graph::call(m, BuiltinId::Get, &[point, index]);
                     m.set_type(value, types[i].clone());
                     value
                 };
@@ -388,7 +390,7 @@ fn specialize_sequences(m: &mut Module, callable_only: bool) -> bool {
             args.push(if values.len() == 1 {
                 values[0]
             } else {
-                build_call(m, "tuple", &values)
+                graph::call(m, BuiltinId::Tuple, &values)
             });
         }
         let body = crate::driver::map_tree(m, body, &mut |m, id| {
@@ -401,9 +403,9 @@ fn specialize_sequences(m: &mut Module, callable_only: bool) -> bool {
                     };
                     matches.then_some(*value)
                 })
-                .or_else(|| matches!(m.node(id), Node::Call(c) if c.inputs.is_some()).then_some(id))
+                .or_else(|| matches!(m.node(id), Node::Call(c) if c.is_reification()).then_some(id))
         });
-        let reify = CallHead::Builtin(m.intern("functionof"));
+        let reify = CallHead::Builtin(flatppl_core::BuiltinId::Functionof);
         args[0] = m.alloc(Node::Call(Call {
             head: reify,
             args: vec![body].into(),
@@ -442,7 +444,7 @@ fn expand_objects(
         return result;
     }
     memo.insert(id, id);
-    if matches!(m.node(id), Node::Call(c) if c.inputs.is_some()) {
+    if matches!(m.node(id), Node::Call(c) if c.is_reification()) {
         return id;
     }
     let resolved = resolve_ref_chain(m, id).0;
@@ -465,7 +467,10 @@ fn expand_objects(
     } else {
         crate::driver::rebuild_with_children(m, id, &mapped)
     };
-    let projected = if matches!(builtin_name(m, result), Some("get" | "get0")) {
+    let projected = if matches!(
+        builtin_op(m, result),
+        Some(BuiltinId::Get | BuiltinId::Get0)
+    ) {
         let promoted = crate::canon::promoted_input_names(m);
         crate::canon::project_tuple(m, result, &promoted)
             .or_else(|| crate::canon::project(m, result, &promoted))
@@ -548,7 +553,7 @@ pub(super) fn mixture_density(
     } else {
         weights
     };
-    let weighted = build_call(m, "weighted", &[weight, measure]);
+    let weighted = graph::call(m, BuiltinId::Weighted, &[weight, measure]);
     let body = lower_measure_density(m, weighted, value)?;
     let terms = if inputs.is_empty() {
         body
@@ -575,7 +580,7 @@ pub(super) fn mixture_density(
     } else {
         terms
     };
-    Ok(build_call(m, "logsumexp", &[terms]))
+    Ok(graph::call(m, BuiltinId::Logsumexp, &[terms]))
 }
 
 /// logsumexp's public input is a vector. Enumerate a tensor's coordinates
@@ -612,8 +617,8 @@ pub(crate) fn flatten_terms(m: &mut Module, terms: NodeId) -> Result<Option<Node
         .and_then(|n| i64::try_from(n).ok())
         .ok_or_else(|| refuse(terms, m, "ksuperpose broadcast shape is too large"))?;
     let count = m.alloc(Node::Lit(Scalar::Int(count)));
-    let zeros = build_call(m, "zeros", &[count]);
-    let indices = build_call(m, "indicesof0", &[zeros]);
+    let zeros = graph::call(m, BuiltinId::Zeros, &[count]);
+    let indices = graph::call(m, BuiltinId::Indicesof0, &[zeros]);
     let (label, reference, index) = placeholder(m, Type::Scalar(ScalarType::Integer));
     let coordinates = flat_coordinates(m, index, &shape);
     let tensor_type = Type::Array {
@@ -623,8 +628,8 @@ pub(crate) fn flatten_terms(m: &mut Module, terms: NodeId) -> Result<Option<Node
     let (tensor_label, tensor_ref, tensor) = placeholder(m, tensor_type);
     let mut selectors = vec![tensor];
     selectors.extend(coordinates);
-    let cell = build_call(m, "get", &selectors);
-    let singleton = build_call(m, "vector", &[terms]);
+    let cell = graph::call(m, BuiltinId::Get, &selectors);
+    let singleton = graph::call(m, BuiltinId::Vector, &[terms]);
     Ok(Some(map_body(
         m,
         cell,
@@ -641,10 +646,10 @@ pub(crate) fn flat_coordinates(m: &mut Module, index: NodeId, shape: &[u32]) -> 
     let mut coordinates = Vec::with_capacity(shape.len());
     for &dim in shape.iter().rev() {
         let divisor = m.alloc(Node::Lit(Scalar::Int(stride as i64)));
-        let quotient = build_call(m, "div", &[index, divisor]);
+        let quotient = graph::call(m, BuiltinId::Div, &[index, divisor]);
         let extent = m.alloc(Node::Lit(Scalar::Int(dim as i64)));
-        let coordinate = build_call(m, "mod", &[quotient, extent]);
-        coordinates.push(build_call(m, "add", &[coordinate, one]));
+        let coordinate = graph::call(m, BuiltinId::Mod, &[quotient, extent]);
+        coordinates.push(graph::call(m, BuiltinId::Add, &[coordinate, one]));
         stride *= u64::from(dim);
     }
     coordinates.reverse();
@@ -659,13 +664,12 @@ struct BoundCall {
 
 /// The scalar accepted by a distribution parameter, when the catalogue declares
 /// one. Aggregate parameters and set-valued supports keep their own semantics.
-fn scalar_parameter(m: &Module, ctor: Symbol, index: usize) -> Option<Type> {
+fn scalar_parameter(ctor: CatalogueId, index: usize) -> Option<Type> {
     use flatppl_infer::ParamSet::*;
-    let name = m.resolve(ctor);
-    if *flatppl_infer::distribution_param_ranks(name)?.get(index)? != 0 {
+    if *flatppl_infer::distribution_param_ranks_of(ctor)?.get(index)? != 0 {
         return None;
     }
-    let kind = match flatppl_infer::distribution_param_sets(name)?.get(index)? {
+    let kind = match flatppl_infer::distribution_param_sets_of(ctor)?.get(index)? {
         Reals | PosReals | NonNegReals | UnitInterval | Interval(..) => ScalarType::Real,
         Integers | PosIntegers | NonNegIntegers => ScalarType::Integer,
         Booleans => ScalarType::Boolean,
@@ -680,12 +684,9 @@ fn bind_call(
     positional: &[NodeId],
     named: &[(Symbol, NodeId)],
 ) -> Result<BoundCall, RefuseError> {
-    let ctor = match head {
-        CallHead::Builtin(op) => Some(op),
-        CallHead::User(node) => std_module_ctor_sym(m, node),
-    };
+    let ctor = graph::constructor_of_head(m, head);
     let names: Option<Vec<Symbol>> = match (ctor, head) {
-        (Some(op), _) => flatppl_infer::constructor_param_names(m.resolve(op))
+        (Some(ctor), _) => flatppl_infer::constructor_param_names_of(ctor)
             .map(|names| names.iter().map(|n| m.intern(n)).collect()),
         (None, CallHead::User(node)) => crate::kernel::resolve_reified(m, node)
             .map(|k| k.inputs.iter().map(|(n, _)| *n).collect()),
@@ -707,7 +708,7 @@ fn bind_call(
                 // Ordinary broadcast repeats a scalar and zips a collection.
                 let cell = ctor
                     .zip(index)
-                    .and_then(|(ctor, i)| scalar_parameter(m, ctor, i))
+                    .and_then(|(ctor, i)| scalar_parameter(ctor, i))
                     .ok_or_else(|| {
                         refuse(
                             value,
@@ -796,7 +797,8 @@ pub(crate) fn cell_input(
         Some(Type::Table { columns, .. }) => {
             // Broadcast the columns, not a table value. The density receives
             // a syntactic record so record-law lowering can resolve fields.
-            let visible = expect_builtin_call(m, resolved, "table").map(|c| c.named.to_vec());
+            let visible =
+                graph::expect_call(m, resolved, BuiltinId::Table).map(|c| c.named.to_vec());
             let mut fields = Vec::new();
             for (name, ty) in columns.iter() {
                 let (label, reference, value) = placeholder(m, ty.clone());
@@ -808,7 +810,7 @@ pub(crate) fn cell_input(
                     Some(field) => field.value,
                     None => {
                         let key = m.alloc(Node::Lit(Scalar::Str(m.resolve(*name).into())));
-                        build_call(m, "get", &[values, key])
+                        graph::call(m, BuiltinId::Get, &[values, key])
                     }
                 };
                 args.push(column);
@@ -818,7 +820,7 @@ pub(crate) fn cell_input(
                     value,
                 });
             }
-            let head = CallHead::Builtin(m.intern("record"));
+            let head = CallHead::Builtin(flatppl_core::BuiltinId::Record);
             m.alloc(Node::Call(Call {
                 head,
                 args: vec![].into(),
@@ -875,7 +877,7 @@ fn sum_density_with(
     let point = cell_input(m, values, &mut inputs, &mut args)?;
     let body = lower_measure_density(m, measure, point)?;
     let mapped = map_body(m, body, inputs, args, rank);
-    Ok(build_call(m, "sum", &[mapped]))
+    Ok(graph::call(m, BuiltinId::Sum, &[mapped]))
 }
 
 /// Map a scalar body, keeping captured arrays outside its cell axes.
@@ -888,7 +890,7 @@ pub(crate) fn map_body(
 ) -> NodeId {
     let (function, mut args) = closed_function(m, body, inputs, args, Lift::Cells(rank));
     args.insert(0, function);
-    build_call(m, "broadcast", &args)
+    graph::call(m, BuiltinId::Broadcast, &args)
 }
 
 /// How [`closed_function`] passes a captured value into the function.
@@ -948,11 +950,11 @@ pub(crate) fn closed_function(
         let (label, local, replacement) = placeholder(m, ty);
         inputs.push((label, local));
         replacements.push((capture, replacement));
-        let mut singleton = build_call(m, "vector", &[actual]);
+        let mut singleton = graph::call(m, BuiltinId::Vector, &[actual]);
         if rank > 1 {
             let leading = m.alloc(Node::Lit(Scalar::Int((rank - 1) as i64)));
             let trailing = m.alloc(Node::Lit(Scalar::Int(0)));
-            singleton = build_call(m, "addaxes", &[singleton, leading, trailing]);
+            singleton = graph::call(m, BuiltinId::Addaxes, &[singleton, leading, trailing]);
         }
         args.push(singleton);
     }
@@ -970,7 +972,7 @@ pub(crate) fn closed_function(
         let mut actuals = Vec::with_capacity(parameters.len());
         for (&name, (capture, ty, actual)) in names.iter().zip(parameters) {
             let key = m.alloc(Node::Lit(Scalar::Str(m.resolve(name).into())));
-            let field = build_call(m, "get", &[record, key]);
+            let field = graph::call(m, BuiltinId::Get, &[record, key]);
             m.set_type(field, ty);
             replacements.push((capture, field));
             actuals.push((name, actual));
@@ -987,9 +989,9 @@ pub(crate) fn closed_function(
                 };
                 matches.then_some(*value)
             })
-            .or_else(|| matches!(m.node(id), Node::Call(c) if c.inputs.is_some()).then_some(id))
+            .or_else(|| matches!(m.node(id), Node::Call(c) if c.is_reification()).then_some(id))
     });
-    let head = CallHead::Builtin(m.intern("functionof"));
+    let head = CallHead::Builtin(flatppl_core::BuiltinId::Functionof);
     let function = m.alloc(Node::Call(Call {
         head,
         args: vec![body].into(),

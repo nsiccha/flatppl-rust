@@ -1,6 +1,7 @@
 //! Column-wise tangents and cotangents of fixed-row real tables.
 
-use flatppl_core::graph::build_call;
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
 use flatppl_core::{Dim, NodeId, Symbol, Type};
 
 use crate::{Emitter, record, tensor};
@@ -42,12 +43,12 @@ pub(super) fn seed_set(emitter: &mut Emitter, primal: NodeId, ty: &Type) -> Opti
     };
     let m = &mut emitter.module;
     let index = tensor::int(m, 1);
-    let row = build_call(m, "get", &[primal, index]);
+    let row = graph::call(m, BuiltinId::Get, &[primal, index]);
     let row_set = record::seed_set(emitter, row, columns)?;
     let nrows = tensor::int(&mut emitter.module, i64::from(*nrows));
-    Some(build_call(
+    Some(graph::call(
         &mut emitter.module,
-        "cartpow",
+        BuiltinId::Cartpow,
         &[row_set, nrows],
     ))
 }
@@ -63,7 +64,15 @@ pub(super) fn scatter(
     let (&selector, rest) = selectors.split_first()?;
     let columns = columns(ty)?;
     if record::selected_field(&emitter.module, &columns, selector).is_some() {
-        return record::scatter(emitter, bar, primal, &columns, selectors, base, "table");
+        return record::scatter(
+            emitter,
+            bar,
+            primal,
+            &columns,
+            selectors,
+            base,
+            BuiltinId::Table,
+        );
     }
     if tensor::index_axes(&emitter.module, selector) != Some(0) {
         return None;
@@ -74,9 +83,13 @@ pub(super) fn scatter(
     let row_bar = if rest.is_empty() {
         bar
     } else {
-        let op = if base == 0 { "get0" } else { "get" };
-        let row = build_call(&mut emitter.module, op, &[primal, selector]);
-        record::scatter(emitter, bar, row, cells, rest, base, "record")?
+        let op = if base == 0 {
+            BuiltinId::Get0
+        } else {
+            BuiltinId::Get
+        };
+        let row = graph::call(&mut emitter.module, op, &[primal, selector]);
+        record::scatter(emitter, bar, row, cells, rest, base, BuiltinId::Record)?
     };
     let adjoints = record::active_fields(&columns)
         .map(|&(name, ref ty)| {
@@ -88,5 +101,9 @@ pub(super) fn scatter(
             ))
         })
         .collect::<Option<Vec<_>>>()?;
-    Some(record::build_named(&mut emitter.module, "table", &adjoints))
+    Some(record::build_named(
+        &mut emitter.module,
+        BuiltinId::Table,
+        &adjoints,
+    ))
 }

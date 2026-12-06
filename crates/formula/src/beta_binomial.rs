@@ -1,6 +1,6 @@
 use crate::{emit::broadcast, family::Observation};
 use flatppl_convert::Builder;
-use flatppl_core::{Call, CallHead, Node, NodeId, Ref, RefNs, graph::special_functions_alias};
+use flatppl_core::{Call, CallHead, Node, NodeId, graph::special_functions_alias};
 
 pub(crate) fn draw(b: &mut Builder<'_>, observation: Observation<'_>, rows: &str) -> NodeId {
     let trials = observation.trials.expect("validated trial count");
@@ -59,11 +59,13 @@ pub(crate) fn log_mass(b: &mut Builder<'_>, observation: Observation<'_>, count:
     // Combine factorials with the rising factors before taking logs.
     // This avoids subtracting two log-beta values on the scale of phi.
     let alias = special_functions_alias(b.m);
-    let name = b.sym("logbeta");
-    let logbeta = b.m.alloc(Node::Ref(Ref {
-        ns: RefNs::Module(alias),
-        name,
-    }));
+    let logbeta = flatppl_core::graph::member_ref(
+        b.m,
+        alias,
+        flatppl_core::MemberId::SpecialFunctions(
+            flatppl_core::member::members::SpecialFunctions::Logbeta,
+        ),
+    );
     let total = log_factorial_ratio(b, logbeta, phi, trials);
     let successes = log_factorial_ratio(b, logbeta, alpha, count);
     let failures = log_factorial_ratio(b, logbeta, beta, failures);

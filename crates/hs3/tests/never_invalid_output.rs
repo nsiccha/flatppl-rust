@@ -39,7 +39,7 @@ fn assert_err_hs3(json: &str, needles: &[&str]) {
 #[test]
 fn a_name_with_a_space_errs() {
     assert_err_hs3(
-        r#"{"distributions":[{"type":"gaussian_dist","name":"bad name",
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"type":"gaussian_dist","name":"bad name",
                              "x":"x","mean":"mu","sigma":"s"}]}"#,
         &["bad name", "` `", "§05"],
     );
@@ -49,7 +49,7 @@ fn a_name_with_a_space_errs() {
 #[test]
 fn a_name_starting_with_a_digit_errs() {
     assert_err_hs3(
-        r#"{"distributions":[{"type":"gaussian_dist","name":"2mass",
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"type":"gaussian_dist","name":"2mass",
                              "x":"x","mean":"mu","sigma":"s"}]}"#,
         &["`2mass`", "does not start with a letter"],
     );
@@ -59,7 +59,7 @@ fn a_name_starting_with_a_digit_errs() {
 #[test]
 fn a_reserved_word_name_errs() {
     assert_err_hs3(
-        r#"{"distributions":[{"type":"gaussian_dist","name":"in",
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"type":"gaussian_dist","name":"in",
                              "x":"x","mean":"mu","sigma":"s"}]}"#,
         &["`in`", "reserved word"],
     );
@@ -70,7 +70,7 @@ fn a_reserved_word_name_errs() {
 #[test]
 fn a_determinization_signature_name_errs() {
     assert_err_hs3(
-        r#"{"distributions":[{"type":"gaussian_dist","name":"inputs",
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"type":"gaussian_dist","name":"inputs",
                              "x":"x","mean":"mu","sigma":"s"}]}"#,
         &["`inputs`", "determinization signature"],
     );
@@ -81,7 +81,7 @@ fn a_determinization_signature_name_errs() {
 #[test]
 fn an_invalid_free_parameter_name_errs() {
     assert_err_hs3(
-        r#"{"distributions":[{"type":"gaussian_dist","name":"g",
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"type":"gaussian_dist","name":"g",
                              "x":"x","mean":"bad mu","sigma":"s"}]}"#,
         &["free parameter", "bad mu"],
     );
@@ -99,7 +99,7 @@ fn an_invalid_free_parameter_name_errs() {
 #[test]
 fn a_nan_bin_edge_errs() {
     assert_err_hs3(
-        r#"{"distributions":[
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[
              {"name":"bshape","type":"gaussian_dist","mean":"bmu","sigma":"bsig","x":"bx"},
              {"name":"proc","type":"bincounts_extended_dist","rate":"n","distribution":"bshape",
               "axes":[{"edges":[0.0,"NaN",2.0]}]}]}"#,
@@ -113,7 +113,7 @@ fn a_nan_bin_edge_errs() {
 #[test]
 fn an_infinite_bin_edge_errs() {
     assert_err_hs3(
-        r#"{"distributions":[
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[
              {"name":"bshape","type":"gaussian_dist","mean":"bmu","sigma":"bsig","x":"bx"},
              {"name":"proc","type":"bincounts_extended_dist","rate":"n","distribution":"bshape",
               "axes":[{"edges":[0.0,1.0,"inf"]}]}]}"#,
@@ -126,7 +126,7 @@ fn an_infinite_bin_edge_errs() {
 #[test]
 fn zero_bins_errs() {
     assert_err_hs3(
-        r#"{"distributions":[
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[
              {"name":"bshape","type":"gaussian_dist","mean":"bmu","sigma":"bsig","x":"bx"},
              {"name":"proc","type":"bincounts_extended_dist","rate":"n","distribution":"bshape",
               "axes":[{"nbins":0,"min":0.0,"max":2.0}]}]}"#,
@@ -138,7 +138,7 @@ fn zero_bins_errs() {
 #[test]
 fn a_nan_scalar_field_errs() {
     assert_err_hs3(
-        r#"{"distributions":[{"type":"gaussian_dist","name":"g",
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"type":"gaussian_dist","name":"g",
                              "x":"x","mean":"NaN","sigma":"s"}]}"#,
         &["`NaN`", "no NaN literal"],
     );
@@ -154,7 +154,7 @@ fn a_nan_scalar_field_errs() {
 #[test]
 fn a_distribution_and_a_parameter_point_sharing_a_name_errs() {
     assert_err_hs3(
-        r#"{"distributions":[{"name":"g","type":"gaussian_dist","mean":"m","sigma":"s","x":"x"}],
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"name":"g","type":"gaussian_dist","mean":"m","sigma":"s","x":"x"}],
             "parameter_points":[{"name":"g","entries":[{"name":"m","value":1.0}]}]}"#,
         &["duplicate binding name `g`"],
     );
@@ -164,7 +164,7 @@ fn a_distribution_and_a_parameter_point_sharing_a_name_errs() {
 #[test]
 fn a_dataset_and_a_domain_sharing_a_name_errs() {
     assert_err_hs3(
-        r#"{"data":[{"name":"d","type":"unbinned",
+        r#"{"metadata":{"hs3_version":"0.2"},"data":[{"name":"d","type":"unbinned",
                      "axes":[{"name":"x","min":-5,"max":5}],"entries":[[0.5]]}],
             "domains":[{"name":"d","type":"product_domain",
                         "axes":[{"name":"x","min":-5,"max":5}]}]}"#,
@@ -177,7 +177,7 @@ fn a_dataset_and_a_domain_sharing_a_name_errs() {
 #[test]
 fn a_dataset_colliding_with_a_generated_domain_name_errs() {
     assert_err_hs3(
-        r#"{"data":[{"name":"d","type":"unbinned",
+        r#"{"metadata":{"hs3_version":"0.2"},"data":[{"name":"d","type":"unbinned",
                      "axes":[{"name":"x","min":-5,"max":5}],"entries":[[0.5]]}],
             "domains":[{"name":"d_domain","type":"product_domain",
                         "axes":[{"name":"x","min":-5,"max":5}]}]}"#,
@@ -195,7 +195,7 @@ fn a_dataset_colliding_with_a_generated_domain_name_errs() {
 #[test]
 fn a_non_name_product_factor_errs() {
     assert_err_hs3(
-        r#"{"distributions":[
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[
              {"name":"a","type":"gaussian_dist","mean":"m","sigma":"s","x":"x"},
              {"name":"b","type":"gaussian_dist","mean":"m2","sigma":"s2","x":"y"},
              {"name":"p","type":"product_dist","factors":["a",7,"b"]}]}"#,
@@ -207,7 +207,7 @@ fn a_non_name_product_factor_errs() {
 #[test]
 fn a_non_name_mixture_summand_errs() {
     assert_err_hs3(
-        r#"{"distributions":[
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[
              {"name":"a","type":"gaussian_dist","mean":"m","sigma":"s","x":"x"},
              {"name":"b","type":"gaussian_dist","mean":"m2","sigma":"s2","x":"x"},
              {"name":"mx","type":"mixture_dist","summands":["a",null,"b"],
@@ -220,7 +220,7 @@ fn a_non_name_mixture_summand_errs() {
 /// names, so the name-array check must NOT fire on it.
 #[test]
 fn mixture_coefficients_may_mix_numbers_and_names() {
-    let json = r#"{"distributions":[
+    let json = r#"{"metadata":{"hs3_version":"0.2"},"distributions":[
          {"name":"a","type":"gaussian_dist","mean":"m","sigma":"s","x":"x"},
          {"name":"b","type":"gaussian_dist","mean":"m2","sigma":"s2","x":"x"},
          {"name":"mx","type":"mixture_dist","summands":["a","b"],
@@ -239,7 +239,7 @@ fn mixture_coefficients_may_mix_numbers_and_names() {
 #[test]
 fn a_misspelled_top_level_block_errs() {
     assert_err_hs3(
-        r#"{"distrubutions":[{"type":"gaussian_dist","name":"g",
+        r#"{"metadata":{"hs3_version":"0.2"},"distrubutions":[{"type":"gaussian_dist","name":"g",
                               "x":"x","mean":"mu","sigma":"s"}],
             "domains":[{"type":"product_domain","name":"default_domain",
                         "axes":[{"name":"x","min":-5,"max":5}]}]}"#,
@@ -271,7 +271,7 @@ fn a_misspelled_pyhf_key_errs() {
        "observations":[{"name":"ch","data":[10.0]}],
        "measurments":[{"name":"m","config":{"poi":"mu","parameters":[]}}],
        "version":"1.0.0"}"#;
-    let msg = match flatppl_hs3::read_pyhf(json) {
+    let msg = match flatppl_pyhf::read_pyhf(json) {
         Ok(_) => panic!("expected Err, got Ok"),
         Err(e) => e.to_string(),
     };

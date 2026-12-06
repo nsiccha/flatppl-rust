@@ -34,7 +34,7 @@ pub use flatppl_determinizer::{
     ReductionOutcome,
 };
 pub use flatppl_formula;
-pub use flatppl_hs3::{Auxiliary, Observations, PyhfOptions};
+pub use flatppl_pyhf::{Auxiliary, Observations, PyhfOptions};
 pub use flatppl_stablehlo::{
     BatchSpec, Dtype, EmitOptions, IntegrationOptions, RulePolicy, RuleSelector, Target,
 };

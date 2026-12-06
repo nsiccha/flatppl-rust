@@ -1,0 +1,11 @@
+# emit: target=outputs
+flatppl_compat = "0.1"
+x_open = elementof(reals)
+x_closed = elementof(reals)
+inputs = (x_open, x_closed)
+outputs = logdensityof(truncate(Normal(0, 1), posreals), x_open) +
+    logdensityof(normalize(truncate(Normal(0, 1), posreals)), x_open) +
+    logdensityof(truncate(Normal(0, 1), interval(0, inf)), x_closed) +
+    logdensityof(normalize(truncate(Normal(0, 1), interval(0, inf))), x_closed) +
+    logdensityof(normalize(truncate(Poisson(2), posreals)), 1) +
+    logdensityof(normalize(truncate(Poisson(2), interval(0, inf))), 0)

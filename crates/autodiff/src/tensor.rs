@@ -1,7 +1,9 @@
 //! Shape changes used by tensor pullbacks.
 
-use flatppl_core::graph::{build_call, fold_add};
+use flatppl_core::graph;
+use flatppl_core::graph::fold_add;
 use flatppl_core::{Axis, Dim, Module, Node, NodeId, Scalar, ScalarType, Type};
+use flatppl_core::{BuiltinId, ConstRef};
 
 use crate::{Emitter, Error, REAL, Step, callbacks, real};
 
@@ -71,17 +73,17 @@ pub(super) fn add_typed(emitter: &mut Emitter, ty: &Type, terms: &[NodeId]) -> N
         return terms[0];
     }
     if let Type::Record(fields) = ty {
-        crate::record::add(emitter, fields, terms, "record")
+        crate::record::add(emitter, fields, terms, BuiltinId::Record)
     } else if let Some(columns) = crate::table::columns(ty) {
-        crate::record::add(emitter, &columns, terms, "table")
+        crate::record::add(emitter, &columns, terms, BuiltinId::Table)
     } else if let Type::Tuple(items) = ty {
         crate::tuple::add(emitter, items, terms)
     } else if let Some((count, _)) = nested_vector_type(ty) {
-        let m = &mut emitter.module;
         let matrices: Vec<_> = terms
             .iter()
-            .map(|&term| build_call(m, "rowstack", &[term]))
+            .map(|&term| restack(emitter, term, false))
             .collect();
+        let m = &mut emitter.module;
         let matrix = fold_add(m, &matrices);
         callbacks::pack_rows(m, matrix, count)
     } else if array_of_arrays(ty).is_some() {
@@ -95,10 +97,114 @@ pub(super) fn add_typed(emitter: &mut Emitter, ty: &Type, terms: &[NodeId]) -> N
         let args: Vec<_> = std::iter::once(function)
             .chain(terms.iter().copied())
             .collect();
-        build_call(m, "broadcast", &args)
+        graph::call(m, BuiltinId::Broadcast, &args)
     } else {
         fold_add(&mut emitter.module, terms)
     }
+}
+
+/// Erase structured derivative arithmetic into arithmetic on its real leaves.
+pub(super) fn lower_tangent_arithmetic(module: &mut Module, node: NodeId) -> Option<NodeId> {
+    let (Type::Tangent(components) | Type::Cotangent(components)) = module.type_of(node)? else {
+        return None;
+    };
+    let components = components.clone();
+    let Node::Call(call) = module.node(node) else {
+        return None;
+    };
+    let op = call.head.builtin()?;
+    if !matches!(
+        op,
+        BuiltinId::Add | BuiltinId::Sub | BuiltinId::Neg | BuiltinId::Mul
+    ) {
+        return None;
+    }
+    let args = call.args.to_vec();
+    let scalar = (op == BuiltinId::Mul)
+        .then(|| {
+            args.iter()
+                .position(|&arg| module.type_of(arg) == Some(&REAL))
+        })
+        .flatten();
+    Some(component_arithmetic(module, &components, op, &args, scalar))
+}
+
+fn component_arithmetic(
+    module: &mut Module,
+    ty: &Type,
+    op: BuiltinId,
+    args: &[NodeId],
+    scalar: Option<usize>,
+) -> NodeId {
+    if let Some((_, cell)) = array_of_arrays(ty) {
+        let mut entries = Vec::new();
+        let mut operands = Vec::new();
+        let children = args
+            .iter()
+            .enumerate()
+            .map(|(slot, &arg)| {
+                if Some(slot) == scalar {
+                    arg
+                } else {
+                    operands.push(arg);
+                    callbacks::callback_input(module, &format!("term_{slot}"), &mut entries)
+                }
+            })
+            .collect::<Vec<_>>();
+        let body = component_arithmetic(module, cell, op, &children, scalar);
+        let function = callbacks::reify(module, body, entries);
+        let args = std::iter::once(function)
+            .chain(operands)
+            .collect::<Vec<_>>();
+        return graph::call(module, BuiltinId::Broadcast, &args);
+    }
+    if let Type::Tuple(items) = ty {
+        let values = items
+            .iter()
+            .enumerate()
+            .map(|(index, ty)| {
+                let children = args
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, &arg)| {
+                        if Some(slot) == scalar {
+                            arg
+                        } else {
+                            crate::tuple::project(module, arg, index)
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                component_arithmetic(module, ty, op, &children, scalar)
+            })
+            .collect::<Vec<_>>();
+        return graph::call(module, BuiltinId::Tuple, &values);
+    }
+    let (fields, head) = match ty {
+        Type::Record(fields) => (fields.to_vec(), BuiltinId::Record),
+        Type::Table { .. } => (crate::table::columns(ty).unwrap(), BuiltinId::Table),
+        _ => return graph::call(module, op, args),
+    };
+    let fields = fields
+        .iter()
+        .map(|(name, ty)| {
+            let children = args
+                .iter()
+                .enumerate()
+                .map(|(slot, &arg)| {
+                    if Some(slot) == scalar {
+                        arg
+                    } else {
+                        crate::record::project(module, arg, *name)
+                    }
+                })
+                .collect::<Vec<_>>();
+            (
+                *name,
+                component_arithmetic(module, ty, op, &children, scalar),
+            )
+        })
+        .collect::<Vec<_>>();
+    crate::record::build_named(module, head, &fields)
 }
 
 pub(super) fn numeric_shape(module: &Module, node: NodeId) -> Option<&[Dim]> {
@@ -131,19 +237,6 @@ pub(super) fn boolean_shape(module: &Module, node: NodeId) -> bool {
     }
 }
 
-pub(super) fn zero_when_masked(
-    module: &mut Module,
-    bar: NodeId,
-    contribution: NodeId,
-    pointwise: bool,
-) -> NodeId {
-    // Select the result so an inactive lane cannot turn 0 * NaN into NaN.
-    let zero = real(module, 0.0);
-    let call = if pointwise { broadcast } else { build_call };
-    let inactive = call(module, "iszero", &[bar]);
-    call(module, "ifelse", &[inactive, zero, contribution])
-}
-
 /// Read the shaped cotangent in the original flat traversal order.
 pub(super) fn array_pullback(
     emitter: &mut Emitter,
@@ -168,7 +261,7 @@ pub(super) fn array_pullback(
     let mut stride = 1_i64;
     for position in (0..dimensions.len()).rev() {
         let position = int(m, position as i64);
-        let index = build_call(m, "get0", &[order, position]);
+        let index = graph::call(m, BuiltinId::Get0, &[order, position]);
         let axis = flatppl_infer::fixed_int_value(m, index)?.checked_sub(1)?;
         let axis = usize::try_from(axis).ok()?;
         let axis_stride = strides.get_mut(axis)?;
@@ -186,8 +279,8 @@ pub(super) fn array_pullback(
     }
 
     let length = int(m, i64::from(length));
-    let shape = build_call(m, "zeros", &[length]);
-    let positions = build_call(m, "indicesof0", &[shape]);
+    let shape = graph::call(m, BuiltinId::Zeros, &[length]);
+    let positions = graph::call(m, BuiltinId::Indicesof0, &[shape]);
     let mut formals = Vec::new();
     let position = callbacks::callback_input(m, "position", &mut formals);
     let tensor = callbacks::callback_input(m, "cotangent", &mut formals);
@@ -195,29 +288,85 @@ pub(super) fn array_pullback(
     for (dimension, stride) in dimensions.into_iter().zip(strides) {
         let stride = int(m, stride);
         let dimension = int(m, dimension);
-        let index = build_call(m, "div", &[position, stride]);
-        selectors.push(build_call(m, "mod", &[index, dimension]));
+        let index = graph::call(m, BuiltinId::Div, &[position, stride]);
+        selectors.push(graph::call(m, BuiltinId::Mod, &[index, dimension]));
     }
-    let cell = build_call(m, "get0", &selectors);
+    let cell = graph::call(m, BuiltinId::Get0, &selectors);
     let pick = callbacks::reify(m, cell, formals);
     // A singleton collection supplies the same tensor to every index.
-    let held = build_call(m, "vector", &[bar]);
-    Some(build_call(m, "broadcast", &[pick, positions, held]))
+    let held = graph::call(m, BuiltinId::Vector, &[bar]);
+    Some(graph::call(
+        m,
+        BuiltinId::Broadcast,
+        &[pick, positions, held],
+    ))
 }
 
 pub(super) fn int(module: &mut Module, value: i64) -> NodeId {
     module.alloc(Node::Lit(Scalar::Int(value)))
 }
 
-fn constant(module: &mut Module, name: &str) -> NodeId {
-    let name = module.intern(name);
+fn constant(module: &mut Module, op: BuiltinId) -> NodeId {
+    let name = module.intern(op.name());
     module.alloc(Node::Const(name))
 }
 
-pub(super) fn broadcast(module: &mut Module, op: &str, args: &[NodeId]) -> NodeId {
+pub(super) fn broadcast(module: &mut Module, op: BuiltinId, args: &[NodeId]) -> NodeId {
+    if let (BuiltinId::Mul, [left, right]) = (op, args) {
+        for (&unit, &value) in [(left, right), (right, left)] {
+            let (resolved, _) = graph::resolve_ref(module, value);
+            if let Some(shape) = real_shape(module, resolved)
+                && multiplicative_unit(module, unit, shape)
+            {
+                return value;
+            }
+        }
+    }
     let head = constant(module, op);
     let args: Vec<_> = std::iter::once(head).chain(args.iter().copied()).collect();
-    build_call(module, "broadcast", &args)
+    graph::call(module, BuiltinId::Broadcast, &args)
+}
+
+fn multiplicative_unit(module: &Module, unit: NodeId, shape: &[Dim]) -> bool {
+    // A reference may be a promoted host input, regardless of its original RHS.
+    let one = |node| {
+        matches!(
+            module.node(node),
+            Node::Lit(Scalar::Real(1.0) | Scalar::Int(1))
+        )
+    };
+    if one(unit) {
+        return true;
+    }
+    if shape.is_empty() {
+        return false;
+    }
+    let Some(fill) = graph::expect_call(module, unit, BuiltinId::Fill) else {
+        return false;
+    };
+    let [value, size] = *fill.args else {
+        return false;
+    };
+    if !one(value) || !fill.named.is_empty() || fill.inputs.is_some() {
+        return false;
+    }
+    let dimension = |node, dim: Dim| {
+        matches!((module.node(node), dim),
+        (Node::Lit(Scalar::Int(n)), Dim::Static(size)) if *n == i64::from(size))
+    };
+    if let [dim] = shape
+        && dimension(size, *dim)
+    {
+        return true;
+    }
+    graph::expect_call(module, size, BuiltinId::Vector).is_some_and(|sizes| {
+        sizes.args.len() == shape.len()
+            && sizes
+                .args
+                .iter()
+                .zip(shape)
+                .all(|(&node, &dim)| dimension(node, dim))
+    })
 }
 
 pub(super) fn fill_like(emitter: &mut Emitter, value: NodeId, primal: NodeId) -> Option<NodeId> {
@@ -232,10 +381,10 @@ pub(super) fn fill_typed(
     ty: &Type,
 ) -> Option<NodeId> {
     if let Type::Record(fields) = ty {
-        return crate::record::fill(emitter, value, primal, fields, "record");
+        return crate::record::fill(emitter, value, primal, fields, BuiltinId::Record);
     }
     if let Some(columns) = crate::table::columns(ty) {
-        return crate::record::fill(emitter, value, primal, &columns, "table");
+        return crate::record::fill(emitter, value, primal, &columns, BuiltinId::Table);
     }
     if let Type::Tuple(items) = ty {
         return crate::tuple::fill(emitter, value, primal, items, None);
@@ -243,22 +392,30 @@ pub(super) fn fill_typed(
     if let Some((rows, cols)) = nested_vector_type(ty) {
         let m = &mut emitter.module;
         let cols = int(m, i64::from(cols));
-        let row = build_call(m, "fill", &[value, cols]);
+        let row = graph::call(m, BuiltinId::Fill, &[value, cols]);
         let rows = int(m, i64::from(rows));
-        return Some(build_call(m, "fill", &[row, rows]));
+        return Some(graph::call(m, BuiltinId::Fill, &[row, rows]));
     }
     if let Some((outer, cell_type)) = array_of_arrays(ty) {
         let size = shape_arg(emitter, primal, outer)?;
         let cell = first_cell(&mut emitter.module, primal, outer.len());
         let value = fill_typed(emitter, value, cell, cell_type)?;
-        return Some(build_call(&mut emitter.module, "fill", &[value, size]));
+        return Some(graph::call(
+            &mut emitter.module,
+            BuiltinId::Fill,
+            &[value, size],
+        ));
     }
     let shape = real_shape_of(ty)?;
     if shape.is_empty() {
         return Some(value);
     }
     let size = shape_arg(emitter, primal, shape)?;
-    Some(build_call(&mut emitter.module, "fill", &[value, size]))
+    Some(graph::call(
+        &mut emitter.module,
+        BuiltinId::Fill,
+        &[value, size],
+    ))
 }
 
 pub(super) fn seed(emitter: &mut Emitter, name: &str, primal: NodeId) -> Result<NodeId, Error> {
@@ -275,8 +432,14 @@ pub(super) fn seed(emitter: &mut Emitter, name: &str, primal: NodeId) -> Result<
         let input = crate::tuple::fill(emitter, zero, primal, items, None).ok_or_else(fail)?;
         return Ok(emitter.define(name, input));
     }
-    let set = seed_set(emitter, primal, &ty).ok_or_else(fail)?;
-    let input = build_call(&mut emitter.module, "elementof", &[set]);
+    let input = if let Some(set) = seed_set(emitter, primal, &ty) {
+        graph::call(&mut emitter.module, BuiltinId::Elementof, &[set])
+    } else {
+        // A tuple nested inside a record has no valueset either. Its fixed
+        // component value is promoted by the same query ABI as a whole tuple.
+        let zero = real(&mut emitter.module, 0.0);
+        fill_typed(emitter, zero, primal, &ty).ok_or_else(fail)?
+    };
     Ok(emitter.define(name, input))
 }
 
@@ -287,20 +450,20 @@ pub(super) fn seed_set(emitter: &mut Emitter, primal: NodeId, ty: &Type) -> Opti
     if matches!(ty, Type::Table { .. }) {
         return crate::table::seed_set(emitter, primal, ty);
     }
-    let reals = constant(&mut emitter.module, "reals");
+    let reals = constant(&mut emitter.module, BuiltinId::Reals);
     if let Some((rows, cols)) = nested_vector_type(ty) {
         let m = &mut emitter.module;
         let cols = int(m, i64::from(cols));
-        let row_set = build_call(m, "cartpow", &[reals, cols]);
+        let row_set = graph::call(m, BuiltinId::Cartpow, &[reals, cols]);
         let rows = int(m, i64::from(rows));
-        Some(build_call(m, "cartpow", &[row_set, rows]))
+        Some(graph::call(m, BuiltinId::Cartpow, &[row_set, rows]))
     } else if let Some((outer, cell_type)) = array_of_arrays(ty) {
         let size = shape_arg(emitter, primal, outer)?;
         let cell = first_cell(&mut emitter.module, primal, outer.len());
         let cell_set = seed_set(emitter, cell, cell_type)?;
-        Some(build_call(
+        Some(graph::call(
             &mut emitter.module,
-            "cartpow",
+            BuiltinId::Cartpow,
             &[cell_set, size],
         ))
     } else {
@@ -309,7 +472,11 @@ pub(super) fn seed_set(emitter: &mut Emitter, primal: NodeId, ty: &Type) -> Opti
             Some(reals)
         } else {
             let size = shape_arg(emitter, primal, shape)?;
-            Some(build_call(&mut emitter.module, "cartpow", &[reals, size]))
+            Some(graph::call(
+                &mut emitter.module,
+                BuiltinId::Cartpow,
+                &[reals, size],
+            ))
         }
     }
 }
@@ -322,18 +489,29 @@ pub(super) fn expand_like(
     let zero = emitter.zero_like(primal)?;
     let m = &mut emitter.module;
     let yes = m.alloc(Node::Lit(Scalar::Bool(true)));
-    Ok(broadcast(m, "ifelse", &[yes, term, zero]))
+    Ok(broadcast(m, BuiltinId::Ifelse, &[yes, term, zero]))
 }
 
-pub(super) fn insert(emitter: &mut Emitter, value: NodeId, index: i64, length: usize) -> NodeId {
+/// The vector whose `index`-th element (from 1) is `value` and whose other elements are zero.
+///
+/// Zeros are written, not multiplied in, so a non-finite `value` stays in its own
+/// cell when the tangents of all elements are summed.
+pub(super) fn insert(
+    emitter: &mut Emitter,
+    value: NodeId,
+    primal: NodeId,
+    index: i64,
+    length: usize,
+) -> Option<NodeId> {
+    let slot = usize::try_from(index - 1).ok()?;
     let m = &mut emitter.module;
-    if length == 1 {
-        return build_call(m, "vector", &[value]);
-    }
-    let index = int(m, index);
-    let length = int(m, length as i64);
-    let basis = build_call(m, "onehot", &[index, length]);
-    build_call(m, "mul", &[basis, value])
+    let zero = real(m, 0.0);
+    let zero = if crate::math::scalar_complex(m, primal) {
+        graph::call(m, BuiltinId::Complex, &[zero, zero])
+    } else {
+        zero
+    };
+    Some(insert_nested(m, value, zero, slot, length))
 }
 
 fn cat_extent(module: &Module, input: NodeId) -> Option<(i64, bool)> {
@@ -362,16 +540,16 @@ pub(super) fn cat_slice(
     let m = &mut emitter.module;
     let start = int(m, offset);
     let selector = if is_vector {
-        let indices = build_call(m, "indicesof0", &[input]);
+        let indices = graph::call(m, BuiltinId::Indicesof0, &[input]);
         if offset == 0 {
             indices
         } else {
-            broadcast(m, "add", &[indices, start])
+            broadcast(m, BuiltinId::Add, &[indices, start])
         }
     } else {
         start
     };
-    Some(build_call(m, "get0", &[bar, selector]))
+    Some(graph::call(m, BuiltinId::Get0, &[bar, selector]))
 }
 
 pub(super) fn cat_embed(
@@ -396,18 +574,22 @@ pub(super) fn cat_embed(
                 [dim] => {
                     let dim = *dim;
                     let size = shape_arg(emitter, primal, &[dim])?;
-                    Some(build_call(&mut emitter.module, "fill", &[zero, size]))
+                    Some(graph::call(
+                        &mut emitter.module,
+                        BuiltinId::Fill,
+                        &[zero, size],
+                    ))
                 }
                 _ => None,
             }
         })
         .collect::<Option<Vec<_>>>()?;
-    Some(build_call(&mut emitter.module, "cat", &parts))
+    Some(graph::call(&mut emitter.module, BuiltinId::Cat, &parts))
 }
 
 pub(super) fn stack_pick(module: &mut Module, bar: NodeId, index: i64, columns: bool) -> NodeId {
     let index = int(module, index);
-    let all = constant(module, "all");
+    let all = constant(module, BuiltinId::All);
     let selectors = if columns { [all, index] } else { [index, all] };
     indexed(module, bar, &selectors)
 }
@@ -418,7 +600,35 @@ pub(super) fn unstack(emitter: &mut Emitter, bar: NodeId, count: u32, columns: b
     let parts: Vec<_> = (1..=i64::from(count))
         .map(|index| stack_pick(module, bar, index, columns))
         .collect();
-    build_call(module, "vector", &parts)
+    let vector = graph::call(module, BuiltinId::Vector, &parts);
+    emitter.unstacked.insert(vector, (bar, columns));
+    vector
+}
+
+/// `rowstack(value)` (`colstack` with `columns`). When `value` is the vector of all rows
+/// (columns) that `unstack` took from a matrix, stacking them again is that matrix.
+pub(super) fn restack(emitter: &mut Emitter, value: NodeId, columns: bool) -> NodeId {
+    let mut node = value;
+    let mut bound = None;
+    if let Node::Ref(reference) = emitter.module.node(node)
+        && reference.ns == flatppl_core::RefNs::SelfMod
+        && let Some(binding) = emitter.module.binding_by_name(reference.name)
+    {
+        node = emitter.module.binding(binding).rhs;
+        bound = Some(binding);
+    }
+    if let Some(&(matrix, unstacked_columns)) = emitter.unstacked.get(&node)
+        && unstacked_columns == columns
+    {
+        emitter.folded.extend(bound);
+        return matrix;
+    }
+    let op = if columns {
+        BuiltinId::Colstack
+    } else {
+        BuiltinId::Rowstack
+    };
+    graph::call(&mut emitter.module, op, &[value])
 }
 
 pub(super) fn insert_nested(
@@ -430,7 +640,7 @@ pub(super) fn insert_nested(
 ) -> NodeId {
     let mut parts = vec![zero; count];
     parts[slot] = tangent;
-    build_call(module, "vector", &parts)
+    graph::call(module, BuiltinId::Vector, &parts)
 }
 
 pub(super) fn stack_insert(
@@ -442,8 +652,12 @@ pub(super) fn stack_insert(
     columns: bool,
 ) -> NodeId {
     let vectors = insert_nested(module, tangent, zero, slot, count);
-    let op = if columns { "colstack" } else { "rowstack" };
-    build_call(module, op, &[vectors])
+    let op = if columns {
+        BuiltinId::Colstack
+    } else {
+        BuiltinId::Rowstack
+    };
+    graph::call(module, op, &[vectors])
 }
 
 fn first_cell(module: &mut Module, value: NodeId, rank: usize) -> NodeId {
@@ -462,7 +676,11 @@ fn shape_arg(emitter: &mut Emitter, primal: NodeId, shape: &[Dim]) -> Option<Nod
     if sizes.contains(&0) {
         // A runtime-derived size may contain zero.
         let primal = emitter.primal(primal);
-        return Some(build_call(&mut emitter.module, "sizeof", &[primal]));
+        return Some(graph::call(
+            &mut emitter.module,
+            BuiltinId::Sizeof,
+            &[primal],
+        ));
     }
     let sizes: Vec<_> = sizes
         .into_iter()
@@ -471,7 +689,7 @@ fn shape_arg(emitter: &mut Emitter, primal: NodeId, shape: &[Dim]) -> Option<Nod
     if let [n] = sizes.as_slice() {
         Some(*n)
     } else {
-        Some(build_call(&mut emitter.module, "vector", &sizes))
+        Some(graph::call(&mut emitter.module, BuiltinId::Vector, &sizes))
     }
 }
 
@@ -482,7 +700,7 @@ pub(super) fn mean_pullback(emitter: &mut Emitter, bar: NodeId, primal: NodeId) 
         Dim::Dynamic => None,
     })?;
     let count = real(&mut emitter.module, count as f64);
-    let value = build_call(&mut emitter.module, "divide", &[bar, count]);
+    let value = graph::call(&mut emitter.module, BuiltinId::Divide, &[bar, count]);
     fill_like(emitter, value, primal)
 }
 
@@ -501,7 +719,7 @@ pub(super) fn sum_to_shape(
         return Ok(bar);
     }
     if shape.is_empty() {
-        return Ok(build_call(&mut emitter.module, "sum", &[bar]));
+        return Ok(graph::call(&mut emitter.module, BuiltinId::Sum, &[bar]));
     }
     if full.len() != shape.len() {
         return Err(fail());
@@ -513,7 +731,7 @@ pub(super) fn sum_to_shape(
     }
     let rank = shape.len();
     if kept.is_empty() {
-        let scalar = build_call(&mut emitter.module, "sum", &[bar]);
+        let scalar = graph::call(&mut emitter.module, BuiltinId::Sum, &[bar]);
         return fill_like(emitter, scalar, input).ok_or_else(fail);
     }
     let m = &mut emitter.module;
@@ -524,7 +742,7 @@ pub(super) fn sum_to_shape(
 
     let zero = int(m, 0);
     let trailing = int(m, reduced.len() as i64);
-    let expanded = build_call(m, "addaxes", &[sum, zero, trailing]);
+    let expanded = graph::call(m, BuiltinId::Addaxes, &[sum, zero, trailing]);
     let order: Vec<_> = kept.into_iter().chain(reduced).collect();
     if order.iter().copied().eq(0..rank) {
         return Ok(expanded);
@@ -551,7 +769,7 @@ pub(super) fn drop_added_axes(
     }
     let m = &mut emitter.module;
     let one = int(m, 1);
-    let all = constant(m, "all");
+    let all = constant(m, BuiltinId::All);
     let mut selectors = vec![one; output_rank];
     selectors[start..end].fill(all);
     Some(indexed(m, bar, &selectors))
@@ -589,7 +807,10 @@ fn scalar_cell_indices(module: &Module, shape: &[Dim], indices: &[NodeId]) -> bo
             .iter()
             .zip(shape)
             .all(|(&index, &dim)| match module.node(index) {
-                Node::Const(name) => module.resolve(*name) == "only" && dim == Dim::Static(1),
+                Node::Const(_) => {
+                    module.const_ref(index) == Some(ConstRef::Builtin(BuiltinId::Only))
+                        && dim == Dim::Static(1)
+                }
                 _ => index_axes(module, index) == Some(0),
             })
 }
@@ -614,7 +835,15 @@ pub(super) fn scatter_typed(
     ty: &Type,
 ) -> Option<NodeId> {
     if let Type::Record(fields) = ty {
-        return crate::record::scatter(emitter, bar, primal, fields, selectors, base, "record");
+        return crate::record::scatter(
+            emitter,
+            bar,
+            primal,
+            fields,
+            selectors,
+            base,
+            BuiltinId::Record,
+        );
     }
     if let Type::Tuple(items) = ty {
         return crate::tuple::scatter(emitter, bar, primal, items, selectors, base);
@@ -626,23 +855,20 @@ pub(super) fn scatter_typed(
         let [selector] = *selectors else {
             return None;
         };
-        let is_keyword = |keyword| {
-            matches!(
-                emitter.module.node(selector), Node::Const(name) if emitter.module.resolve(*name) == keyword
-            )
-        };
-        if is_keyword("all") {
+        let is_keyword =
+            |keyword| emitter.module.const_ref(selector) == Some(ConstRef::Builtin(keyword));
+        if is_keyword(BuiltinId::All) {
             return Some(bar);
         }
-        if is_keyword("only") && count != 1 {
+        if is_keyword(BuiltinId::Only) && count != 1 {
             return None;
         }
         let rank = index_axes(&emitter.module, selector)?;
         let primal = emitter.primal(primal);
-        let matrix = build_call(&mut emitter.module, "rowstack", &[primal]);
+        let matrix = graph::call(&mut emitter.module, BuiltinId::Rowstack, &[primal]);
         let bar = match rank {
             0 => bar,
-            1 => build_call(&mut emitter.module, "rowstack", &[bar]),
+            1 => restack(emitter, bar, false),
             _ => return None,
         };
         let matrix = scatter_axes(emitter, bar, matrix, selectors, base, 2)?;
@@ -685,15 +911,23 @@ fn scatter_whole_cell(
             return None;
         };
         let dim = int(m, i64::from(size));
-        let zeros = build_call(m, "zeros", &[dim]);
-        let indices = build_call(
+        let zeros = graph::call(m, BuiltinId::Zeros, &[dim]);
+        let indices = graph::call(
             m,
-            if base == 0 { "indicesof0" } else { "indicesof" },
+            if base == 0 {
+                BuiltinId::Indicesof0
+            } else {
+                BuiltinId::Indicesof
+            },
             &[zeros],
         );
         let leading = int(m, axis as i64);
         let trailing = int(m, (shape.len() - axis - 1) as i64);
-        operands.push(build_call(m, "addaxes", &[indices, leading, trailing]));
+        operands.push(graph::call(
+            m,
+            BuiltinId::Addaxes,
+            &[indices, leading, trailing],
+        ));
         let position = callbacks::callback_input(m, &format!("position_{axis}"), &mut boundary);
         let index = if matches!(m.node(selector), Node::Const(_)) {
             int(m, base)
@@ -702,19 +936,21 @@ fn scatter_whole_cell(
         };
         operands.push(index);
         let index = callbacks::callback_input(m, &format!("index_{axis}"), &mut boundary);
-        let same = build_call(m, "equal", &[position, index]);
-        selected = Some(selected.map_or(same, |previous| build_call(m, "land", &[previous, same])));
+        let same = graph::call(m, BuiltinId::Equal, &[position, index]);
+        selected = Some(selected.map_or(same, |previous| {
+            graph::call(m, BuiltinId::Land, &[previous, same])
+        }));
     }
     let adjoint = callbacks::callback_input(m, "adjoint", &mut boundary);
     let empty = callbacks::callback_input(m, "empty", &mut boundary);
     let one = int(m, 1);
-    let size = build_call(m, "vector", &vec![one; shape.len()]);
-    operands.push(build_call(m, "fill", &[bar, size]));
-    operands.push(build_call(m, "fill", &[zero, size]));
-    let value = build_call(m, "ifelse", &[selected?, adjoint, empty]);
+    let size = graph::call(m, BuiltinId::Vector, &vec![one; shape.len()]);
+    operands.push(graph::call(m, BuiltinId::Fill, &[bar, size]));
+    operands.push(graph::call(m, BuiltinId::Fill, &[zero, size]));
+    let value = graph::call(m, BuiltinId::Ifelse, &[selected?, adjoint, empty]);
     let callback = callbacks::reify(m, value, boundary);
     operands.insert(0, callback);
-    Some(build_call(m, "broadcast", &operands))
+    Some(graph::call(m, BuiltinId::Broadcast, &operands))
 }
 
 fn scatter_array_cells(
@@ -725,8 +961,7 @@ fn scatter_array_cells(
     base: i64,
     cell_type: &Type,
 ) -> Option<NodeId> {
-    if matches!(emitter.module.node(selector), Node::Const(name) if emitter.module.resolve(*name) == "all")
-    {
+    if emitter.module.const_ref(selector) == Some(ConstRef::Builtin(BuiltinId::All)) {
         return Some(bar);
     }
     let gather_rank = index_axes(&emitter.module, selector)?;
@@ -745,34 +980,38 @@ fn scatter_array_cells(
     let selected = callbacks::callback_input(m, "selected", &mut entries);
     let seed = callbacks::callback_input(m, "seed", &mut entries);
     let body = if gather_rank == 0 {
-        let same = build_call(m, "equal", &[row, selected]);
+        let same = graph::call(m, BuiltinId::Equal, &[row, selected]);
         let empty = callbacks::callback_input(m, "empty", &mut entries);
-        build_call(m, "ifelse", &[same, seed, empty])
+        graph::call(m, BuiltinId::Ifelse, &[same, seed, empty])
     } else {
         let axis_nodes = axes(m, real_shape_of(cell_type)?.len() + 1);
         let (&gather, cell_axes) = axis_nodes.split_first()?;
         let selected = indexed(m, selected, &[gather]);
         let value = indexed(m, seed, &axis_nodes);
-        let same = build_call(m, "equal", &[row, selected]);
-        let contribution = build_call(m, "ifelse", &[same, value, zero]);
+        let same = graph::call(m, BuiltinId::Equal, &[row, selected]);
+        let contribution = graph::call(m, BuiltinId::Ifelse, &[same, value, zero]);
         aggregate(m, cell_axes, contribution)
     };
     let m = &mut emitter.module;
     let function = callbacks::reify(m, body, entries);
-    let indices = if base == 0 { "indicesof0" } else { "indicesof" };
-    let rows = build_call(m, indices, &[primal]);
-    let selector = if matches!(m.node(selector), Node::Const(name) if m.resolve(*name) == "only") {
+    let indices = if base == 0 {
+        BuiltinId::Indicesof0
+    } else {
+        BuiltinId::Indicesof
+    };
+    let rows = graph::call(m, indices, &[primal]);
+    let selector = if m.const_ref(selector) == Some(ConstRef::Builtin(BuiltinId::Only)) {
         int(m, base)
     } else {
         selector
     };
-    let selector = build_call(m, "vector", &[selector]);
-    let bar = build_call(m, "vector", &[bar]);
+    let selector = graph::call(m, BuiltinId::Vector, &[selector]);
+    let bar = graph::call(m, BuiltinId::Vector, &[bar]);
     let mut args = vec![function, rows, selector, bar];
     if let Some(zero) = zero_cell {
-        args.push(build_call(m, "vector", &[zero]));
+        args.push(graph::call(m, BuiltinId::Vector, &[zero]));
     }
-    Some(build_call(m, "broadcast", &args))
+    Some(graph::call(m, BuiltinId::Broadcast, &args))
 }
 
 fn scatter_axes(
@@ -800,9 +1039,13 @@ fn scatter_axes(
     let (input_axes, mut gather_axes) = axis_nodes.split_at(rank);
     let mut bar_axes = Vec::new();
     let mut mask = None;
-    let indices = build_call(
+    let indices = graph::call(
         m,
-        if base == 0 { "indicesof0" } else { "indicesof" },
+        if base == 0 {
+            BuiltinId::Indicesof0
+        } else {
+            BuiltinId::Indicesof
+        },
         &[primal],
     );
     for (axis, &input_axis) in input_axes.iter().enumerate() {
@@ -810,7 +1053,7 @@ fn scatter_axes(
             bar_axes.push(input_axis);
             continue;
         };
-        if matches!(m.node(selector), Node::Const(name) if m.resolve(*name) == "all") {
+        if m.const_ref(selector) == Some(ConstRef::Builtin(BuiltinId::All)) {
             bar_axes.push(input_axis);
             continue;
         }
@@ -821,8 +1064,7 @@ fn scatter_axes(
             indexed(m, indices, &[axis])
         };
         let position = indexed(m, positions, &[input_axis]);
-        let selected = if matches!(m.node(selector), Node::Const(name) if m.resolve(*name) == "only")
-        {
+        let selected = if m.const_ref(selector) == Some(ConstRef::Builtin(BuiltinId::Only)) {
             int(m, base)
         } else {
             let dims = index_axes(m, selectors[axis])?;
@@ -835,9 +1077,9 @@ fn scatter_axes(
                 indexed(m, selector, selected_axes)
             }
         };
-        let equal = build_call(m, "equal", &[position, selected]);
+        let equal = graph::call(m, BuiltinId::Equal, &[position, selected]);
         mask = Some(match mask {
-            Some(previous) => build_call(m, "land", &[previous, equal]),
+            Some(previous) => graph::call(m, BuiltinId::Land, &[previous, equal]),
             None => equal,
         });
     }
@@ -851,7 +1093,7 @@ fn scatter_axes(
     };
     let zero = real(m, 0.0);
     // Sum over all gathered uses so repeated indices accumulate.
-    let contribution = build_call(m, "ifelse", &[mask, cell, zero]);
+    let contribution = graph::call(m, BuiltinId::Ifelse, &[mask, cell, zero]);
     Some(aggregate(m, input_axes, contribution))
 }
 
@@ -871,21 +1113,21 @@ fn indexed(module: &mut Module, value: NodeId, selectors: &[NodeId]) -> NodeId {
     let args: Vec<_> = std::iter::once(value)
         .chain(selectors.iter().copied())
         .collect();
-    build_call(module, "get", &args)
+    graph::call(module, BuiltinId::Get, &args)
 }
 
-pub(super) fn reduce_rows(module: &mut Module, operation: &str, matrix: NodeId) -> NodeId {
+pub(super) fn reduce_rows(module: &mut Module, operation: BuiltinId, matrix: NodeId) -> NodeId {
     let axes = axes(module, 2);
     let cell = indexed(module, matrix, &axes);
-    let row_axis = build_call(module, "vector", &axes[..1]);
+    let row_axis = graph::call(module, BuiltinId::Vector, &axes[..1]);
     let reduction = constant(module, operation);
-    build_call(module, "aggregate", &[reduction, row_axis, cell])
+    graph::call(module, BuiltinId::Aggregate, &[reduction, row_axis, cell])
 }
 
 fn aggregate(module: &mut Module, output_axes: &[NodeId], expression: NodeId) -> NodeId {
-    let sum = constant(module, "sum");
-    let axes = build_call(module, "vector", output_axes);
-    build_call(module, "aggregate", &[sum, axes, expression])
+    let sum = constant(module, BuiltinId::Sum);
+    let axes = graph::call(module, BuiltinId::Vector, output_axes);
+    graph::call(module, BuiltinId::Aggregate, &[sum, axes, expression])
 }
 
 pub(super) fn cumulative_extreme(
@@ -905,20 +1147,24 @@ pub(super) fn cumulative_extreme(
     let source = emitter.primal(input);
     let prefix = emitter.primal(output);
     let m = &mut emitter.module;
-    let indices = build_call(m, "indicesof", &[source]);
+    let indices = graph::call(m, BuiltinId::Indicesof, &[source]);
     let one = int(m, 1);
     let zero = int(m, 0);
-    let previous_indices = broadcast(m, "sub", &[indices, one]);
-    let previous_indices = broadcast(m, "max", &[previous_indices, one]);
-    let previous = build_call(m, "get", &[prefix, previous_indices]);
-    let first = broadcast(m, "equal", &[indices, one]);
+    let previous_indices = broadcast(m, BuiltinId::Sub, &[indices, one]);
+    let previous_indices = broadcast(m, BuiltinId::Max, &[previous_indices, one]);
+    let previous = graph::call(m, BuiltinId::Get, &[prefix, previous_indices]);
+    let first = broadcast(m, BuiltinId::Equal, &[indices, one]);
     // At equal values, keep the previous winner. A finite tie between
     // distinct arguments is outside the smooth domain.
-    let compare = if maximum { "gt" } else { "lt" };
+    let compare = if maximum {
+        BuiltinId::Gt
+    } else {
+        BuiltinId::Lt
+    };
     let better = broadcast(m, compare, &[source, previous]);
-    let took = broadcast(m, "lor", &[first, better]);
-    let changes = broadcast(m, "ifelse", &[took, indices, zero]);
-    let winners = build_call(m, "cummax", &[changes]);
+    let took = broadcast(m, BuiltinId::Lor, &[first, better]);
+    let changes = broadcast(m, BuiltinId::Ifelse, &[took, indices, zero]);
+    let winners = graph::call(m, BuiltinId::Cummax, &[changes]);
     m.set_type(
         winners,
         Type::Array {
@@ -927,7 +1173,7 @@ pub(super) fn cumulative_extreme(
         },
     );
     if forward {
-        Some(build_call(m, "get", &[bar, winners]))
+        Some(graph::call(m, BuiltinId::Get, &[bar, winners]))
     } else {
         scatter(emitter, bar, input, &[winners], 1)
     }
@@ -950,15 +1196,14 @@ pub(super) fn logsumexp(
     let m = &mut emitter.module;
     // Subtracting the rounded logsumexp loses relative precision when the
     // logarithmic coordinates share a large common offset.
-    let maximum = build_call(m, "maximum", &[input]);
-    let shifted = broadcast(m, "sub", &[input, maximum]);
-    let weights = broadcast(m, "exp", &[shifted]);
-    let total = build_call(m, "sum", &[weights]);
-    let weights = broadcast(m, "divide", &[weights, total]);
-    let term = broadcast(m, "mul", &[weights, bar]);
-    let term = zero_when_masked(m, bar, term, true);
+    let maximum = graph::call(m, BuiltinId::Maximum, &[input]);
+    let shifted = broadcast(m, BuiltinId::Sub, &[input, maximum]);
+    let weights = broadcast(m, BuiltinId::Exp, &[shifted]);
+    let total = graph::call(m, BuiltinId::Sum, &[weights]);
+    let weights = broadcast(m, BuiltinId::Divide, &[weights, total]);
+    let term = broadcast(m, BuiltinId::Mul, &[weights, bar]);
     Some(if forward {
-        build_call(m, "sum", &[term])
+        graph::call(m, BuiltinId::Sum, &[term])
     } else {
         term
     })

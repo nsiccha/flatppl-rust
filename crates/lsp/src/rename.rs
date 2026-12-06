@@ -502,9 +502,17 @@ fn check_argument_rename(
                 })
                 | Node::Const(name)
                 | Node::Call(Call {
-                    head: CallHead::Builtin(name),
+                    head: CallHead::Unresolved(name),
                     ..
                 }) => module.resolve(*name) == new_name,
+                Node::Call(Call {
+                    head: CallHead::Builtin(id),
+                    ..
+                }) => id.name() == new_name,
+                Node::Call(Call {
+                    head: CallHead::Member(member),
+                    ..
+                }) => member.member() == new_name,
                 _ => false,
             });
         if captures {
@@ -660,8 +668,8 @@ fn callable_uses(
             };
             let (callee, forwards) = match call.head {
                 CallHead::User(callee) => (callee, true),
-                CallHead::Builtin(head) => {
-                    let head = module.resolve(head);
+                head @ (CallHead::Builtin(_) | CallHead::Member(_) | CallHead::Unresolved(_)) => {
+                    let head = head.bare_name(module).unwrap_or_default();
                     let Some(&first) = call.args.first() else {
                         continue;
                     };
@@ -696,11 +704,13 @@ fn callable_uses(
             // `broadcast(f, a = …)` opens its list after the head, `f.(a = …)`
             // and `f(a = …)` after the callee.
             let explicit_head = match call.head {
-                CallHead::Builtin(_) => module.span_of(id).and_then(|span| {
-                    let head_end = names::head_ident_end(text, span.start)?;
-                    (&text[span.start as usize..head_end as usize] == "broadcast")
-                        .then_some(head_end)
-                }),
+                CallHead::Builtin(_) | CallHead::Member(_) | CallHead::Unresolved(_) => {
+                    module.span_of(id).and_then(|span| {
+                        let head_end = names::head_ident_end(text, span.start)?;
+                        (&text[span.start as usize..head_end as usize] == "broadcast")
+                            .then_some(head_end)
+                    })
+                }
                 CallHead::User(_) => None,
             };
             let open_after = explicit_head.unwrap_or(end);

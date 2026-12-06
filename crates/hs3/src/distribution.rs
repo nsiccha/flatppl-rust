@@ -1,10 +1,10 @@
 //! Fundamental HS3 distribution `type` -> FlatPPL distribution call.
-use crate::builder::Builder;
 use crate::dist_spec::{self, Variate};
 use crate::error::{Error, Result};
 use crate::expr;
 use crate::expr::{Callback, wrap_callback};
 use crate::model::Distribution;
+use flatppl_convert::Builder;
 use flatppl_core::id::NodeId;
 use flatppl_core::node::{Call, CallHead, NamedArg, NamedKind, Node};
 
@@ -138,12 +138,55 @@ fn field_or(
     }
 }
 
+fn lebesgue_interval(b: &mut Builder, lo: f64, hi: f64) -> NodeId {
+    let lo = b.lit_real(lo);
+    let hi = b.lit_real(hi);
+    let range = b.call("interval", &[lo, hi]);
+    b.call("Lebesgue", &[range])
+}
+
+/// exp(-c*x) over a declared range. On a finite interval the HS3 slope
+/// can have either sign or be zero.
+pub(crate) fn bounded_exponential(
+    b: &mut Builder,
+    x: &str,
+    slope: NodeId,
+    (lo, hi): (f64, f64),
+) -> NodeId {
+    let point = b.self_ref(x);
+    let cx = b.call("mul", &[slope, point]);
+    let log_shape = b.call("neg", &[cx]);
+    let base = lebesgue_interval(b, lo, hi);
+    let measure = wrap_callback(b, log_shape, &[x], false).apply_weight(b, "logweighted", base);
+    b.call("normalize", &[measure])
+}
+
+/// Mixture fractions weigh shapes normalized on each component's range.
+/// Independent product summands receive one such range per factor.
+pub(crate) fn emit_mixture_leaf(
+    b: &mut Builder,
+    d: &Distribution,
+    bounds: (f64, f64),
+    x: &str,
+    cond: &CondCtx,
+) -> Result<NodeId> {
+    if d.kind == "exponential_dist" {
+        let c = field_or(b, d, "c", 1.0, Some(cond))?;
+        return Ok(bounded_exponential(b, x, c, bounds));
+    }
+    let measure = emit_distribution(b, d, None, None, Some(cond))?;
+    let lo = b.lit_real(bounds.0);
+    let hi = b.lit_real(bounds.1);
+    let interval = b.call("interval", &[lo, hi]);
+    let truncated = b.call("truncate", &[measure, interval]);
+    Ok(b.call("normalize", &[truncated]))
+}
+
 /// Bare distribution call (no relabel; caller wraps with the variate).
 ///
 /// `domain` carries the `(min, max)` bounds resolved from the document's
 /// `domains` block for this distribution's variate, when one is declared. It is
-/// required for `uniform_dist` (whose support has no other source) and ignored
-/// by all other kinds.
+/// used by the uniform, polynomial, Chebyshev and density-function laws.
 ///
 /// `generic_obs` is the observable variable a `generic_dist`'s inline expression
 /// is a function of (inferred by the caller from the document). When `None`, the
@@ -628,8 +671,6 @@ pub fn emit_distribution(
         //   T_k = Chebyshev polynomial of the first kind (degree k)
         //   a_1..a_N = coefficients[0..N-1]  (degrees start at 1; T_0=1 is the implicit leading 1)
         // The fixed series callback receives coefficients through its final parameter object.
-        //
-        // NUMERIC CONVENTION PENDING: Phase-4 rf207 end-to-end confirmation vs ROOT required.
         "chebychev_dist" => {
             let (lo, hi) = domain.ok_or_else(|| {
                 Error::Unsupported(format!(
@@ -668,18 +709,17 @@ pub fn emit_distribution(
                 weight = b.call("add", &[weight, term]);
             }
             let weight_fn = wrap_callback(b, weight, &[obs_name], false);
-            let lebesgue = build_lebesgue_reals(b);
-            let weighted = weight_fn.apply_weight(b, "weighted", lebesgue);
-            let lo_node = b.lit_real(lo);
-            let hi_node = b.lit_real(hi);
-            let interval = b.call("interval", &[lo_node, hi_node]);
-            let truncated = b.call("truncate", &[weighted, interval]);
-            Ok(b.call("normalize", &[truncated]))
+            let base = lebesgue_interval(b, lo, hi);
+            let measure = weight_fn.apply_weight(b, "weighted", base);
+            Ok(b.call("normalize", &[measure]))
         }
 
         // HS3 RBW uses a multi-channel parameterization; no 1:1 FlatPPL map yet
         "relativistic_breit_wigner_dist" => Err(Error::Unimplemented(
             "relativistic_breit_wigner_dist: HS3 uses a multi-channel parameterization with no 1:1 FlatPPL map".into(),
+        )),
+        "fft_convolution_dist" => Err(Error::Unimplemented(
+            "fft_convolution_dist requires FFT convolution with the exported grid and boundary convention".into(),
         )),
         "histfactory_dist" => Err(Error::Unsupported(
             "histfactory_dist handled by histfactory.rs".into(),
@@ -861,7 +901,7 @@ pub fn emit_product(
                 }
             })
             .collect();
-        let head = b.m.intern("joint");
+        let head = flatppl_core::BuiltinId::Joint;
         Ok(b.m.alloc(Node::Call(Call {
             head: CallHead::Builtin(head),
             args: Vec::new().into(),
@@ -1038,10 +1078,40 @@ pub fn emit_conditional(
     record_axes: &[(String, (f64, f64))],
     cond: &CondCtx,
 ) -> Result<NodeId> {
-    // Inner distribution with functional params applied to their axes.
-    let inner = emit_distribution(b, d, None, None, Some(cond))?;
-    let obs_ref = b.self_ref(obs);
-    let body = b.call("logdensityof", &[inner, obs_ref]);
+    let body = conditional_log_density(b, d, obs, None, cond)?;
+    Ok(normalized_record(b, body, record_axes))
+}
+
+pub(crate) fn conditional_log_density(
+    b: &mut Builder,
+    d: &Distribution,
+    obs: &str,
+    bounds: Option<(f64, f64)>,
+    cond: &CondCtx,
+) -> Result<NodeId> {
+    let inner = emit_distribution(b, d, bounds, None, Some(cond))?;
+    let point = b.self_ref(obs);
+    let log = b.call("logdensityof", &[inner, point]);
+    // RooGaussian::evaluate uses exp(-z²/2). A conditional scale varies with
+    // the integration coordinates, so the native Gaussian's 1/sigma factor
+    // must be removed before normalizing the raw kernel over the joint box.
+    if matches!(d.kind.as_str(), "gaussian_dist" | "normal_dist")
+        && let Some(sigma) = d.extra.get("sigma")
+        && sigma.as_str().is_some_and(|n| cond.funcs.contains_key(n))
+    {
+        let sigma = field_node_ctx(b, sigma, Some(cond))?;
+        let log_sigma = b.call("log", &[sigma]);
+        Ok(b.call("add", &[log, log_sigma]))
+    } else {
+        Ok(log)
+    }
+}
+
+pub(crate) fn normalized_record(
+    b: &mut Builder,
+    body: NodeId,
+    record_axes: &[(String, (f64, f64))],
+) -> NodeId {
     // A whole-record variate followed by the explicit parameter object.
     let names: Vec<&str> = record_axes.iter().map(|(n, _)| n.as_str()).collect();
     let lambda = wrap_callback(b, body, &names, true);
@@ -1063,14 +1133,14 @@ pub fn emit_conditional(
     let support = b.call_fields("cartprod", &axis_fields);
     let lebesgue = b.call_kw("Lebesgue", &[("support", support)]);
     let lw = lambda.apply_weight(b, "logweighted", lebesgue);
-    Ok(b.call("normalize", &[lw]))
+    b.call("normalize", &[lw])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::builder::Builder;
     use crate::model::Distribution;
+    use flatppl_convert::Builder;
     use flatppl_syntax::{Syntax, print_with};
     use std::collections::BTreeMap;
 

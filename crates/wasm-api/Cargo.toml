@@ -14,7 +14,15 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 flatppl-bundle = { path = "../bundle" }
+flatppl-autodiff = { path = "../autodiff" }
+flatppl-core = { path = "../core" }
+flatppl-coordinates = { path = "../coordinates" }
+flatppl-determinizer = { path = "../determinizer" }
+flatppl-data = { path = "../data" }
+flatppl-infer = { path = "../infer" }
+flatppl-fileaccess = { path = "../fileaccess", default-features = false }
 flatppl-hs3 = { path = "../hs3" }
+flatppl-pyhf = { path = "../pyhf" }
 flatppl-syntax = { path = "../syntax" }
 flatppl-formula = { path = "../formula", features = ["arrow"] }
 serde.workspace = true
@@ -36,3 +44,6 @@ wasm-bindgen = "0.2"
 # convert artifact where size isn't critical, and it decouples the build from
 # the bundled binaryen version. Re-enable with a newer binaryen if size matters.
 wasm-opt = false
+
+[dev-dependencies]
+flatppl-stablehlo = { path = "../stablehlo" }

@@ -2,6 +2,8 @@
 
 use super::factorization::{field, guarded};
 use super::*;
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
 
 pub(super) fn check_types(module: &Module, step: &Step<'_>) -> Result<(), Error> {
     if let [input] = step.args.as_slice()
@@ -22,29 +24,29 @@ pub(super) fn check_types(module: &Module, step: &Step<'_>) -> Result<(), Error>
 }
 
 fn nonzero(m: &mut Module, value: NodeId) -> NodeId {
-    let zero = tensor::broadcast(m, "iszero", &[value]);
-    tensor::broadcast(m, "lnot", &[zero])
+    let zero = tensor::broadcast(m, BuiltinId::Iszero, &[value]);
+    tensor::broadcast(m, BuiltinId::Lnot, &[zero])
 }
 
 fn spectral_gaps(m: &mut Module, values: NodeId, n: i64) -> (NodeId, NodeId, NodeId) {
     let idx = indices(m, 1, n);
     let row_idx = column(m, idx);
     let col_idx = transpose(m, row_idx);
-    let diag = tensor::broadcast(m, "equal", &[row_idx, col_idx]);
+    let diag = tensor::broadcast(m, BuiltinId::Equal, &[row_idx, col_idx]);
     let row_values = column(m, values);
     let col_values = transpose(m, row_values);
-    let diffs = tensor::broadcast(m, "sub", &[col_values, row_values]);
+    let diffs = tensor::broadcast(m, BuiltinId::Sub, &[col_values, row_values]);
     let one = real(m, 1.0);
-    let gaps = tensor::broadcast(m, "ifelse", &[diag, one, diffs]);
+    let gaps = tensor::broadcast(m, BuiltinId::Ifelse, &[diag, one, diffs]);
     let distinct = nonzero(m, gaps);
-    let simple = build_call(m, "lall", &[distinct]);
+    let simple = graph::call(m, BuiltinId::Lall, &[distinct]);
     (diag, gaps, simple)
 }
 
 fn off_diagonal_rates(m: &mut Module, perturbation: NodeId, diag: NodeId, gaps: NodeId) -> NodeId {
-    let raw = tensor::broadcast(m, "divide", &[perturbation, gaps]);
+    let raw = tensor::broadcast(m, BuiltinId::Divide, &[perturbation, gaps]);
     let zero = real(m, 0.0);
-    tensor::broadcast(m, "ifelse", &[diag, zero, raw])
+    tensor::broadcast(m, BuiltinId::Ifelse, &[diag, zero, raw])
 }
 
 // Compare each candidate directly with its other lanes. A reduction
@@ -55,33 +57,33 @@ pub(super) fn strict_extreme_mask(m: &mut Module, values: NodeId, n: i64, maximu
     let selectors: Vec<_> = (1..=n)
         .map(|i| {
             let i = tensor::int(m, i);
-            let ignore = tensor::broadcast(m, "equal", &[axis, i]);
-            let value = build_call(m, "get", &[values, i]);
+            let ignore = tensor::broadcast(m, BuiltinId::Equal, &[axis, i]);
+            let value = graph::call(m, BuiltinId::Get, &[values, i]);
             let args = if maximum {
                 [values, value]
             } else {
                 [value, values]
             };
-            let wins = tensor::broadcast(m, "lt", &args);
-            let wins = tensor::broadcast(m, "lor", &[ignore, wins]);
-            build_call(m, "lall", &[wins])
+            let wins = tensor::broadcast(m, BuiltinId::Lt, &args);
+            let wins = tensor::broadcast(m, BuiltinId::Lor, &[ignore, wins]);
+            graph::call(m, BuiltinId::Lall, &[wins])
         })
         .collect();
-    build_call(m, "vector", &selectors)
+    graph::call(m, BuiltinId::Vector, &selectors)
 }
 
 // Leave a guard band for both backend precisions. A true tie can be
 // emitted as unequal magnitudes by the numerical eigensolver.
 pub(super) fn phase_separated(m: &mut Module, magnitudes: NodeId) -> NodeId {
-    let maximum = build_call(m, "maximum", &[magnitudes]);
+    let maximum = graph::call(m, BuiltinId::Maximum, &[magnitudes]);
     let margin = real(m, 1.0 - 8.0 * f64::from(f32::EPSILON));
     let cutoff = product(m, maximum, margin);
-    let contenders = tensor::broadcast(m, "le", &[cutoff, magnitudes]);
+    let contenders = tensor::broadcast(m, BuiltinId::Le, &[cutoff, magnitudes]);
     let zero = tensor::int(m, 0);
     let one = tensor::int(m, 1);
-    let counts = tensor::broadcast(m, "ifelse", &[contenders, one, zero]);
-    let count = build_call(m, "sum", &[counts]);
-    build_call(m, "equal", &[count, one])
+    let counts = tensor::broadcast(m, BuiltinId::Ifelse, &[contenders, one, zero]);
+    let count = graph::call(m, BuiltinId::Sum, &[counts]);
+    graph::call(m, BuiltinId::Equal, &[count, one])
 }
 
 // A tie for the largest coordinate can switch the sign convention.
@@ -91,13 +93,13 @@ fn unique_phases(m: &mut Module, vectors: NodeId, n: i64) -> NodeId {
     let columns: Vec<_> = (1..=n)
         .map(|j| {
             let j = tensor::int(m, j);
-            let vector = build_call(m, "get", &[vectors, all, j]);
-            let magnitudes = tensor::broadcast(m, "abs", &[vector]);
+            let vector = graph::call(m, BuiltinId::Get, &[vectors, all, j]);
+            let magnitudes = tensor::broadcast(m, BuiltinId::Abs, &[vector]);
             phase_separated(m, magnitudes)
         })
         .collect();
-    let columns = build_call(m, "vector", &columns);
-    build_call(m, "lall", &[columns])
+    let columns = graph::call(m, BuiltinId::Vector, &columns);
+    graph::call(m, BuiltinId::Lall, &[columns])
 }
 
 pub(crate) fn spectrum_part(
@@ -114,7 +116,7 @@ pub(crate) fn spectrum_part(
     let a = emitter.primal(a);
     let m = &mut emitter.module;
     if matches!(step.op, "eigmax" | "eigmin") {
-        let eigen = member(m, callee, "eigen")?;
+        let eigen = member(m, callee, EIGEN)?;
         let factors = user_call(m, eigen, &[a]);
         return Some(extremum_part(
             m,
@@ -125,7 +127,7 @@ pub(crate) fn spectrum_part(
             forward,
         ));
     }
-    let eigh = member(m, callee, "eigh")?;
+    let eigh = member(m, callee, EIGH)?;
     let factors = user_call(m, eigh, &[a]);
     Some(hermitian_part(
         m,
@@ -153,7 +155,7 @@ fn hermitian_part(
         let bar = math::symmetric(m, bar);
         let transformed = product(m, vt, bar);
         let transformed = product(m, transformed, vectors);
-        let values = build_call(m, "diag", &[transformed]);
+        let values = graph::call(m, BuiltinId::Diag, &[transformed]);
         let values = guarded(m, values, simple);
         if !with_vectors {
             return values;
@@ -162,28 +164,32 @@ fn hermitian_part(
         let rates = off_diagonal_rates(m, transformed, diag, gaps);
         let dv = product(m, vectors, rates);
         let phase = unique_phases(m, vectors, n);
-        let valid = build_call(m, "land", &[simple, phase]);
+        let valid = graph::call(m, BuiltinId::Land, &[simple, phase]);
         let dv = guarded(m, dv, valid);
         let values_name = m.intern("values");
         let vectors_name = m.intern("vectors");
-        return record::build_named(m, "record", &[(values_name, values), (vectors_name, dv)]);
+        return record::build_named(
+            m,
+            BuiltinId::Record,
+            &[(values_name, values), (vectors_name, dv)],
+        );
     }
     let values_bar = if with_vectors {
         field(m, bar, "values")
     } else {
         bar
     };
-    let diagonal = build_call(m, "diagmat", &[values_bar]);
+    let diagonal = graph::call(m, BuiltinId::Diagmat, &[values_bar]);
     let (weights, valid) = if with_vectors {
         let vectors_bar = field(m, bar, "vectors");
         let transformed = product(m, vt, vectors_bar);
         let rates = off_diagonal_rates(m, transformed, diag, gaps);
-        let weights = build_call(m, "add", &[diagonal, rates]);
-        let inactive = tensor::broadcast(m, "iszero", &[vectors_bar]);
-        let inactive = build_call(m, "lall", &[inactive]);
+        let weights = graph::call(m, BuiltinId::Add, &[diagonal, rates]);
+        let inactive = tensor::broadcast(m, BuiltinId::Iszero, &[vectors_bar]);
+        let inactive = graph::call(m, BuiltinId::Lall, &[inactive]);
         let phase = unique_phases(m, vectors, n);
-        let phase = build_call(m, "lor", &[inactive, phase]);
-        (weights, build_call(m, "land", &[simple, phase]))
+        let phase = graph::call(m, BuiltinId::Lor, &[inactive, phase]);
+        (weights, graph::call(m, BuiltinId::Land, &[simple, phase]))
     } else {
         (diagonal, simple)
     };
@@ -203,33 +209,33 @@ fn extremum_part(
 ) -> NodeId {
     let complex_values = field(m, factors, "values");
     let complex_vectors = field(m, factors, "vectors");
-    let values = tensor::broadcast(m, "real", &[complex_values]);
-    let vectors = tensor::broadcast(m, "real", &[complex_vectors]);
-    let inverse = build_call(m, "inv", &[vectors]);
-    let imag_values = tensor::broadcast(m, "imag", &[complex_values]);
-    let imag_vectors = tensor::broadcast(m, "imag", &[complex_vectors]);
-    let real_values = tensor::broadcast(m, "iszero", &[imag_values]);
-    let real_values = build_call(m, "lall", &[real_values]);
-    let real_vectors = tensor::broadcast(m, "iszero", &[imag_vectors]);
-    let real_vectors = build_call(m, "lall", &[real_vectors]);
-    let real_spectrum = build_call(m, "land", &[real_values, real_vectors]);
+    let values = tensor::broadcast(m, BuiltinId::Real, &[complex_values]);
+    let vectors = tensor::broadcast(m, BuiltinId::Real, &[complex_vectors]);
+    let inverse = graph::call(m, BuiltinId::Inv, &[vectors]);
+    let imag_values = tensor::broadcast(m, BuiltinId::Imag, &[complex_values]);
+    let imag_vectors = tensor::broadcast(m, BuiltinId::Imag, &[complex_vectors]);
+    let real_values = tensor::broadcast(m, BuiltinId::Iszero, &[imag_values]);
+    let real_values = graph::call(m, BuiltinId::Lall, &[real_values]);
+    let real_vectors = tensor::broadcast(m, BuiltinId::Iszero, &[imag_vectors]);
+    let real_vectors = graph::call(m, BuiltinId::Lall, &[real_vectors]);
+    let real_spectrum = graph::call(m, BuiltinId::Land, &[real_values, real_vectors]);
     let (_, _, simple) = spectral_gaps(m, values, n);
-    let valid = build_call(m, "land", &[real_spectrum, simple]);
+    let valid = graph::call(m, BuiltinId::Land, &[real_spectrum, simple]);
     let selected = strict_extreme_mask(m, values, n, maximum);
-    let has_selection = build_call(m, "lany", &[selected]);
-    let valid = build_call(m, "land", &[valid, has_selection]);
+    let has_selection = graph::call(m, BuiltinId::Lany, &[selected]);
+    let valid = graph::call(m, BuiltinId::Land, &[valid, has_selection]);
     let zero = real(m, 0.0);
     let one = real(m, 1.0);
-    let selector = tensor::broadcast(m, "ifelse", &[selected, one, zero]);
+    let selector = tensor::broadcast(m, BuiltinId::Ifelse, &[selected, one, zero]);
     // V^-1 dA V yields the rates of simple eigenvalues on its diagonal.
     let result = if forward {
         let transformed = product(m, inverse, bar);
         let transformed = product(m, transformed, vectors);
-        let rates = build_call(m, "diag", &[transformed]);
+        let rates = graph::call(m, BuiltinId::Diag, &[transformed]);
         math::dot(m, rates, selector)
     } else {
         let weights = product(m, bar, selector);
-        let diagonal = build_call(m, "diagmat", &[weights]);
+        let diagonal = graph::call(m, BuiltinId::Diagmat, &[weights]);
         let pullback = product(m, vectors, diagonal);
         let pullback = product(m, pullback, inverse);
         transpose(m, pullback)

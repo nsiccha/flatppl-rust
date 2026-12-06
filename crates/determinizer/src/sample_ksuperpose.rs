@@ -3,21 +3,25 @@
 
 use super::*;
 use crate::density::broadcast::{flat_coordinates, flatten_terms, map_body, placeholder};
+use crate::density::builtin_op;
 use crate::density::{
     broadcast_collection_shape, ksuperpose_expanded_weights, outer_rank, resolve_ref_chain,
 };
+use flatppl_core::BuiltinId;
+use flatppl_core::CatalogueId;
+use flatppl_core::graph;
 use flatppl_core::{Call, Dim, Mass, NamedArg};
 
 /// A `ksuperpose` mixture in a sampled position, with or without `normalize`.
 pub(super) fn recognize(m: &Module, resolved: NodeId) -> Option<(NodeId, bool)> {
-    if let Some(c) = expect_builtin_call(m, resolved, "normalize") {
+    if let Some(c) = graph::expect_call(m, resolved, BuiltinId::Normalize) {
         let [inner] = *c.args else {
             return None;
         };
         let inner = resolve_ref(m, inner).0;
-        return expect_builtin_call(m, inner, "ksuperpose").map(|_| (inner, true));
+        return graph::expect_call(m, inner, BuiltinId::Ksuperpose).map(|_| (inner, true));
     }
-    expect_builtin_call(m, resolved, "ksuperpose").map(|_| (resolved, false))
+    graph::expect_call(m, resolved, BuiltinId::Ksuperpose).map(|_| (resolved, false))
 }
 
 struct Mixture {
@@ -43,7 +47,7 @@ pub(super) fn lower(
     match lanes {
         None => {
             let component = component_at(m, &mix, index);
-            let draw = build_call(m, "draw", &[component]);
+            let draw = graph::call(m, BuiltinId::Draw, &[component]);
             lower_draw(m, draw, rng, sample_name)
         }
         Some(lanes) => draw_lanes(m, &mix, index, lanes.len(), rng, sample_name),
@@ -62,7 +66,9 @@ fn measure_type(m: &mut Module, node: NodeId) -> Option<Type> {
 }
 
 fn bind(m: &mut Module, node: NodeId, normalized: bool) -> Result<Mixture, RefuseError> {
-    let call = expect_builtin_call(m, node, "ksuperpose").unwrap().clone();
+    let call = graph::expect_call(m, node, BuiltinId::Ksuperpose)
+        .unwrap()
+        .clone();
     let [component, weights, ref positional @ ..] = *call.args else {
         return Err(refuse(node, m, "ksuperpose needs a kernel and weights"));
     };
@@ -156,7 +162,7 @@ fn bind(m: &mut Module, node: NodeId, normalized: bool) -> Result<Mixture, Refus
             mass: Mass::Normalized,
             ..
         })
-    ) || matches!(builtin_name(m, first), Some("Dirac"));
+    ) || matches!(builtin_op(m, first), Some(BuiltinId::Dirac));
     if !proper {
         return Err(refuse(
             node,
@@ -171,10 +177,8 @@ fn input_names(m: &mut Module, component: NodeId) -> Option<Vec<Symbol>> {
     if let Some(kernel) = crate::kernel::resolve_reified(m, component) {
         return Some(kernel.inputs.iter().map(|(name, _)| *name).collect());
     }
-    let Node::Const(ctor) = *m.node(resolve_ref(m, component).0) else {
-        return None;
-    };
-    let names = flatppl_infer::constructor_param_names(m.resolve(ctor))?;
+    let ctor = CatalogueId::of_const(m.const_ref(resolve_ref(m, component).0)?)?;
+    let names = flatppl_infer::constructor_param_names_of(ctor)?;
     Some(names.iter().map(|name| m.intern(name)).collect())
 }
 
@@ -192,7 +196,7 @@ fn literal_zero_weights(m: &Module, weights: NodeId) -> bool {
             .iter()
             .all(|w| matches!(w, Scalar::Real(x) if x == 0.0) || w == Scalar::Int(0));
     }
-    match expect_builtin_call(m, resolved, "vector") {
+    match graph::expect_call(m, resolved, BuiltinId::Vector) {
         Some(c) => c.args.iter().all(|&x| zero(x)),
         None => zero(resolved),
     }
@@ -218,7 +222,7 @@ fn draw_index(
         )
     })?;
     let weights = match mix.shape.len() {
-        0 => build_call(m, "vector", &[expanded]),
+        0 => graph::call(m, BuiltinId::Vector, &[expanded]),
         1 => expanded,
         _ => {
             m.set_type(
@@ -233,8 +237,8 @@ fn draw_index(
     };
     // A zero, non-finite or negative weight leaves `p` outside the simplex,
     // which the Categorical sampler reports as a runtime status.
-    let total = build_call(m, "sum", &[weights]);
-    let probabilities = crate::density::tilt::elementwise(m, "divide", &[weights, total]);
+    let total = graph::call(m, BuiltinId::Sum, &[weights]);
+    let probabilities = crate::density::tilt::elementwise(m, BuiltinId::Divide, &[weights, total]);
     let p = m.intern("p");
     let input = build_record(m, &[(p, probabilities)]);
     let categorical = m.intern("Categorical0");
@@ -277,7 +281,7 @@ fn component_at(m: &mut Module, mix: &Mixture, index: NodeId) -> NodeId {
         .collect();
     let (resolved, _) = resolve_ref(m, mix.component);
     let head = match *m.node(resolved) {
-        Node::Const(sym) => CallHead::Builtin(sym),
+        Node::Const(sym) => CallHead::of_symbol(m, sym),
         _ => CallHead::User(mix.component),
     };
     m.alloc(Node::Call(Call {
@@ -295,11 +299,12 @@ fn cell_at(m: &mut Module, operand: NodeId, coordinates: &[NodeId]) -> NodeId {
         Some(Type::Array { shape, .. }) if outer_rank(ty.as_ref().unwrap()) > 0 => {
             let mut selectors = vec![operand];
             selectors.extend(select(m, &shape, coordinates));
-            build_call(m, "get", &selectors)
+            graph::call(m, BuiltinId::Get, &selectors)
         }
         Some(Type::Table { columns, nrows }) => {
             // Tables supply rows; each column is gathered at the row.
-            let visible = expect_builtin_call(m, resolved, "table").map(|c| c.named.to_vec());
+            let visible =
+                graph::expect_call(m, resolved, BuiltinId::Table).map(|c| c.named.to_vec());
             let row = select(m, &[nrows], coordinates);
             let fields: Vec<_> = columns
                 .iter()
@@ -311,10 +316,10 @@ fn cell_at(m: &mut Module, operand: NodeId, coordinates: &[NodeId]) -> NodeId {
                         Some(field) => field.value,
                         None => {
                             let key = m.alloc(Node::Lit(Scalar::Str(m.resolve(*name).into())));
-                            build_call(m, "get", &[operand, key])
+                            graph::call(m, BuiltinId::Get, &[operand, key])
                         }
                     };
-                    (*name, build_call(m, "get", &[column, row[0]]))
+                    (*name, graph::call(m, BuiltinId::Get, &[column, row[0]]))
                 })
                 .collect();
             build_record(m, &fields)
@@ -372,7 +377,7 @@ fn draw_lanes(
             (name, mapped)
         })
         .collect();
-    if m.resolve(ctor) == "Dirac" {
+    if ctor == CatalogueId::Base(BuiltinId::Dirac) {
         // A point mass consumes no randomness.
         let [(_, value)] = *parameters else {
             return Err(refuse(mix.node, m, "Dirac takes one value"));
@@ -380,8 +385,8 @@ fn draw_lanes(
         return Ok((value, rng));
     }
     let input = build_record(m, &parameters);
-    let ctor = m.alloc(Node::Const(ctor));
-    let kernel = build_call(m, "broadcasted", &[ctor]);
+    let ctor = crate::density::constructor_tag(m, ctor);
+    let kernel = graph::call(m, BuiltinId::Broadcasted, &[ctor]);
     Ok(build_sample_term(m, kernel, input, rng, sample_name))
 }
 

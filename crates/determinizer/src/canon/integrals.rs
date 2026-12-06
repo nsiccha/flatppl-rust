@@ -1,5 +1,6 @@
 //! Name closed integrals before entering broadcast or quadrature scopes.
 
+use flatppl_core::BuiltinId;
 use std::collections::{HashMap, HashSet};
 
 use flatppl_core::{Binding, CallHead, Idx, Inputs, Module, Node, NodeId, Ref, RefNs};
@@ -82,7 +83,7 @@ pub(crate) fn hoist_integrals(m: &mut Module) -> bool {
 
 pub(crate) fn is_integral(m: &Module, id: NodeId) -> bool {
     matches!(m.node(id), Node::Call(c)
-        if matches!(c.head, CallHead::Builtin(h) if matches!(m.resolve(h), flatppl_core::LOG_INTEGRAL | flatppl_core::MASS_INTEGRAL)))
+        if matches!(c.head, CallHead::Builtin(h) if matches!(h, BuiltinId::LogIntegral | BuiltinId::MassIntegral)))
 }
 
 // A surviving broadcast/scan callable may bind a same-module reference, not
@@ -109,7 +110,9 @@ fn scoped_integrals(m: &Module, roots: impl Iterator<Item = NodeId>) -> HashSet<
             }
             continue;
         }
-        if let Node::Call(c) = m.node(id) {
+        if let Node::Call(c) = m.node(id)
+            && c.is_reification()
+        {
             let entries = match &c.inputs {
                 Some(Inputs::Spec(entries)) => entries.as_ref(),
                 Some(Inputs::Auto) => m.auto_inputs_of(id).unwrap_or_default(),
@@ -151,10 +154,7 @@ pub(crate) fn is_closed(m: &Module, root: NodeId, inputs: &[Ref]) -> bool {
                 }
                 continue;
             }
-            Node::Call(c)
-                if matches!(c.head, CallHead::Builtin(h)
-                if m.resolve(h) == flatppl_core::INTEGRATION_POINT) =>
-            {
+            Node::Call(c) if matches!(c.head, CallHead::Builtin(BuiltinId::IntegrationPoint)) => {
                 if !bound.contains(&Some(id)) {
                     return false;
                 }

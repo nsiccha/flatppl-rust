@@ -1,5 +1,5 @@
 use crate::{emit::broadcast, family::Observation};
-use flatppl_convert::Builder;
+use flatppl_convert::{Builder, exponentially_modified_normal_logpdf};
 use flatppl_core::NodeId;
 
 fn parameters(observation: Observation<'_>) -> (NodeId, NodeId) {
@@ -32,8 +32,7 @@ pub(crate) fn log_density(b: &mut Builder<'_>, observation: Observation<'_>, y: 
     let rate = b.call("divide", &[one, beta]);
     let location = b.call("sub", &[observation.mu, beta]);
     let residual = b.call("sub", &[y, location]);
-    let score =
-        flatppl_determinizer::exponentially_modified_normal_logpdf(b.m, rate, sigma, residual);
+    let score = exponentially_modified_normal_logpdf(b.m, rate, sigma, residual);
     let valid = b.call("land", &[sigma_valid, beta_valid]);
     let zero_mass = b.lit_real(f64::NEG_INFINITY);
     b.call("ifelse", &[valid, score, zero_mass])

@@ -21,6 +21,7 @@
 
 use std::collections::HashSet;
 
+use flatppl_core::BuiltinId;
 use flatppl_core::{CallHead, Module, Node, NodeId};
 
 use crate::Diagnostic;
@@ -108,10 +109,7 @@ fn scan(
 
         pending.push(Work::Leave(id, axes));
 
-        let head = match c.head {
-            CallHead::Builtin(h) => Some(m.resolve(h)),
-            CallHead::User(_) => None,
-        };
+        let head = c.head.bare_name(m);
         match head {
             // `aggregate(f_reduction, output_axes, expr)` /
             // `metricsum(metric, output_axes, expr)` (spec §04).
@@ -169,7 +167,7 @@ fn scan(
 /// "]"` admits no empty form, while "Unlike `ArrayLiteral`, `AxisList` may be
 /// empty".
 fn is_axis_list(m: &Module, c: &flatppl_core::Call) -> bool {
-    if !matches!(c.head, CallHead::Builtin(h) if m.resolve(h) == "vector") {
+    if !matches!(c.head, CallHead::Builtin(BuiltinId::Vector)) {
         return false;
     }
     if !c.named.is_empty() {

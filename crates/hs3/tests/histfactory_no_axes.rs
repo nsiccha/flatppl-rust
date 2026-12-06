@@ -9,6 +9,7 @@
 //! axis `min`/`max` — is covered separately.)
 
 const NO_AXES: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     { "name": "singlechannel_model", "type": "histfactory_dist",
       "samples": [

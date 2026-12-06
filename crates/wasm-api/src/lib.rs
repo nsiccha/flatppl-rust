@@ -19,6 +19,10 @@
 
 pub mod bundle;
 pub use bundle::{ZipBundle, pack_bundle};
+mod derivatives;
+pub use derivatives::expand_derivatives_str;
+mod inference;
+pub use inference::prepare_inference_target_str;
 
 /// Convert a model document to FlatPPL source text.
 ///
@@ -35,7 +39,7 @@ pub fn convert_str(input: &str, from: &str, to: &str) -> Result<String, String> 
         ));
     }
     let module = match from {
-        "pyhf" => flatppl_hs3::read_pyhf(input).map_err(|e| format!("pyhf import: {e}"))?,
+        "pyhf" => flatppl_pyhf::read_pyhf(input).map_err(|e| format!("pyhf import: {e}"))?,
         "hs3" => flatppl_hs3::read_hs3(input).map_err(|e| format!("hs3 import: {e}"))?,
         "formula" => convert_formula(input, None)?.module,
         other => {
@@ -137,6 +141,16 @@ mod wasm {
     }
 
     #[wasm_bindgen]
+    pub fn expand_derivatives(request: &str) -> Result<String, JsError> {
+        super::expand_derivatives_str(request).map_err(|error| JsError::new(&error))
+    }
+
+    #[wasm_bindgen]
+    pub fn prepare_inference_target(request: &str) -> Result<String, JsError> {
+        super::prepare_inference_target_str(request).map_err(|error| JsError::new(&error))
+    }
+
+    #[wasm_bindgen]
     pub fn import_formula(input: &str, data_ipc: Option<Vec<u8>>) -> Result<String, JsError> {
         super::import_formula_str(input, data_ipc.as_deref()).map_err(|error| JsError::new(&error))
     }
@@ -162,7 +176,14 @@ mod tests {
     use super::{convert_str, export_math_str};
 
     // A real pyhf workspace, shared with the hs3 crate's own tests.
-    const PYHF_2BIN: &str = include_str!("../../hs3/tests/fixtures/2bin_1channel.json");
+    const PYHF_2BIN: &str = include_str!("../../pyhf/tests/fixtures/2bin_1channel.json");
+
+    #[test]
+    fn hs3_converts_an_inline_zero_as_an_observation() {
+        let source = r#"{"metadata":{"hs3_version":"0.3"},"distributions":[{"name":"g","type":"gaussian_dist","x":"x","mean":"mu","sigma":1}],"likelihoods":[{"name":"L","distributions":["g"],"data":[0]}]}"#;
+        let out = convert_str(source, "hs3", "flatppl").unwrap();
+        assert!(out.contains("L = likelihoodof("), "{out}");
+    }
 
     #[test]
     fn export_math_writes_a_document_in_the_requested_format() {

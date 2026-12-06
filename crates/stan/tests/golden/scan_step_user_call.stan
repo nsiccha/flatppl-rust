@@ -5,19 +5,18 @@ functions {
 }
 data {
   int<lower=0> N;
-  int<lower=0> N_u_data;
   vector[N] y;
-  vector[N_u_data] u_data;
+  vector[N] u_data;
 }
 parameters {
   real omega;
 }
 model {
-  vector[N_u_data] states_m;
+  vector[N] states_m;
   {
     real m = 0;
     real p = 1;
-    for (t in 1:N_u_data) {
+    for (t in 1:N) {
       real u = u_data[t];
       real g = (omega / scale(p));
       m = m + g * (u - m);

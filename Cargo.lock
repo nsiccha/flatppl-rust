@@ -807,6 +807,7 @@ dependencies = [
  "flatppl-core",
  "flatppl-determinizer",
  "flatppl-infer",
+ "flatppl-optimise",
  "flatppl-syntax",
 ]
 
@@ -841,6 +842,7 @@ dependencies = [
  "flatppl-lint",
  "flatppl-mathdoc",
  "flatppl-optimise",
+ "flatppl-pyhf",
  "flatppl-stablehlo",
  "flatppl-stan",
  "flatppl-syntax",
@@ -856,8 +858,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "flatppl-coordinates"
+version = "0.1.0"
+dependencies = [
+ "flatppl-core",
+ "serde",
+]
+
+[[package]]
 name = "flatppl-core"
 version = "0.1.0"
+dependencies = [
+ "ron",
+ "serde",
+]
 
 [[package]]
 name = "flatppl-data"
@@ -867,6 +881,7 @@ dependencies = [
  "arrow-ipc",
  "arrow-schema",
  "csv",
+ "flatppl-core",
  "half",
  "serde",
  "serde_json",
@@ -876,6 +891,7 @@ dependencies = [
 name = "flatppl-determinizer"
 version = "0.1.0"
 dependencies = [
+ "flatppl-convert",
  "flatppl-core",
  "flatppl-flatpir",
  "flatppl-infer",
@@ -915,7 +931,6 @@ dependencies = [
  "flatppl-convert",
  "flatppl-core",
  "flatppl-data",
- "flatppl-determinizer",
  "flatppl-infer",
  "flatppl-syntax",
  "nalgebra",
@@ -927,15 +942,17 @@ dependencies = [
 name = "flatppl-host"
 version = "0.1.0"
 dependencies = [
+ "flatppl-autodiff",
  "flatppl-bundle",
+ "flatppl-coordinates",
  "flatppl-core",
  "flatppl-data",
  "flatppl-determinizer",
  "flatppl-fileaccess",
  "flatppl-formula",
- "flatppl-hs3",
  "flatppl-infer",
  "flatppl-mathdoc",
+ "flatppl-pyhf",
  "flatppl-stablehlo",
  "flatppl-syntax",
  "serde",
@@ -949,6 +966,7 @@ version = "0.1.0"
 dependencies = [
  "flatppl-convert",
  "flatppl-core",
+ "flatppl-pyhf",
  "flatppl-syntax",
  "serde",
  "serde_json",
@@ -1025,6 +1043,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "flatppl-pyhf"
+version = "0.1.0"
+dependencies = [
+ "flatppl-convert",
+ "flatppl-core",
+ "flatppl-syntax",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "flatppl-python-api"
 version = "0.1.0"
 dependencies = [
@@ -1073,10 +1102,19 @@ dependencies = [
 name = "flatppl-wasm-api"
 version = "0.1.0"
 dependencies = [
+ "flatppl-autodiff",
  "flatppl-bundle",
+ "flatppl-coordinates",
+ "flatppl-core",
+ "flatppl-data",
+ "flatppl-determinizer",
+ "flatppl-fileaccess",
  "flatppl-formula",
  "flatppl-hs3",
+ "flatppl-infer",
  "flatppl-mathdoc",
+ "flatppl-pyhf",
+ "flatppl-stablehlo",
  "flatppl-syntax",
  "serde",
  "serde_json",

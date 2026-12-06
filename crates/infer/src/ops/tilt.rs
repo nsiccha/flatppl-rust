@@ -1,6 +1,7 @@
 //! §06 tilt preserves the base variate and normalizes at each kernel input.
 
 use super::*;
+use flatppl_core::BuiltinId;
 
 pub(super) fn call_type(inf: &mut Inferencer<'_, '_>, id: NodeId, args: &[ArgInfo]) -> Type {
     let [source, base] = args else {
@@ -61,10 +62,7 @@ pub(super) fn result_type(inf: &mut Inferencer<'_, '_>, node: NodeId) -> Option<
             Node::Ref(r) if r.ns == RefNs::SelfMod => {
                 node = inf.module.binding(inf.module.binding_by_name(r.name)?).rhs;
             }
-            Node::Call(call)
-                if matches!(call.head, CallHead::Builtin(op)
-                if inf.module.resolve(op) == "tilt") =>
-            {
+            Node::Call(call) if matches!(call.head, CallHead::Builtin(BuiltinId::Tilt)) => {
                 let base = *call.args.get(1)?;
                 let ty = inf.lookup_type(base)?.clone();
                 return component_variate(inf, base, &ty).map(|domain| Type::Measure {

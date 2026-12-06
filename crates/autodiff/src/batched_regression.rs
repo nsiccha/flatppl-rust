@@ -1,39 +1,45 @@
 //! Lift derivative templates over outer broadcast frames.
 
-use flatppl_core::graph::{build_call, expect_builtin_call, fold_add};
+use flatppl_core::graph;
+use flatppl_core::graph::fold_add;
+use flatppl_core::member::members::Regression;
+use flatppl_core::{BuiltinId, ConstRef};
+use flatppl_core::{CatalogueId, MemberId};
 use flatppl_core::{Dim, Module, Node, NodeId, Type};
 
-use crate::{Emitter, Error, Key, Mode, Query, Step, callbacks, contract, real, rules, tensor};
+use crate::{Boundary, Emitter, Error, Key, Mode, Step, callbacks, contract, real, rules, tensor};
 
-pub(super) fn rule(name: &str) -> Option<(&'static str, &'static [&'static str])> {
-    Some(match name {
-        "NormalGLM" => ("Normal GLM log density", &["x", "alpha", "beta", "sigma"]),
-        "CategoricalLogitGLM" => ("Categorical GLM log density", &["x", "alpha", "beta"]),
-        "OrderedLogitGLM" => ("Ordered GLM log density", &["x", "beta", "cutpoints"]),
-        "BernoulliLogitGLM" => ("Bernoulli GLM log density", &["x", "alpha", "beta"]),
-        "BinomialLogitGLM" => ("Binomial GLM log density", &["x", "alpha", "beta", "n"]),
-        "PoissonLogGLM" => ("Poisson GLM log density", &["x", "alpha", "beta"]),
-        "NegativeBinomial2LogGLM" => (
+pub(super) fn rule(tag: CatalogueId) -> Option<(&'static str, &'static [&'static str])> {
+    let CatalogueId::Member(MemberId::Regression(glm)) = tag else {
+        return None;
+    };
+    Some(match glm {
+        Regression::NormalGLM => ("Normal GLM log density", &["x", "alpha", "beta", "sigma"]),
+        Regression::CategoricalLogitGLM => ("Categorical GLM log density", &["x", "alpha", "beta"]),
+        Regression::OrderedLogitGLM => ("Ordered GLM log density", &["x", "beta", "cutpoints"]),
+        Regression::BernoulliLogitGLM => ("Bernoulli GLM log density", &["x", "alpha", "beta"]),
+        Regression::BinomialLogitGLM => ("Binomial GLM log density", &["x", "alpha", "beta", "n"]),
+        Regression::PoissonLogGLM => ("Poisson GLM log density", &["x", "alpha", "beta"]),
+        Regression::NegativeBinomial2LogGLM => (
             "NegativeBinomial2 GLM log density",
             &["x", "alpha", "beta", "psi"],
         ),
-        "StudentTGLM" => (
+        Regression::StudentTGLM => (
             "StudentT GLM log density",
             &["x", "alpha", "beta", "sigma", "nu"],
         ),
-        "GammaLogGLM" => ("Gamma GLM log density", &["x", "alpha", "beta", "shape"]),
-        "BetaLogitGLM" => ("Beta GLM log density", &["x", "alpha", "beta", "precision"]),
-        _ => return None,
+        Regression::GammaLogGLM => ("Gamma GLM log density", &["x", "alpha", "beta", "shape"]),
+        Regression::BetaLogitGLM => ("Beta GLM log density", &["x", "alpha", "beta", "precision"]),
     })
 }
 
-fn is_const(module: &Module, id: NodeId, name: &str) -> bool {
-    matches!(module.node(id), Node::Const(symbol) if module.resolve(*symbol) == name)
+fn is_const(module: &Module, id: NodeId, op: BuiltinId) -> bool {
+    module.const_ref(id) == Some(ConstRef::Builtin(op))
 }
 
 pub(super) fn operands(
     module: &Module,
-    query: &Query<'_>,
+    query: &Boundary,
     node: NodeId,
 ) -> Option<(&'static str, Vec<NodeId>)> {
     if let Some(operands) = structural_operands(module, query, node) {
@@ -43,21 +49,21 @@ pub(super) fn operands(
     {
         (mapped.tag, mapped.fields, mapped.observation)
     } else {
-        let call = expect_builtin_call(module, node, "broadcast")?;
+        let call = graph::expect_call(module, node, BuiltinId::Broadcast)?;
         let [head, tag, params, observation] = *call.args else {
             return None;
         };
-        if !call.named.is_empty() || !is_const(module, head, "builtin_logdensityof") {
+        if !call.named.is_empty() || !is_const(module, head, BuiltinId::BuiltinLogdensityof) {
             return None;
         }
         let Key::Node(params) = query.key(module, params).ok()? else {
             return None;
         };
-        let params = expect_builtin_call(module, params, "broadcast")?;
+        let params = graph::expect_call(module, params, BuiltinId::Broadcast)?;
         let [record] = *params.args else {
             return None;
         };
-        if !is_const(module, record, "record") {
+        if !is_const(module, record, BuiltinId::Record) {
             return None;
         }
         (
@@ -70,10 +76,7 @@ pub(super) fn operands(
             observation,
         )
     };
-    let Node::Const(family) = module.node(tag) else {
-        return None;
-    };
-    let (op, names) = rule(module.resolve(*family))?;
+    let (op, names) = rule(CatalogueId::of_const(module.const_ref(tag)?)?)?;
     let mut values = names
         .iter()
         .map(|name| {
@@ -88,10 +91,10 @@ pub(super) fn operands(
 
 fn structural_operands(
     module: &Module,
-    query: &Query<'_>,
+    query: &Boundary,
     node: NodeId,
 ) -> Option<(&'static str, Vec<NodeId>)> {
-    let call = expect_builtin_call(module, node, "broadcast")?;
+    let call = graph::expect_call(module, node, BuiltinId::Broadcast)?;
     let (&head, positional) = call.args.split_first()?;
     let Key::Node(head) = query.key(module, head).ok()? else {
         return None;
@@ -172,7 +175,7 @@ pub(super) fn pushforward<'a>(
                 .map(|&seed| (slot, seed))
         })
         .collect();
-    mapped(emitter, rules, step, Mode::Jvp, &seeds, false)
+    mapped(emitter, rules, step, Mode::Jvp, &seeds)
 }
 
 pub(super) fn pullback<'a>(
@@ -181,9 +184,8 @@ pub(super) fn pullback<'a>(
     step: &Step<'a>,
     slot: usize,
     bar: NodeId,
-    masked: bool,
 ) -> Result<NodeId, Error> {
-    let answer = mapped(emitter, rules, step, Mode::Vjp, &[(slot, bar)], masked)?;
+    let answer = mapped(emitter, rules, step, Mode::Vjp, &[(slot, bar)])?;
     let target = step.args[slot];
     let fail = || {
         Error::new(
@@ -199,7 +201,7 @@ pub(super) fn pullback<'a>(
         .ok_or_else(fail)?
         .to_vec();
     let Type::Array { shape, elem } = &ty else {
-        return Ok(build_call(&mut emitter.module, "sum", &[answer]));
+        return Ok(graph::call(&mut emitter.module, BuiltinId::Sum, &[answer]));
     };
     if **shape == frame {
         return Ok(answer);
@@ -239,21 +241,21 @@ fn reduce_array_cells(
         let size = if rank == 1 {
             one
         } else {
-            build_call(module, "vector", &vec![one; rank])
+            graph::call(module, BuiltinId::Vector, &vec![one; rank])
         };
-        return Some(build_call(module, "fill", &[reduced, size]));
+        return Some(graph::call(module, BuiltinId::Fill, &[reduced, size]));
     }
 
     let total = dims
         .iter()
         .try_fold(1_i64, |total, &dim| total.checked_mul(dim))?;
     let total = tensor::int(module, total);
-    let flat = build_call(module, "zeros", &[total]);
-    let flat = build_call(module, "indicesof0", &[flat]);
+    let flat = graph::call(module, BuiltinId::Zeros, &[total]);
+    let flat = graph::call(module, BuiltinId::Indicesof0, &[flat]);
     let size: Vec<_> = dims.iter().map(|&dim| tensor::int(module, dim)).collect();
-    let size = build_call(module, "vector", &size);
+    let size = graph::call(module, BuiltinId::Vector, &size);
     let order: Vec<_> = (1..=rank).map(|i| tensor::int(module, i as i64)).collect();
-    let order = build_call(module, "vector", &order);
+    let order = graph::call(module, BuiltinId::Vector, &order);
     let mut captures = Vec::new();
     let values = callbacks::callback_input(module, "reduced", &mut captures);
     let mut selectors = Vec::with_capacity(kept.len());
@@ -262,10 +264,10 @@ fn reduce_array_cells(
         let stride: i64 = dims[i + 1..].iter().product();
         let stride = tensor::int(module, stride);
         let dim = tensor::int(module, dims[i]);
-        let positions = tensor::broadcast(module, "div", &[flat, stride]);
-        let positions = tensor::broadcast(module, "mod", &[positions, dim]);
-        let positions = tensor::broadcast(module, "add", &[positions, one]);
-        let positions = build_call(module, "array", &[positions, size, order]);
+        let positions = tensor::broadcast(module, BuiltinId::Div, &[flat, stride]);
+        let positions = tensor::broadcast(module, BuiltinId::Mod, &[positions, dim]);
+        let positions = tensor::broadcast(module, BuiltinId::Add, &[positions, one]);
+        let positions = graph::call(module, BuiltinId::Array, &[positions, size, order]);
         coordinates.push(positions);
         selectors.push(callbacks::callback_input(
             module,
@@ -275,10 +277,10 @@ fn reduce_array_cells(
     }
     let cell = contract::indexed(module, values, &selectors);
     let function = callbacks::reify(module, cell, captures);
-    let singleton = build_call(module, "vector", &vec![one; rank]);
-    let held = build_call(module, "fill", &[reduced, singleton]);
+    let singleton = graph::call(module, BuiltinId::Vector, &vec![one; rank]);
+    let held = graph::call(module, BuiltinId::Fill, &[reduced, singleton]);
     let args: Vec<_> = [function, held].into_iter().chain(coordinates).collect();
-    Some(build_call(module, "broadcast", &args))
+    Some(graph::call(module, BuiltinId::Broadcast, &args))
 }
 
 fn kept_axes(frame: &[Dim], shape: &[Dim]) -> Option<(Vec<usize>, Vec<i64>)> {
@@ -307,7 +309,6 @@ fn mapped<'a>(
     step: &Step<'a>,
     mode: Mode,
     seeds: &[(usize, NodeId)],
-    masked: bool,
 ) -> Result<NodeId, Error> {
     let type_error = || Error::new(Some(step.node), "unknown broadcast operand or result type");
     // GLM rules use only their parameters and observation. Other lifted
@@ -332,6 +333,8 @@ fn mapped<'a>(
     m.set_type(cell_result, result_type.clone());
     let cell = Step {
         node: cell_result,
+        operator: step.operator,
+        law: step.law,
         op: step.op,
         args,
         targets: Vec::new(),
@@ -353,14 +356,8 @@ fn mapped<'a>(
     let terms: Result<Vec<_>, Error> = refs
         .into_iter()
         .map(|(slot, seed)| {
-            let result = cell
-                .rule(rules, mode, slot)?
-                .instantiate(emitter, &cell, seed, masked)?;
-            if masked {
-                Ok(mask_cell(&mut emitter.module, seed, result, &result_type))
-            } else {
-                Ok(result)
-            }
+            cell.rule(rules, mode, slot)?
+                .instantiate(emitter, &cell, seed)
         })
         .collect();
     emitter.inline = inline;
@@ -372,19 +369,5 @@ fn mapped<'a>(
         .chain(primal_result)
         .chain(seeds.iter().map(|&(_, seed)| seed))
         .collect();
-    Ok(build_call(m, "broadcast", &operands))
-}
-
-fn mask_cell(module: &mut Module, seed: NodeId, result: NodeId, result_type: &Type) -> NodeId {
-    let count = if *result_type == crate::REAL {
-        seed
-    } else {
-        let zeros = tensor::broadcast(module, "iszero", &[seed]);
-        let nonzeros = tensor::broadcast(module, "lnot", &[zeros]);
-        let nonzeros = tensor::broadcast(module, "real", &[nonzeros]);
-        build_call(module, "sum", &[nonzeros])
-    };
-    let inactive = build_call(module, "iszero", &[count]);
-    let zero = real(module, 0.0);
-    tensor::broadcast(module, "ifelse", &[inactive, zero, result])
+    Ok(graph::call(m, BuiltinId::Broadcast, &operands))
 }

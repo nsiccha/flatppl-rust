@@ -2,6 +2,10 @@
 
 use super::*;
 use crate::density::broadcast::{cell_input, map_body};
+use crate::density::builtin_op;
+use flatppl_core::BuiltinId;
+use flatppl_core::CatalogueId;
+use flatppl_core::graph;
 use flatppl_core::{Call, Dim};
 
 pub(super) fn lower(
@@ -10,13 +14,17 @@ pub(super) fn lower(
     rng: NodeId,
     sample_name: Option<Symbol>,
 ) -> Result<(NodeId, NodeId), RefuseError> {
-    let call = expect_builtin_call(m, node, "broadcast").unwrap().clone();
+    let call = graph::expect_call(m, node, BuiltinId::Broadcast)
+        .unwrap()
+        .clone();
     let Some((&head, args)) = call.args.split_first() else {
         return Err(refuse(node, m, "broadcast sample requires a kernel"));
     };
     let resolved_head = crate::density::resolve_ref_chain(m, head).0;
-    let vector_law = crate::crossmodule::std_module_member(m, resolved_head)
-        .is_some_and(|(module, _)| module == "regression");
+    let vector_law = matches!(
+        flatppl_core::graph::callee_member(m, resolved_head),
+        Some(flatppl_core::MemberId::Regression(_))
+    );
     let mut inputs = Vec::new();
     let mut actuals = Vec::new();
     let mut rank = None;
@@ -73,7 +81,7 @@ pub(super) fn lower(
         arg.value = bind(m, arg.value)?;
     }
     let head = match m.node(head) {
-        Node::Const(name) => CallHead::Builtin(*name),
+        Node::Const(name) => CallHead::of_symbol(m, *name),
         _ => CallHead::User(head),
     };
     let measure = m.alloc(Node::Call(Call {
@@ -97,7 +105,7 @@ pub(super) fn lower(
         }
         .sample(m, measure, rng, sample_name)
     } else {
-        let draw = build_call(m, "draw", &[measure]);
+        let draw = graph::call(m, BuiltinId::Draw, &[measure]);
         lower_draw(m, draw, rng, sample_name)
     }
 }
@@ -188,15 +196,15 @@ impl Scope {
                 "broadcast sampling requires a scalar row law",
             ));
         }
-        match builtin_name(m, measure) {
-            Some("locscale") => {
+        match builtin_op(m, measure) {
+            Some(BuiltinId::Locscale) => {
                 let (base, shift, scale) = scalar_locscale(m, measure)?;
                 return self.sample_map(m, base, rng, sample_name, |m, point| {
-                    let scaled = build_call(m, "mul", &[scale, point]);
-                    build_call(m, "add", &[scaled, shift])
+                    let scaled = graph::call(m, BuiltinId::Mul, &[scale, point]);
+                    graph::call(m, BuiltinId::Add, &[scaled, shift])
                 });
             }
-            Some("normalize") => {
+            Some(BuiltinId::Normalize) => {
                 if let Some((tag, parameters)) = restricted::parameters(m, measure) {
                     return Ok(self.sample_constructor(m, tag, parameters, rng, sample_name));
                 }
@@ -217,6 +225,7 @@ impl Scope {
                 "broadcast sample requires a supported scalar constructor",
             )
         })?;
+        let ctor = m.intern(ctor.name());
         Ok(self.sample_constructor(m, ctor, parameters, rng, sample_name))
     }
 
@@ -234,7 +243,7 @@ impl Scope {
             .collect::<Vec<_>>();
         let input = build_record(m, &parameters);
         let ctor = m.alloc(Node::Const(ctor));
-        let kernel = build_call(m, "broadcasted", &[ctor]);
+        let kernel = graph::call(m, BuiltinId::Broadcasted, &[ctor]);
         build_sample_term(m, kernel, input, rng, sample_name)
     }
 
@@ -260,8 +269,8 @@ impl Scope {
             crate::density::broadcast::placeholder(m, Type::Scalar(ScalarType::Integer));
         let (base_name, base_ref, base_point) = crate::density::broadcast::placeholder(m, domain);
         let one = m.alloc(Node::Lit(Scalar::Int(1)));
-        let is_atom = build_call(m, "equal", &[gate_point, one]);
-        let selected = build_call(m, "ifelse", &[is_atom, atom, base_point]);
+        let is_atom = graph::call(m, BuiltinId::Equal, &[gate_point, one]);
+        let selected = graph::call(m, BuiltinId::Ifelse, &[is_atom, atom, base_point]);
         let value = map_body(
             m,
             selected,
@@ -315,15 +324,17 @@ struct ZeroAtomMixture {
 /// by 1 - p. The Bernoulli gate validates p and an independent base draw is
 /// taken in every lane so key advancement is well defined at either endpoint.
 fn zero_atom_mixture(m: &mut Module, measure: NodeId) -> Option<ZeroAtomMixture> {
-    let [inner] = *expect_builtin_call(m, measure, "normalize")?.args else {
+    let [inner] = *graph::expect_call(m, measure, BuiltinId::Normalize)?.args else {
         return None;
     };
-    let [first, second] = *expect_builtin_call(m, resolve_ref(m, inner).0, "superpose")?.args
+    let [first, second] =
+        *graph::expect_call(m, resolve_ref(m, inner).0, BuiltinId::Superpose)?.args
     else {
         return None;
     };
     let component = |node| {
-        let [weight, law] = *expect_builtin_call(m, resolve_ref(m, node).0, "weighted")?.args
+        let [weight, law] =
+            *graph::expect_call(m, resolve_ref(m, node).0, BuiltinId::Weighted)?.args
         else {
             return None;
         };
@@ -334,14 +345,15 @@ fn zero_atom_mixture(m: &mut Module, measure: NodeId) -> Option<ZeroAtomMixture>
         return None;
     }
     let (complement, base) = component(second)?;
-    let [atom] = *expect_builtin_call(m, dirac, "Dirac")?.args else {
+    let [atom] = *graph::expect_call(m, dirac, BuiltinId::Dirac)?.args else {
         return None;
     };
     let atom = resolve_ref(m, atom).0;
     if !matches!(m.node(atom), Node::Lit(Scalar::Int(0) | Scalar::Real(0.0))) {
         return None;
     }
-    let [one, probability] = *expect_builtin_call(m, resolve_ref(m, complement).0, "sub")?.args
+    let [one, probability] =
+        *graph::expect_call(m, resolve_ref(m, complement).0, BuiltinId::Sub)?.args
     else {
         return None;
     };
@@ -355,7 +367,7 @@ fn zero_atom_mixture(m: &mut Module, measure: NodeId) -> Option<ZeroAtomMixture>
     if crate::density::static_real(m, one) != Some(1.0) || !same_weight {
         return None;
     }
-    flatppl_infer::distribution_param_ranks(builtin_name(m, base)?)?;
+    flatppl_infer::distribution_param_ranks_of(CatalogueId::Base(builtin_op(m, base)?))?;
     let Type::Measure {
         domain,
         mass: flatppl_core::Mass::Normalized,

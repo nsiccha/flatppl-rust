@@ -18,6 +18,7 @@ use flatppl_syntax::{Syntax, parse, print_with};
 // ---------------------------------------------------------------------------
 
 const DENSITY_FUNCTION_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "functions": [
     {
       "name": "my_gauss_fn",
@@ -84,6 +85,7 @@ fn density_function_dist_converts() {
 // ---------------------------------------------------------------------------
 
 const LOG_DENSITY_FUNCTION_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "functions": [
     {
       "name": "log_gauss_fn",
@@ -146,6 +148,7 @@ fn log_density_function_dist_converts() {
 // ---------------------------------------------------------------------------
 
 const GENERIC_DIST_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {
       "name": "inline_gauss",
@@ -197,6 +200,7 @@ fn generic_dist_converts() {
 // ---------------------------------------------------------------------------
 
 const PRODUCT_FUNCTION_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "functions": [
     {
       "name": "prod_fn",
@@ -252,6 +256,7 @@ fn product_function_converts() {
 // ---------------------------------------------------------------------------
 
 const SUM_FUNCTION_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "functions": [
     {
       "name": "sum_fn",
@@ -310,6 +315,7 @@ fn sum_function_converts() {
 // ---------------------------------------------------------------------------
 
 const GENERIC_EXPR_FREE_PARAMS_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {"name": "g2", "type": "gaussian_dist", "mean": "mean", "sigma": "sigma", "x": "x"},
     {"name": "genpdf", "type": "generic_dist",
@@ -375,6 +381,7 @@ fn generic_expr_free_params_declared() {
 // ---------------------------------------------------------------------------
 
 const GENERIC_EXPR_NO_DOMAIN_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {"name": "genpdf", "type": "generic_dist",
      "expression": "exp(-0.5 * (x - shift) ^ 2)"}
@@ -415,6 +422,7 @@ fn generic_expr_free_param_defaults_to_reals() {
 // ---------------------------------------------------------------------------
 
 const PI_EXPR_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {
       "name": "pi_dist",
@@ -474,6 +482,7 @@ fn pi_constant_inlined_in_generic_dist() {
 #[test]
 fn expr_erf_lowers_to_special_functions() {
     const JSON: &str = r#"{
+      "metadata":{"hs3_version":"0.2"},
       "functions": [
         {"name": "eff", "type": "generic_function", "expression": "erf(x)", "x": "x"}
       ]
@@ -492,6 +501,7 @@ fn expr_erf_lowers_to_special_functions() {
 #[test]
 fn expr_erfc_lowers_to_special_functions() {
     const JSON: &str = r#"{
+      "metadata":{"hs3_version":"0.2"},
       "functions": [
         {"name": "eff", "type": "generic_function", "expression": "erfc(x)", "x": "x"}
       ]
@@ -516,6 +526,7 @@ fn expr_erfc_lowers_to_special_functions() {
 // ---------------------------------------------------------------------------
 
 const PIECEWISE_TERNARY_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {"name": "pw", "type": "generic_dist",
      "expression": "x > 0.0 ? exp(-x) : 0.0"}
@@ -575,6 +586,7 @@ fn generic_dist_piecewise_ternary_converts() {
 // ---------------------------------------------------------------------------
 
 const FUNCTION_OPERANDS_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "functions": [
     {"name": "poly_fn", "type": "polynomial", "coefficients": ["a0", "a1"], "x": "y"},
     {"name": "sum_over_obs", "type": "sum", "summands": ["a0", "y"]},
@@ -686,6 +698,7 @@ fn a_fold_over_an_observable_is_a_lambda() {
 // ---------------------------------------------------------------------------
 
 const APPLIED_FUNCTION_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "functions": [
     {"name": "fy_gen", "type": "generic_function", "expression": "a0 + a1 * y"},
     {"name": "fy_poly", "type": "polynomial", "coefficients": ["a0", "a1"], "x": "y"},

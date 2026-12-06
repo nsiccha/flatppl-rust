@@ -12,6 +12,7 @@ use flatppl_syntax::{Syntax, parse, print_with};
 // ---------------------------------------------------------------------------
 
 const GENNORMAL_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {
       "name": "gn_dist",
@@ -60,6 +61,7 @@ fn generalized_normal_converts() {
 // ---------------------------------------------------------------------------
 
 const MVNORMAL_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {
       "name": "mv_dist",
@@ -107,6 +109,7 @@ fn multivariate_normal_converts() {
 // ---------------------------------------------------------------------------
 
 const CB_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {
       "name": "cb_dist",
@@ -163,6 +166,7 @@ fn crystalball_single_sided_converts() {
 // ---------------------------------------------------------------------------
 
 const DSCB_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {
       "name": "dscb_dist",
@@ -223,6 +227,7 @@ fn crystalball_double_sided_converts() {
 // ---------------------------------------------------------------------------
 
 const ARGUS_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {
       "name": "argus_d",
@@ -272,6 +277,7 @@ fn argus_converts() {
 // ---------------------------------------------------------------------------
 
 const LANDAU_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {
       "name": "lx",
@@ -320,6 +326,7 @@ fn landau_converts() {
 // ---------------------------------------------------------------------------
 
 const MIXTURE_EXTENDED_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {
       "name": "g1",
@@ -395,6 +402,7 @@ fn mixture_extended_converts() {
 // ---------------------------------------------------------------------------
 
 const MIXTURE_NONEXTENDED_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {
       "name": "h1",
@@ -456,6 +464,7 @@ fn mixture_nonextended_converts() {
 // ---------------------------------------------------------------------------
 
 const RBW_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {
       "name": "rbw",
@@ -493,6 +502,7 @@ fn relativistic_breit_wigner_still_deferred() {
 // ---------------------------------------------------------------------------
 
 const RATE_EXTENDED_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {
       "name": "shape_dist",
@@ -545,6 +555,7 @@ fn rate_extended_dist_converts() {
 // ---------------------------------------------------------------------------
 
 const RATE_DENSITY_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "functions": [
     {
       "name": "my_density",
@@ -591,6 +602,7 @@ fn rate_density_dist_converts() {
 // ---------------------------------------------------------------------------
 
 const BINCOUNTS_EXTENDED_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {
       "name": "bshape",
@@ -647,6 +659,7 @@ fn bincounts_extended_dist_converts() {
 // ---------------------------------------------------------------------------
 
 const BINCOUNTS_EDGES_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {
       "name": "eshape",
@@ -700,6 +713,7 @@ fn bincounts_extended_edges_form_converts() {
 // ---------------------------------------------------------------------------
 
 const BINCOUNTS_MULTIAXIS_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {
       "name": "mshape",
@@ -743,6 +757,7 @@ fn bincounts_multiaxis_returns_error() {
 // ---------------------------------------------------------------------------
 
 const BINCOUNTS_DENSITY_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "functions": [
     {
       "name": "flat_fn",
@@ -790,6 +805,7 @@ fn bincounts_density_dist_converts() {
 // ---------------------------------------------------------------------------
 
 const POLYNOMIAL_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {
       "name": "poly_d",
@@ -845,6 +861,7 @@ fn polynomial_dist_converts() {
 // ---------------------------------------------------------------------------
 
 const BB_LITE_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {
       "name": "bb_constraint",
@@ -891,12 +908,13 @@ fn barlow_beeston_lite_poisson_constraint_converts() {
 }
 
 // ---------------------------------------------------------------------------
-// chebychev_dist → normalize(truncate(weighted(functionof(WEIGHT, x=_x_), Lebesgue(reals)), interval(lo, hi)))
+// chebychev_dist → normalize(weighted(functionof(WEIGHT, x=_x_), Lebesgue(interval(lo, hi))))
 // WEIGHT = add(1.0, Σ mul(cᵢ, poly.chebyshev(i, t)))
 // t = div(sub(mul(2.0, _x_), lo+hi), hi-lo)
 // ---------------------------------------------------------------------------
 
 const CHEBY_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {"name": "bkg", "type": "chebychev_dist", "coefficients": ["c0","c1"], "x": "m"}
   ],
@@ -918,17 +936,13 @@ fn chebychev_converts() {
         text.contains("poly.chebyshev("),
         "must use qualified poly.chebyshev (not a bare chebyshev that collides with distances): {text}"
     );
-    // Lowering is normalize(truncate(weighted(functionof(...)), interval(lo,hi))).
-    // Assert the truncation to the observable interval, not just normalize — a
-    // dropped truncate would otherwise pass silently.
-    assert!(text.contains("normalize"), "must be normalized: {text}");
     assert!(
-        text.contains("truncate(weighted(functionof("),
-        "must truncate the weighted functionof over the observable interval: {text}"
+        text.contains("bkg = normalize(weighted(functionof("),
+        "expected the normalized Chebyshev series: {text}"
     );
     assert!(
-        text.contains("interval(0.0, 10.0)"),
-        "truncation interval must carry the declared [min, max] bounds: {text}"
+        text.contains("Lebesgue(interval(0.0, 10.0))"),
+        "expected the observable range as integration bounds: {text}"
     );
     assert!(
         text.contains("c0") && text.contains("c1"),
@@ -944,6 +958,7 @@ fn chebychev_converts() {
 // pointwise reweighting — no premature normalize/truncate.
 // ---------------------------------------------------------------------------
 const EFFPROD_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {"name": "m", "type": "exponential_dist", "c": "lam", "x": "t"},
     {"name": "me", "type": "efficiency_product_pdf_dist", "eff": "effn", "pdf": "m"}
@@ -989,6 +1004,7 @@ fn efficiency_product_pdf_converts() {
 // this (its polynomial coefficients are ["1.0", "a"]).
 // ---------------------------------------------------------------------------
 const STRING_LITERAL_COEFF_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {"name": "px", "type": "polynomial_dist", "coefficients": ["1.0", "a"], "x": "x"}
   ],
@@ -1025,6 +1041,7 @@ fn string_literal_coefficient_lowers_to_literal_not_param() {
 // hardcoding "x". rf703's `eff` and rf210's angular generic_dist hit this.
 // ---------------------------------------------------------------------------
 const GENERIC_NONX_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {"name": "g", "type": "generic_dist", "expression": "1 + sin(2 * psi)"}
   ],
@@ -1060,6 +1077,7 @@ fn generic_dist_infers_non_x_observable() {
 }
 
 const GENERIC_FN_OBS_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {"name": "m", "type": "gaussian_dist", "mean": "mu", "sigma": 1.0, "x": "t"}
   ],
@@ -1096,6 +1114,7 @@ fn generic_function_of_observable_is_a_lambda() {
 #[test]
 fn rf309_conditional_gaussian_lowers_to_joint_normalized_density() {
     let hs3 = r#"{
+      "metadata":{"hs3_version":"0.2"},
       "distributions": [{"name":"model","type":"gaussian_dist","x":"x","sigma":"sigma","mean":"fy"}],
       "functions": [{"name":"fy","type":"generic_function","expression":"a0-a1*sqrt(10*abs(y))"}],
       "domains": [{"name":"d","type":"product_domain","axes":[
@@ -1141,6 +1160,7 @@ fn rf309_conditional_gaussian_lowers_to_joint_normalized_density() {
 #[test]
 fn rf309_dataset_selection_picks_the_matching_axis_set_not_document_order() {
     let hs3 = r#"{
+      "metadata":{"hs3_version":"0.2"},
       "distributions": [
         {"name":"model3","type":"product_dist","factors":["model","gz"]},
         {"name":"model","type":"gaussian_dist","x":"x","sigma":"sigma","mean":"fy"},
@@ -1186,6 +1206,7 @@ fn rf309_dataset_selection_picks_the_matching_axis_set_not_document_order() {
 #[test]
 fn conditional_dist_without_observable_record_fails_loud() {
     let hs3 = r#"{
+      "metadata":{"hs3_version":"0.2"},
       "distributions": [{"name":"model","type":"gaussian_dist","x":"x","sigma":"sigma","mean":"fy"}],
       "functions": [{"name":"fy","type":"generic_function","expression":"a0-a1*sqrt(10*abs(y))"}],
       "data": [{"name":"modelData","type":"unbinned","axes":[{"name":"x"},{"name":"y"}],"entries":[[0.0,0.0]]}]
@@ -1209,6 +1230,7 @@ fn conditional_dist_without_observable_record_fails_loud() {
 #[test]
 fn rf309_conditional_roundtrips_through_parser() {
     let hs3 = r#"{
+      "metadata":{"hs3_version":"0.2"},
       "distributions": [{"name":"model","type":"gaussian_dist","x":"x","sigma":"sigma","mean":"fy"}],
       "functions": [{"name":"fy","type":"generic_function","expression":"a0-a1*sqrt(10*abs(y))"}],
       "domains": [{"name":"d","type":"product_domain","axes":[

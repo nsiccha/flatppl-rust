@@ -322,7 +322,7 @@ fn is_flatpdl_rejects_a_free_call_head_without_inference() {
     let arg = m.alloc(Node::Lit(Scalar::Real(1.0)));
     let head = m.intern("nromal");
     let call = m.alloc(Node::Call(Call {
-        head: CallHead::Builtin(head),
+        head: CallHead::Unresolved(head),
         args: Box::new([arg]),
         named: Box::new([]),
         inputs: None,
@@ -387,7 +387,7 @@ fn is_flatpdl_rejects_a_constructor_outside_the_tag_slot() {
     let mut m = Module::new();
     let normal = m.intern("Normal");
     let tag = m.alloc(Node::Const(normal));
-    let rec_sym = m.intern("record");
+    let rec_sym = flatppl_core::BuiltinId::Record;
     let params = m.alloc(Node::Call(Call {
         head: CallHead::Builtin(rec_sym),
         args: Box::new([]),
@@ -396,7 +396,7 @@ fn is_flatpdl_rejects_a_constructor_outside_the_tag_slot() {
     }));
     let cb = m.intern("CrystalBall");
     let observed = m.alloc(Node::Const(cb));
-    let ld = m.intern("builtin_logdensityof");
+    let ld = flatppl_core::BuiltinId::BuiltinLogdensityof;
     let call = m.alloc(Node::Call(Call {
         head: CallHead::Builtin(ld),
         args: Box::new([tag, params, observed]),
@@ -425,7 +425,7 @@ fn is_flatpdl_rejects_a_constructor_outside_the_tag_slot() {
     let mut m2 = Module::new();
     let cb2 = m2.intern("CrystalBall");
     let tag2 = m2.alloc(Node::Const(cb2));
-    let rec2 = m2.intern("record");
+    let rec2 = flatppl_core::BuiltinId::Record;
     let params2 = m2.alloc(Node::Call(Call {
         head: CallHead::Builtin(rec2),
         args: Box::new([]),
@@ -433,7 +433,7 @@ fn is_flatpdl_rejects_a_constructor_outside_the_tag_slot() {
         inputs: None,
     }));
     let obs2 = m2.alloc(Node::Lit(Scalar::Real(0.5)));
-    let ld2 = m2.intern("builtin_logdensityof");
+    let ld2 = flatppl_core::BuiltinId::BuiltinLogdensityof;
     let call2 = m2.alloc(Node::Call(Call {
         head: CallHead::Builtin(ld2),
         args: Box::new([tag2, params2, obs2]),
@@ -454,5 +454,88 @@ fn is_flatpdl_rejects_a_constructor_outside_the_tag_slot() {
             .any(|n| matches!(n.kind, NonConformKind::FreeBareName))),
         "a constructor IN the tag slot must not be flagged; got: {:?}",
         is_flatpdl(&m2)
+    );
+}
+
+/// `builtin_logdensityof(<tag>, record(<fields> = 0.5), 1)`, built by hand
+/// because the parser has no spelling for a `%` tag.
+fn tagged_density(tag: &str, fields: &[&str]) -> flatppl_core::Module {
+    use flatppl_core::{Binding, Call, CallHead, Module, NamedArg, NamedKind, Node, Scalar};
+
+    let mut m = Module::new();
+    let tag = m.intern(tag);
+    let tag = m.alloc(Node::Const(tag));
+    let named: Vec<_> = fields
+        .iter()
+        .map(|field| {
+            let name = m.intern(field);
+            NamedArg {
+                kind: NamedKind::Field,
+                name,
+                value: m.alloc(Node::Lit(Scalar::Real(0.5))),
+            }
+        })
+        .collect();
+    let record = flatppl_core::BuiltinId::Record;
+    let params = m.alloc(Node::Call(Call {
+        head: CallHead::Builtin(record),
+        args: Box::new([]),
+        named: named.into_boxed_slice(),
+        inputs: None,
+    }));
+    let observed = m.alloc(Node::Lit(Scalar::Int(1)));
+    let density = flatppl_core::BuiltinId::BuiltinLogdensityof;
+    let call = m.alloc(Node::Call(Call {
+        head: CallHead::Builtin(density),
+        args: Box::new([tag, params, observed]),
+        named: Box::new([]),
+        inputs: None,
+    }));
+    let y = m.intern("y");
+    m.add_binding(Binding {
+        name: y,
+        rhs: call,
+        doc: None,
+        public: true,
+        synthetic: false,
+    });
+    m
+}
+
+/// A link density tag names a backend's lowered law. FlatPDL has no such law,
+/// so the tag slot refuses it under every option.
+#[test]
+fn is_flatpdl_refuses_a_link_density_tag() {
+    use flatppl_determinizer::{LoweringOptions, is_flatpdl_with_options};
+
+    let all = LoweringOptions {
+        numerical_integrals: true,
+        vector_sort: true,
+        restricted_sampling: true,
+        compact_log_cdf_difference: true,
+        ..LoweringOptions::default()
+    };
+    for law in flatppl_core::LinkDensity::ALL {
+        let m = tagged_density(law.tag(), law.fields());
+        for options in [&LoweringOptions::default(), &all] {
+            let v = is_flatpdl_with_options(&m, options)
+                .expect_err("a link density tag is not FlatPDL");
+            assert!(
+                v.iter()
+                    .any(|n| matches!(n.kind, NonConformKind::FreeBareName)
+                        && n.reason.contains(law.tag())),
+                "{}: {v:?}",
+                law.tag()
+            );
+        }
+    }
+    // The control: the same call with the law's constructor in the tag slot.
+    let m = tagged_density("Bernoulli", &["p"]);
+    assert!(
+        !is_flatpdl(&m).err().is_some_and(|v| v
+            .iter()
+            .any(|n| matches!(n.kind, NonConformKind::FreeBareName))),
+        "{:?}",
+        is_flatpdl(&m)
     );
 }

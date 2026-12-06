@@ -8,7 +8,9 @@
 //! it came from.
 
 use flatppl_core::graph::build_call;
-use flatppl_core::{Call, CallHead, Idx, Module, NamedArg, NamedKind, Node, NodeId};
+use flatppl_core::{
+    BuiltinId, Call, CallHead, Idx, Module, NamedArg, NamedKind, Node, NodeId, RefNs,
+};
 
 use crate::RulePolicy;
 
@@ -17,7 +19,24 @@ const LINKS: &[&str] = &["invlogit", "exp", "softmax"];
 
 /// Rulesets of the lowered stage and the density families each one reads.
 /// A run starts only when a loaded ruleset has a term to match.
-const RULESETS: &[(&str, &[&str])] = &[];
+const RULESETS: &[(&str, &[&str])] = &[(
+    "links",
+    &[
+        "Bernoulli",
+        "Binomial",
+        "Poisson",
+        "ContinuedPoisson",
+        "Categorical",
+    ],
+)];
+
+/// Operations of the guards and log rates the link rules read around a link.
+fn guard_op(op: &str, arity: usize) -> bool {
+    matches!(
+        (op, arity),
+        ("log" | "iszero", 1) | ("le" | "land" | "lor", 2) | ("ifelse", 3)
+    )
+}
 
 fn builtin<'a>(m: &'a Module, c: &Call) -> Option<&'a str> {
     match c.head {
@@ -59,6 +78,12 @@ pub(super) fn head(m: &Module, c: &Call) -> Option<(String, Vec<NodeId>)> {
     }
     match (builtin(m, c)?, c.args.as_ref()) {
         ("record", []) => record_head(m, c, "record"),
+        (link, &[x]) if LINKS.contains(&link) && c.named.is_empty() => {
+            Some((link.to_owned(), vec![x]))
+        }
+        (op, args) if c.named.is_empty() && guard_op(op, args.len()) => {
+            Some((op.to_owned(), args.to_vec()))
+        }
         ("builtin_logdensityof", &[family, params, observed]) if c.named.is_empty() => Some((
             format!("density.{}", constant(m, family)?),
             vec![params, observed],
@@ -71,6 +96,9 @@ pub(super) fn head(m: &Module, c: &Call) -> Option<(String, Vec<NodeId>)> {
             )),
             (link, args) if LINKS.contains(&link) && c.named.is_empty() && args.len() == 1 => {
                 Some((format!("broadcast.{link}"), args.to_vec()))
+            }
+            (op, args) if c.named.is_empty() && guard_op(op, args.len()) => {
+                Some((format!("broadcast.{op}"), args.to_vec()))
             }
             _ => None,
         },
@@ -96,10 +124,9 @@ fn record_call(m: &mut Module, names: &str, values: &[NodeId], op: Option<NodeId
         })
         .collect();
     let (head, args) = match op {
-        Some(op) => ("broadcast", vec![op]),
-        None => ("record", vec![]),
+        Some(op) => (BuiltinId::Broadcast, vec![op]),
+        None => (BuiltinId::Record, vec![]),
     };
-    let head = m.intern(head);
     m.alloc(Node::Call(Call {
         head: CallHead::Builtin(head),
         args: args.into(),
@@ -138,7 +165,238 @@ pub(super) fn rebuild(m: &mut Module, head: &str, args: &[NodeId]) -> Option<Nod
     None
 }
 
-/// Whether a loaded lowered ruleset can match a density in the module.
+/// A projected law of a family the link rules read whose record has a link
+/// field: the shape the StableHLO link rules match.
+pub(super) fn linked_law(terms: &[crate::engine::Term], term: &crate::engine::Term) -> bool {
+    use crate::engine::Term;
+    let Term::Call(head, children) = term else {
+        return false;
+    };
+    let [params, _] = children.as_slice() else {
+        return false;
+    };
+    link_law_head(head)
+        && matches!(&terms[*params], Term::Call(record, fields)
+            if record.strip_prefix("broadcast.").unwrap_or(record).starts_with("record.")
+                && fields.iter().any(|&field| link_term(terms, field).is_some()))
+}
+
+/// The link of a projected term, through a reducer's guard with a literal.
+fn link_term(terms: &[crate::engine::Term], mut id: usize) -> Option<&'static str> {
+    use crate::engine::Term;
+    loop {
+        let Term::Call(head, children) = &terms[id] else {
+            return None;
+        };
+        let op = head.strip_prefix("broadcast.").unwrap_or(head);
+        match (op, children.as_slice()) {
+            (link, [_]) if LINKS.contains(&link) => {
+                return LINKS.iter().find(|l| **l == link).copied();
+            }
+            ("ifelse", &[_, k, v]) if matches!(terms[k], Term::Real(_) | Term::Integer(_)) => {
+                id = v;
+            }
+            ("get" | "get0", &[x, _]) => id = x,
+            _ => return None,
+        }
+    }
+}
+
+/// A projected `log` of an `exp` or `softmax` link, or `iszero` of an `exp`: a
+/// reduced log rate or log probability.
+pub(super) fn reduced_log_rate_term(
+    terms: &[crate::engine::Term],
+    term: &crate::engine::Term,
+) -> bool {
+    use crate::engine::Term;
+    let Term::Call(head, children) = term else {
+        return false;
+    };
+    let &[x] = children.as_slice() else {
+        return false;
+    };
+    matches!(
+        (
+            head.strip_prefix("broadcast.").unwrap_or(head),
+            link_term(terms, x),
+        ),
+        ("log", Some("exp" | "softmax")) | ("iszero", Some("exp"))
+    )
+}
+
+/// A head the link rules replace by a stable form in the same class: a law of
+/// a link family, or `iszero` of an `exp` that underflows.
+pub(super) fn unstable_head(head: &str) -> bool {
+    link_law_head(head) || matches!(head, "iszero" | "broadcast.iszero")
+}
+
+/// A lowered density head of a family the link rules read.
+pub(super) fn link_law_head(head: &str) -> bool {
+    let head = head.strip_prefix("broadcast.").unwrap_or(head);
+    head.strip_prefix("density.").is_some_and(|family| {
+        RULESETS
+            .iter()
+            .any(|(_, families)| families.contains(&family))
+    })
+}
+
+/// The calls from `id` to its link call, `invlogit(x)` or `broadcast(invlogit, x)`,
+/// through bindings: the guards and gathers, then the link. A reducer's guard
+/// `ifelse(c, k, v)` with a literal `k` reads as `v`, and a gather `get(v, i)` as
+/// `v`: the link rules move each of them inside the link.
+fn link_path(m: &Module, mut id: NodeId) -> Option<(Vec<NodeId>, &'static str)> {
+    let mut path = vec![];
+    for _ in 0..8 {
+        match m.node(id) {
+            Node::Ref(r) if r.ns == RefNs::SelfMod => {
+                id = m.binding(m.binding_by_name(r.name)?).rhs
+            }
+            Node::Call(c) => {
+                let (link, args) = match (builtin(m, c)?, c.args.as_ref()) {
+                    ("broadcast", [op, args @ ..]) => (constant(m, *op)?, args),
+                    (head, args) => (head, args),
+                };
+                path.push(id);
+                match (link, args) {
+                    (link, [_]) if LINKS.contains(&link) => {
+                        return LINKS.iter().find(|l| **l == link).map(|&l| (path, l));
+                    }
+                    ("ifelse", &[_, k, v]) if matches!(m.node(k), Node::Lit(_)) => id = v,
+                    // A gather of a link's cells: the link rules move the link outside.
+                    ("get" | "get0", &[x, _]) => id = x,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The calls from each link field of a record, or of its broadcast, to its link.
+fn link_fields(m: &Module, id: NodeId) -> Vec<NodeId> {
+    let Node::Call(c) = m.node(id) else {
+        return vec![];
+    };
+    let record = match (builtin(m, c), c.args.as_ref()) {
+        (Some("record"), []) => true,
+        (Some("broadcast"), [op]) => constant(m, *op) == Some("record"),
+        _ => false,
+    };
+    if !record {
+        return vec![];
+    }
+    c.named
+        .iter()
+        .filter_map(|field| link_path(m, field.value).map(|(path, _)| path))
+        .flatten()
+        .collect()
+}
+
+/// `log(x)` or `iszero(x)`, or their broadcast, with `x` an `exp` link, or `log`
+/// of a `softmax`: the forms the sufficient-statistics reducers leave of a log
+/// rate or a log probability.
+fn reduced_log_rate(m: &Module, id: NodeId) -> bool {
+    reduced_log_rate_path(m, id).is_some()
+}
+
+/// The calls from a reduced log rate to its `exp` link.
+fn reduced_log_rate_path(m: &Module, id: NodeId) -> Option<Vec<NodeId>> {
+    let Node::Call(c) = m.node(id) else {
+        return None;
+    };
+    let (op, args) = match (builtin(m, c), c.args.as_ref()) {
+        (Some("broadcast"), [op, args @ ..]) => (constant(m, *op), args),
+        (head, args) => (head, args),
+    };
+    let (Some(op @ ("log" | "iszero")), &[x]) = (op, args) else {
+        return None;
+    };
+    let (path, link) = link_path(m, x)?;
+    (link == "exp" || (op == "log" && link == "softmax"))
+        .then(|| std::iter::once(id).chain(path).collect())
+}
+
+fn has_link_field(m: &Module, id: NodeId) -> bool {
+    !link_fields(m, id).is_empty()
+}
+
+/// Every law of a link family with a link parameter, with its record, its
+/// guards and its link calls, and every reduced log rate with its guards and
+/// its `exp`: the calls StableHLO projects by their lowered heads.
+pub(super) fn linked_nodes(m: &Module) -> std::collections::HashSet<NodeId> {
+    let mut linked = std::collections::HashSet::new();
+    for i in 0..m.node_count() {
+        let law = NodeId::from_usize(i);
+        if let Some(path) = reduced_log_rate_path(m, law) {
+            linked.extend(path);
+            continue;
+        }
+        let Node::Call(c) = m.node(law) else {
+            continue;
+        };
+        let params = match (builtin(m, c), c.args.as_ref()) {
+            (Some("builtin_logdensityof"), [family, params, _])
+                if constant(m, *family).is_some_and(link_family) =>
+            {
+                *params
+            }
+            (Some("broadcast"), [op, family, params, _])
+                if constant(m, *op) == Some("builtin_logdensityof")
+                    && constant(m, *family).is_some_and(link_family) =>
+            {
+                *params
+            }
+            _ => continue,
+        };
+        let links = link_fields(m, params);
+        if !links.is_empty() {
+            linked.extend([law, params]);
+            linked.extend(links);
+        }
+    }
+    // A generic projection keeps a broadcast `ifelse` or `land` opaque, and
+    // with it every link below. So the guards above a linked node project by
+    // their lowered heads too.
+    let mut grew = !linked.is_empty();
+    while grew {
+        grew = false;
+        for i in 0..m.node_count() {
+            let id = NodeId::from_usize(i);
+            if linked.contains(&id) {
+                continue;
+            }
+            let above = match m.node(id) {
+                Node::Ref(r) if r.ns == RefNs::SelfMod => m
+                    .binding_by_name(r.name)
+                    .is_some_and(|b| linked.contains(&m.binding(b).rhs)),
+                Node::Call(c) => {
+                    head(m, c).is_some_and(|(head, operands)| {
+                        guard_op(
+                            head.strip_prefix("broadcast.").unwrap_or(&head),
+                            operands.len(),
+                        )
+                    }) && c.args.iter().any(|a| linked.contains(a))
+                }
+                _ => false,
+            };
+            if above {
+                linked.insert(id);
+                grew = true;
+            }
+        }
+    }
+    linked
+}
+
+fn link_family(family: &str) -> bool {
+    RULESETS
+        .iter()
+        .any(|(_, families)| families.contains(&family))
+}
+
+/// Whether a loaded lowered ruleset can match a density in the module: a law
+/// of one of its families with a link parameter.
 pub(super) fn trigger(m: &Module, rules: &RulePolicy) -> bool {
     let families: Vec<&str> = RULESETS
         .iter()
@@ -147,16 +405,21 @@ pub(super) fn trigger(m: &Module, rules: &RulePolicy) -> bool {
         .collect();
     !families.is_empty()
         && (0..m.node_count()).any(|i| {
+            if reduced_log_rate(m, NodeId::from_usize(i)) {
+                return true;
+            }
             let Node::Call(c) = m.node(NodeId::from_usize(i)) else {
                 return false;
             };
             match (builtin(m, c), c.args.as_ref()) {
-                (Some("builtin_logdensityof"), [family, ..]) => {
+                (Some("builtin_logdensityof"), [family, params, _]) => {
                     constant(m, *family).is_some_and(|f| families.contains(&f))
+                        && has_link_field(m, *params)
                 }
-                (Some("broadcast"), [op, family, ..]) => {
+                (Some("broadcast"), [op, family, params, _]) => {
                     constant(m, *op) == Some("builtin_logdensityof")
                         && constant(m, *family).is_some_and(|f| families.contains(&f))
+                        && has_link_field(m, *params)
                 }
                 _ => false,
             }

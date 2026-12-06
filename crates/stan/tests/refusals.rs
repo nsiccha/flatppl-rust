@@ -2569,15 +2569,15 @@ fn a_positional_disintegrate_selector_is_not_yet() {
 }
 
 #[test]
-fn a_restrict_that_pins_fields_others_depend_on_is_not_yet() {
+fn a_restrict_with_dependencies_in_both_directions_is_not_yet() {
     let r = refuse_with(
-        "theta1 ~ Normal(0, 1)\ntheta2 ~ Exponential(1)\nobs ~ iid(Normal(theta1, theta2), 3)\nJ = lawof(record(theta1 = theta1, theta2 = theta2, obs = obs))\npost = restrict(J, record(theta1 = 0.5, theta2 = 1.0))\n",
+        "theta1 ~ Normal(0, 1)\ntheta2 ~ LogNormal(theta1, 1)\nobs ~ iid(Normal(theta2, 1), 3)\nJ = lawof(record(theta1 = theta1, theta2 = theta2, obs = obs))\npost = restrict(J, record(theta1 = 0.5, obs = [0.1, 0.2, 0.3]))\n",
         Some("post"),
     );
     assert_eq!(r.kind, RefusalKind::NotYetSupported, "{r}");
     assert!(
         r.reason.contains(
-            "a `restrict` to fields that the field `obs` depends on (the complement form)"
+            "a `restrict` to fields that the field `theta2` depends on (the complement form)"
         ),
         "{r}"
     );
@@ -2634,29 +2634,14 @@ fn a_bayesupdate_and_an_observed_leaf_restrict_are_ambiguous() {
 }
 
 #[test]
-fn restricts_that_pin_parameters_are_no_default_target() {
-    // A lone restrict that does not split gives its own refusal.
+fn two_restrictions_that_pin_parameters_are_ambiguous() {
     let model = "theta ~ Normal(0, 1)\nobs ~ iid(Normal(theta, 1.0), 2)\nJ = lawof(record(theta = theta, obs = obs))\n\
                  pred = restrict(J, record(theta = 0.5))\n";
-    let (r, located) = refuse_located(model, None);
-    assert_eq!(r.kind, RefusalKind::NotYetSupported, "{r}");
-    assert!(
-        r.reason.contains(
-            "a `restrict` to fields that the field `obs` depends on (the complement form)"
-        ),
-        "{r}"
-    );
-    assert_eq!(located.as_deref(), Some("pred"), "{r}");
     // Two of them: no single one is meant.
     let r = refuse(&format!(
         "{model}pred2 = restrict(J, record(theta = 0.7))\n"
     ));
-    assert_eq!(r.kind, RefusalKind::NoTarget, "{r}");
-    assert!(
-        r.reason
-            .contains("no `bayesupdate` and no `restrict` to observed fields"),
-        "{r}"
-    );
+    assert_eq!(r.kind, RefusalKind::AmbiguousTarget, "{r}");
 }
 
 #[test]

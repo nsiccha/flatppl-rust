@@ -1,8 +1,8 @@
 //! Bind graph arguments using the §04 calling conventions.
 
-use crate::graph::{build_call, resolve_ref};
+use crate::graph::{call, resolve_ref};
 use crate::{
-    CallHead, Inputs, Module, NamedArg, NamedKind, Node, NodeId, Ref, Scalar, Symbol, Type,
+    BuiltinId, Inputs, Module, NamedArg, NamedKind, Node, NodeId, Ref, Scalar, Symbol, Type,
 };
 
 /// Ordered label/target pairs for an explicit or inferred reification boundary.
@@ -116,7 +116,7 @@ fn tuple_element(m: &mut Module, value: NodeId, index: usize) -> Option<NodeId> 
         return c.args.get(index).copied();
     }
     let position = m.alloc(Node::Lit(Scalar::Int(i64::try_from(index).ok()? + 1)));
-    Some(build_call(m, "get", &[value, position]))
+    Some(call(m, BuiltinId::Get, &[value, position]))
 }
 
 /// Whether the value exposes record fields or table columns for named binding.
@@ -149,10 +149,7 @@ fn splat_head(m: &Module, rec: NodeId) -> Option<&str> {
     let Node::Call(c) = m.node(resolved) else {
         return None;
     };
-    let CallHead::Builtin(sym) = c.head else {
-        return None;
-    };
-    Some(m.resolve(sym))
+    c.head.bare_name(m)
 }
 
 /// The value §04's splat binds to `name`: field/column `name` of a `record(%field … )` or
@@ -197,5 +194,5 @@ pub fn record_field(m: &mut Module, rec: NodeId, name: Symbol) -> Option<NodeId>
 /// Project a field from the supplied record, preserving any named input boundary.
 pub fn project_field(m: &mut Module, rec: NodeId, name: Symbol) -> NodeId {
     let key = m.alloc(Node::Lit(Scalar::Str(m.resolve(name).into())));
-    build_call(m, "get", &[rec, key])
+    call(m, BuiltinId::Get, &[rec, key])
 }

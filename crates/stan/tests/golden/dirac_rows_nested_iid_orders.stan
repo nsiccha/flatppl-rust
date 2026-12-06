@@ -81,8 +81,6 @@ parameters {
   vector[3] u;
 }
 model {
-  vector[3] p = inv_logit(u);
-
   w ~ beta(2, 2);
   q ~ beta(1, 3);
   lam ~ exponential(1);
@@ -91,11 +89,11 @@ model {
   target += (3 - counts1_n_atom) * log(w) + counts1_rest_n_atom * log_mix(q, poisson_lpmf(0 | lam), 0) + counts1_n_other * log(q) + poisson_lpmf(counts1_other | lam);
   for (j in 1:counts2_n_atom) {
     int i = counts2_atom[j];
-    target += log_mix(w, 0, J * log_mix(p[i], 0, poisson_lpmf(0 | lam)));
+    target += log_mix(w, 0, J * log_mix(inv_logit(u[i]), 0, poisson_lpmf(0 | lam)));
   }
   for (j in 1:(3 - counts2_n_atom)) {
     int i = counts2_rest[j];
     int m = J - counts2_row_n_atom[i];
-    target += log1m(w) + counts2_row_n_atom[i] * log_mix(p[i], 0, poisson_lpmf(0 | lam)) + m * log1m(p[i]) + poisson_lpmf(counts2_other[counts2_other_start[i]:(counts2_other_start[i] + m - 1)] | lam);
+    target += log1m(w) + counts2_row_n_atom[i] * log_mix(inv_logit(u[i]), 0, poisson_lpmf(0 | lam)) + m * log1m(inv_logit(u[i])) + poisson_lpmf(counts2_other[counts2_other_start[i]:(counts2_other_start[i] + m - 1)] | lam);
   }
 }

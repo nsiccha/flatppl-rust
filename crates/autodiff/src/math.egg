@@ -187,27 +187,25 @@
 (rewrite (Pushforward "diag" 2 0) (ForwardCall "diag" 0) :ruleset pullbacks)
 
 ; For q[t] = a * q[t-1] + b[t], solve the transposed scalar recurrence
-; in reverse time. A zero reverse carry must not multiply an inactive NaN.
+; in reverse time.
 (constructor AffineAdjoints () Expr :unextractable)
 (rewrite (AffineAdjoints)
-  (Unary "reverse" (AffineScan (Real 0.0) (Unary "reverse" (Bar)) (Arg 2) 1))
+  (Unary "reverse" (AffineScan (Real 0.0) (Unary "reverse" (Bar)) (Arg 2)))
   :ruleset pullbacks)
 (constructor AffineFirst () Expr :unextractable)
 (rewrite (AffineFirst) (Pick (AffineAdjoints) 1) :ruleset pullbacks)
 (rewrite (Pullback "affine scan" 3 0)
-  (Ternary "ifelse" (Unary "iszero" (AffineFirst)) (Real 0.0)
-    (Binary "mul" (AffineFirst) (Arg 2))) :ruleset pullbacks)
+  (Binary "mul" (AffineFirst) (Arg 2)) :ruleset pullbacks)
 (rewrite (Pullback "affine scan" 3 1) (AffineAdjoints) :ruleset pullbacks)
 (rewrite (Pullback "affine scan" 3 2)
-  (Unary "sum" (MapTernary "ifelse" (MapUnary "iszero" (AffineAdjoints)) (Real 0.0)
-    (MapBinary "mul" (AffineAdjoints) (LaggedScan (Arg 0) (Out)))))
+  (Unary "sum" (MapBinary "mul" (AffineAdjoints) (LaggedScan (Arg 0) (Out))))
   :ruleset pullbacks)
 (rewrite (Pushforward "affine scan" 3 0)
-  (AffineScan (Bar) (Fill (Real 0.0) 1) (Arg 2) 0) :ruleset pullbacks)
+  (AffineScan (Bar) (Fill (Real 0.0) 1) (Arg 2)) :ruleset pullbacks)
 (rewrite (Pushforward "affine scan" 3 1)
-  (AffineScan (Real 0.0) (Bar) (Arg 2) 0) :ruleset pullbacks)
+  (AffineScan (Real 0.0) (Bar) (Arg 2)) :ruleset pullbacks)
 (rewrite (Pushforward "affine scan" 3 2)
-  (AffineScan (Real 0.0) (MapBinary "mul" (Bar) (LaggedScan (Arg 0) (Out))) (Arg 2) 0)
+  (AffineScan (Real 0.0) (MapBinary "mul" (Bar) (LaggedScan (Arg 0) (Out))) (Arg 2))
   :ruleset pullbacks)
 
 ; Unbiased sample moments use n - 1. Choose the zero subgradient of std

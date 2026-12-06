@@ -29,11 +29,15 @@
 //! A member this pass does implement, but whose call shape it cannot read (invalid
 //! arguments, wrong arity, or a shape outside the portable profile), is likewise left alone.
 
+use flatppl_core::graph;
 use std::collections::{HashMap, HashSet};
 
-use flatppl_core::{Call, CallHead, Inputs, Module, Node, NodeId, Ref, RefNs, Scalar, Type};
+use flatppl_core::graph::callee_member;
+use flatppl_core::{
+    BuiltinId, Call, CallHead, Inputs, MemberId, Module, Node, NodeId, Ref, RefNs, Scalar, Type,
+};
 
-use crate::density::{build_call, resolve_ref};
+use crate::density::resolve_ref;
 use crate::refuse::RefuseError;
 
 mod distances;
@@ -99,14 +103,14 @@ pub(crate) fn lower_std_module_functions(
     for _ in 0..MAX_PASSES {
         let targets = collect_member_calls(m);
         let mut replacements: HashMap<NodeId, NodeId> = HashMap::new();
-        for (id, module, member) in targets {
-            if options.retains(&module, &member) || !has_base_op_form(&module, &member) {
-                if let Some(new) = normalize_member_call(m, id, &module, &member) {
+        for (id, member) in targets {
+            if options.retains(member) || !has_base_op_form(member) {
+                if let Some(new) = normalize_member_call(m, id, member) {
                     replacements.insert(id, new);
                 }
                 continue;
             }
-            if let Some(new) = lower_member_call(m, id, &module, &member, &mut pyhf_functions) {
+            if let Some(new) = lower_member_call(m, id, member, &mut pyhf_functions) {
                 replacements.insert(id, new);
             }
         }
@@ -130,28 +134,22 @@ pub(crate) fn lower_std_module_functions(
 /// member-call-inside-member-call-argument; no realistic model nests deeply.
 const MAX_PASSES: usize = 64;
 
-/// Every `(node, module-name, member-name)` for a direct or broadcast call of a
-/// §09 standard-module member, anywhere in a binding RHS. A `(%ref self …)` alias chain is
-/// followed on the callee, so `f = hep.kallen; f(x, y, z)` is found too — the same
-/// chain `density::std_module_ctor_sym` follows for a distribution member.
-fn collect_member_calls(m: &Module) -> Vec<(NodeId, String, String)> {
-    fn walk(
-        m: &Module,
-        id: NodeId,
-        seen: &mut HashSet<NodeId>,
-        out: &mut Vec<(NodeId, String, String)>,
-    ) {
+/// Every `(node, member)` for a direct or broadcast call of a §09 standard-module
+/// member, anywhere in a binding RHS. A `(%ref self …)` alias chain is followed on
+/// the callee, so `f = hep.kallen; f(x, y, z)` is found too.
+fn collect_member_calls(m: &Module) -> Vec<(NodeId, MemberId)> {
+    fn walk(m: &Module, id: NodeId, seen: &mut HashSet<NodeId>, out: &mut Vec<(NodeId, MemberId)>) {
         if !seen.insert(id) {
             return;
         }
         if let Node::Call(c) = m.node(id) {
             let callee = match c.head {
                 CallHead::User(callee) => Some(callee),
-                CallHead::Builtin(s) if m.resolve(s) == "broadcast" => c.args.first().copied(),
+                CallHead::Builtin(BuiltinId::Broadcast) => c.args.first().copied(),
                 _ => None,
             };
-            if let Some(hit) = callee.and_then(|callee| standard_function(m, callee)) {
-                out.push((id, hit.0, hit.1));
+            if let Some(member) = callee.and_then(|callee| callee_member(m, callee)) {
+                out.push((id, member));
             }
         }
         for child in m.node(id).children() {
@@ -166,18 +164,10 @@ fn collect_member_calls(m: &Module) -> Vec<(NodeId, String, String)> {
     out
 }
 
-/// The `(module, member)` a call callee names, directly or through a
-/// `(%ref self …)` alias chain.
-pub fn standard_function(m: &Module, callee: NodeId) -> Option<(String, String)> {
-    crate::crossmodule::std_module_member(m, callee).or_else(|| {
-        let hop = resolve_ref(m, callee).0;
-        crate::crossmodule::std_module_member(m, hop)
-    })
-}
-
 /// Retain the resolved callee, but bind ordinary call forms once. Backend
 /// lowerings then receive the catalogue's positional order, including splats.
-fn normalize_member_call(m: &mut Module, id: NodeId, module: &str, member: &str) -> Option<NodeId> {
+fn normalize_member_call(m: &mut Module, id: NodeId, member: MemberId) -> Option<NodeId> {
+    let (module, member) = (member.module().name(), member.member());
     let Node::Call(call) = m.node(id) else {
         return None;
     };
@@ -185,8 +175,7 @@ fn normalize_member_call(m: &mut Module, id: NodeId, module: &str, member: &str)
     let names = flatppl_infer::builtin_catalogue().module_param_names(module, member)?;
     let arity = flatppl_infer::builtin_catalogue().module_arity(module, member)?;
     let names: Vec<_> = names.iter().map(|name| m.intern(name)).collect();
-    let offset =
-        usize::from(matches!(call.head, CallHead::Builtin(s) if m.resolve(s) == "broadcast"));
+    let offset = usize::from(matches!(call.head, CallHead::Builtin(BuiltinId::Broadcast)));
     let bound = crate::kernel::bind_optional_call_args(
         m,
         &names,
@@ -210,38 +199,32 @@ fn normalize_member_call(m: &mut Module, id: NodeId, module: &str, member: &str)
 fn lower_member_call(
     m: &mut Module,
     id: NodeId,
-    module: &str,
-    member: &str,
+    member_id: MemberId,
     pyhf_functions: &mut HashMap<String, NodeId>,
 ) -> Option<NodeId> {
-    let id = normalize_member_call(m, id, module, member).unwrap_or(id);
+    let id = normalize_member_call(m, id, member_id).unwrap_or(id);
     let c = match m.node(id) {
         Node::Call(c) => c.clone(),
         _ => return None,
     };
-    if module == "pyhf-helpers" {
-        let args = pyhf::ordered_args(m, &c, member)?;
-        let broadcast = matches!(c.head, CallHead::Builtin(s) if m.resolve(s) == "broadcast");
+    if let MemberId::PyhfHelpers(member) = member_id {
+        let args = pyhf::ordered_args(m, &c, member.name())?;
+        let broadcast = matches!(c.head, CallHead::Builtin(BuiltinId::Broadcast));
         return pyhf::lower_call(m, &args, member, broadcast, pyhf_functions);
     }
     if !c.named.is_empty() {
         return None;
     }
-    if matches!(c.head, CallHead::Builtin(s) if m.resolve(s) == "broadcast") {
-        return lower_member_broadcast(m, &c.args[1..], module, member);
+    if matches!(c.head, CallHead::Builtin(BuiltinId::Broadcast)) {
+        return lower_member_broadcast(m, &c.args[1..], member_id);
     }
-    lower_member_function(m, &c.args, module, member)
+    lower_member_function(m, &c.args, member_id)
 }
 
 /// Reify the existing scalar/cell formula, leaving shape expansion to the
 /// ordinary callable broadcast path. All non-literal arguments become inputs:
 /// outer query locals stay outside this new scope, not accidental captures.
-fn lower_member_broadcast(
-    m: &mut Module,
-    args: &[NodeId],
-    module: &str,
-    member: &str,
-) -> Option<NodeId> {
+fn lower_member_broadcast(m: &mut Module, args: &[NodeId], member: MemberId) -> Option<NodeId> {
     let scope = m.node_count();
     let mut inputs = Vec::with_capacity(args.len());
     let mut cells = Vec::with_capacity(args.len());
@@ -271,8 +254,8 @@ fn lower_member_broadcast(
         };
         cells.push(cell);
     }
-    let body = lower_member_function(m, &cells, module, member)?;
-    let head = CallHead::Builtin(m.intern("functionof"));
+    let body = lower_member_function(m, &cells, member)?;
+    let head = CallHead::Builtin(flatppl_core::BuiltinId::Functionof);
     let function = m.alloc(Node::Call(Call {
         head,
         args: vec![body].into(),
@@ -282,62 +265,44 @@ fn lower_member_broadcast(
     let mut mapped_args = Vec::with_capacity(args.len() + 1);
     mapped_args.push(function);
     mapped_args.extend_from_slice(args);
-    Some(build_call(m, "broadcast", &mapped_args))
+    Some(graph::call(m, BuiltinId::Broadcast, &mapped_args))
 }
 
 /// Whether [`lower_member_function`] expands `module.member` into base ops. Such a
 /// call that survives the pass has a shape the pass cannot read, so it refuses.
 /// Every other §09 function member stays a call in FlatPDL.
-pub(crate) fn has_base_op_form(module: &str, member: &str) -> bool {
-    matches!(
-        (module, member),
-        ("pyhf-helpers", _)
-            | ("splines", "thinplate_basis" | "thinplate_penalty")
-            | (
-                "particle-physics",
-                "interp_pwlin"
-                    | "interp_pwexp"
-                    | "interp_poly2_lin"
-                    | "interp_poly6_lin"
-                    | "interp_poly6_exp"
-                    | "kallen"
-                    | "breakup_momentum"
-                    | "blatt_weisskopf"
-                    | "resonance_breitwigner"
-                    | "wignerd"
-                    | "wignerD"
-                    | "wignerd_doublearg"
-                    | "wignerD_doublearg"
-            )
-            | (
-                "polynomials",
-                "legendre" | "hermite" | "laguerre" | "chebyshev"
-            )
-            | (
-                "distances",
-                "euclidean"
-                    | "squared_euclidean"
-                    | "manhattan"
-                    | "chebyshev"
-                    | "cosine"
-                    | "minkowski"
-                    | "jensenshannon"
-                    | "pairwise_distance"
-                    | "cross_distance"
-            )
-    )
+pub(crate) fn has_base_op_form(member: MemberId) -> bool {
+    use flatppl_core::member::members::{ParticlePhysics as P, Splines};
+    match member {
+        // Every member of these three modules has a portable expansion.
+        MemberId::PyhfHelpers(_) | MemberId::Polynomials(_) | MemberId::Distances(_) => true,
+        MemberId::Splines(s) => matches!(s, Splines::ThinplateBasis | Splines::ThinplatePenalty),
+        MemberId::ParticlePhysics(p) => matches!(
+            p,
+            P::InterpPwlin
+                | P::InterpPwexp
+                | P::InterpPoly2Lin
+                | P::InterpPoly6Lin
+                | P::InterpPoly6Exp
+                | P::Kallen
+                | P::BreakupMomentum
+                | P::BlattWeisskopf
+                | P::ResonanceBreitwigner
+                | P::Wignerd
+                | P::WignerD
+                | P::WignerdDoublearg
+                | P::WignerDDoublearg
+        ),
+        _ => false,
+    }
 }
 
-fn lower_member_function(
-    m: &mut Module,
-    args: &[NodeId],
-    module: &str,
-    member: &str,
-) -> Option<NodeId> {
-    if !has_base_op_form(module, member) {
+fn lower_member_function(m: &mut Module, args: &[NodeId], member_id: MemberId) -> Option<NodeId> {
+    if !has_base_op_form(member_id) {
         return None;
     }
-    match (module, member) {
+    let member = member_id.member();
+    match (member_id.module().name(), member) {
         ("pyhf-helpers", member) => pyhf::lower_function(m, args, member),
         ("splines", member) => splines::lower_function(m, args, member),
         ("distances", "minkowski" | "jensenshannon" | "pairwise_distance" | "cross_distance") => {
@@ -392,20 +357,20 @@ fn lower_member_function(
         }
         ("distances", "euclidean") => arity::<2>(args).map(|[u, v]| {
             let d = sub(m, u, v);
-            build_call(m, "l2norm", &[d])
+            graph::call(m, BuiltinId::L2norm, &[d])
         }),
         ("distances", "squared_euclidean") => arity::<2>(args).map(|[u, v]| {
             let d = sub(m, u, v);
-            let dt = build_call(m, "transpose", &[d]);
+            let dt = graph::call(m, BuiltinId::Transpose, &[d]);
             mul(m, dt, d)
         }),
         ("distances", "manhattan") => arity::<2>(args).map(|[u, v]| {
             let d = sub(m, u, v);
-            build_call(m, "l1norm", &[d])
+            graph::call(m, BuiltinId::L1norm, &[d])
         }),
         ("distances", "chebyshev") => arity::<2>(args).map(|[u, v]| {
             let d = sub(m, u, v);
-            build_call(m, "linfnorm", &[d])
+            graph::call(m, BuiltinId::Linfnorm, &[d])
         }),
         ("distances", "cosine") => arity::<2>(args).map(|[u, v]| cosine(m, u, v)),
         _ => None,
@@ -425,7 +390,7 @@ fn literal_int(m: &Module, id: NodeId) -> Option<i64> {
     match m.node(node) {
         Node::Lit(Scalar::Int(n)) => Some(*n),
         Node::Call(c)
-            if matches!(c.head, CallHead::Builtin(s) if m.resolve(s) == "neg")
+            if matches!(c.head, CallHead::Builtin(BuiltinId::Neg))
                 && c.args.len() == 1
                 && c.named.is_empty() =>
         {
@@ -452,28 +417,28 @@ fn lit(m: &mut Module, v: f64) -> NodeId {
     m.alloc(Node::Lit(Scalar::Real(v)))
 }
 fn add(m: &mut Module, a: NodeId, b: NodeId) -> NodeId {
-    build_call(m, "add", &[a, b])
+    graph::call(m, BuiltinId::Add, &[a, b])
 }
 fn sub(m: &mut Module, a: NodeId, b: NodeId) -> NodeId {
-    build_call(m, "sub", &[a, b])
+    graph::call(m, BuiltinId::Sub, &[a, b])
 }
 fn mul(m: &mut Module, a: NodeId, b: NodeId) -> NodeId {
-    build_call(m, "mul", &[a, b])
+    graph::call(m, BuiltinId::Mul, &[a, b])
 }
 fn divide(m: &mut Module, a: NodeId, b: NodeId) -> NodeId {
-    build_call(m, "divide", &[a, b])
+    graph::call(m, BuiltinId::Divide, &[a, b])
 }
 fn neg(m: &mut Module, a: NodeId) -> NodeId {
-    build_call(m, "neg", &[a])
+    graph::call(m, BuiltinId::Neg, &[a])
 }
 fn exp(m: &mut Module, a: NodeId) -> NodeId {
-    build_call(m, "exp", &[a])
+    graph::call(m, BuiltinId::Exp, &[a])
 }
 fn log(m: &mut Module, a: NodeId) -> NodeId {
-    build_call(m, "log", &[a])
+    graph::call(m, BuiltinId::Log, &[a])
 }
 fn sqrt(m: &mut Module, a: NodeId) -> NodeId {
-    build_call(m, "sqrt", &[a])
+    graph::call(m, BuiltinId::Sqrt, &[a])
 }
 
 /// `x * scale` with `scale` a compile-time constant.
@@ -487,10 +452,10 @@ fn scale(m: &mut Module, x: NodeId, k: f64) -> NodeId {
 fn split_at_unit(m: &mut Module, alpha: NodeId, up: NodeId, dn: NodeId, mid: NodeId) -> NodeId {
     let one = lit(m, 1.0);
     let minus_one = lit(m, -1.0);
-    let above = build_call(m, "gt", &[alpha, one]);
-    let below = build_call(m, "lt", &[alpha, minus_one]);
-    let inner = build_call(m, "ifelse", &[below, dn, mid]);
-    build_call(m, "ifelse", &[above, up, inner])
+    let above = graph::call(m, BuiltinId::Gt, &[alpha, one]);
+    let below = graph::call(m, BuiltinId::Lt, &[alpha, minus_one]);
+    let inner = graph::call(m, BuiltinId::Ifelse, &[below, dn, mid]);
+    graph::call(m, BuiltinId::Ifelse, &[above, up, inner])
 }
 
 // -- particle-physics: three-point interpolation ---------------------------
@@ -505,8 +470,8 @@ fn interp_pwlin(m: &mut Module, [left, center, right, alpha]: [NodeId; 4]) -> No
     let up = add(m, center, up_step);
     let dn = add(m, center, dn_step);
     let zero = lit(m, 0.0);
-    let nonneg = build_call(m, "ge", &[alpha, zero]);
-    build_call(m, "ifelse", &[nonneg, up, dn])
+    let nonneg = graph::call(m, BuiltinId::Ge, &[alpha, zero]);
+    graph::call(m, BuiltinId::Ifelse, &[nonneg, up, dn])
 }
 
 /// §09 `interp_pwexp`: `exp(interp_pwlin(log left, log center, log right, alpha))`.
@@ -674,8 +639,8 @@ fn interp_poly6_exp(m: &mut Module, [left, center, right, alpha]: [NodeId; 4]) -
     // Choose by sign before exp, including inside the polynomial region, so
     // an inactive reciprocal of a tiny anchor cannot poison the derivative.
     let zero = lit(m, 0.0);
-    let above = build_call(m, "gt", &[alpha, zero]);
-    let tail_arg = build_call(m, "ifelse", &[above, up_arg, dn_arg]);
+    let above = graph::call(m, BuiltinId::Gt, &[alpha, zero]);
+    let tail_arg = graph::call(m, BuiltinId::Ifelse, &[above, up_arg, dn_arg]);
     let tail_factor = exp(m, tail_arg);
     let tail = mul(m, center, tail_factor);
 
@@ -746,9 +711,9 @@ fn blatt_weisskopf(m: &mut Module, [l, p, d]: [NodeId; 3]) -> Option<NodeId> {
         let mut ratio = lit(m, f64::NAN);
         for (ell, coefficients) in BARRIER_CHI.iter().enumerate().rev() {
             let label = m.alloc(Node::Lit(Scalar::Int(ell as i64)));
-            let matches = build_call(m, "equal", &[l, label]);
+            let matches = graph::call(m, BuiltinId::Equal, &[l, label]);
             let selected = barrier_ratio(m, ell, z, coefficients);
-            ratio = build_call(m, "ifelse", &[matches, selected, ratio]);
+            ratio = graph::call(m, BuiltinId::Ifelse, &[matches, selected, ratio]);
         }
         ratio
     };
@@ -800,7 +765,7 @@ fn resonance_breitwigner(
     let re = sub(m, mass2, sigma);
     let im = mul(m, mass, running);
     let im = neg(m, im);
-    let denominator = build_call(m, "complex", &[re, im]);
+    let denominator = graph::call(m, BuiltinId::Complex, &[re, im]);
     let one = lit(m, 1.0);
     Some(divide(m, one, denominator))
 }
@@ -904,7 +869,7 @@ fn wigner_big_d(
     let g = scale(m, gamma, doubled[2]? as f64 / 2.0);
     let angle = add(m, a, g);
     let angle = neg(m, angle);
-    let phase = build_call(m, "cis", &[angle]);
+    let phase = graph::call(m, BuiltinId::Cis, &[angle]);
     Some(mul(m, phase, small))
 }
 
@@ -914,10 +879,10 @@ fn wigner_big_d(
 /// product is `transpose(u) * v` — §07 lists transposed-vector–vector as a `mul`
 /// domain, and `mul` on two plain vectors is not elementwise.
 fn cosine(m: &mut Module, u: NodeId, v: NodeId) -> NodeId {
-    let ut = build_call(m, "transpose", &[u]);
+    let ut = graph::call(m, BuiltinId::Transpose, &[u]);
     let dot = mul(m, ut, v);
-    let nu = build_call(m, "l2norm", &[u]);
-    let nv = build_call(m, "l2norm", &[v]);
+    let nu = graph::call(m, BuiltinId::L2norm, &[u]);
+    let nv = graph::call(m, BuiltinId::L2norm, &[v]);
     let denom = mul(m, nu, nv);
     let ratio = divide(m, dot, denom);
     let one = lit(m, 1.0);
@@ -943,8 +908,8 @@ pub(crate) fn residual_std_member(m: &Module, call: NodeId) -> Option<String> {
     let CallHead::User(callee) = c.head else {
         return None;
     };
-    if let Some((module, member)) = standard_function(m, callee) {
-        return Some(format!("{module}.{member}"));
+    if let Some(spelling) = flatppl_core::graph::standard_member_spelling(m, callee) {
+        return Some(spelling);
     }
     let ref_id = resolve_ref(m, callee).0;
     let Node::Ref(Ref {
