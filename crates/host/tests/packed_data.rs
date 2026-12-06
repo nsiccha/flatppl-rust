@@ -183,7 +183,8 @@ fn packed_vectors_lower_as_their_literal_vectors() {
 /// from fixed data is then a written number, as a chart needs it.
 #[test]
 fn literal_indices_into_packed_vectors_resolve_to_their_elements() {
-    let source = "limits=[1.0,4.0]\nx=elementof(interval(limits[1],limits[2]))\ninputs=x\noutputs=x";
+    let source =
+        "limits=[1.0,4.0]\nx=elementof(interval(limits[1],limits[2]))\ninputs=x\noutputs=x";
     for pack in [false, true] {
         let mut module = infer(source, pack);
         flatppl_determinizer::resolve_fixed_values(&mut module);
