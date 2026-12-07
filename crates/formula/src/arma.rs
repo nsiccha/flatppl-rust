@@ -183,7 +183,7 @@ fn local(b: &mut Builder<'_>, name: &str) -> Ref {
 }
 
 fn callback(b: &mut Builder<'_>, arguments: &[Ref], result: NodeId) -> NodeId {
-    let head = b.sym("functionof");
+    let head = flatppl_core::BuiltinId::Functionof;
     b.m.alloc(Node::Call(Call {
         head: CallHead::Builtin(head),
         args: Box::new([result]),

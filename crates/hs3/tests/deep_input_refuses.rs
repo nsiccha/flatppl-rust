@@ -4,7 +4,7 @@ use flatppl_core::DEFAULT_MAX_DEPTH;
 
 fn doc_with_expression(expr: &str) -> String {
     format!(
-        r#"{{"distributions":[{{"name":"d","type":"generic_dist","expression":"{expr}"}}],
+        r#"{{"metadata":{{"hs3_version":"0.2"}},"distributions":[{{"name":"d","type":"generic_dist","expression":"{expr}"}}],
             "parameter_points":[]}}"#
     )
 }
@@ -51,7 +51,7 @@ fn ten_thousand_flat_summands_refuse_cleanly() {
         .collect::<Vec<_>>()
         .join(", ");
     let doc = format!(
-        r#"{{"functions":[{{"name":"s","type":"sum","summands":[{summands}]}}],
+        r#"{{"metadata":{{"hs3_version":"0.2"}},"functions":[{{"name":"s","type":"sum","summands":[{summands}]}}],
              "distributions":[{{"name":"d","type":"gaussian_dist","mean":"mu","sigma":"sg","x":"x"}}],
              "parameter_points":[{{"name":"p","parameters":[
                {{"name":"mu","value":0.0}},{{"name":"sg","value":1.0}}]}}]}}"#
@@ -72,7 +72,7 @@ fn a_short_summand_array_still_converts() {
         .collect::<Vec<_>>()
         .join(", ");
     let doc = format!(
-        r#"{{"functions":[{{"name":"s","type":"sum","summands":[{summands}]}}],
+        r#"{{"metadata":{{"hs3_version":"0.2"}},"functions":[{{"name":"s","type":"sum","summands":[{summands}]}}],
              "distributions":[{{"name":"d","type":"gaussian_dist","mean":"mu","sigma":"sg","x":"x"}}],
              "parameter_points":[{{"name":"p","parameters":[
                {{"name":"mu","value":0.0}},{{"name":"sg","value":1.0}}]}}]}}"#

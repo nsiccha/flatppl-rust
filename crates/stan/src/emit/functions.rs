@@ -12,12 +12,18 @@
 use super::{Emitter, Ex, P_ATOM};
 use crate::refuse::{Refusal, RefusalKind, Result};
 use crate::stan_type::{StanType, declare, mark_dynamic};
-use flatppl_core::{CallHead, Inputs, Node, NodeId, Phase, Ref, RefNs, ScalarType, Symbol, Type};
+use flatppl_core::{
+    CallHead, Inputs, Node, NodeId, Phase, Ref, RefNs, Scalar, ScalarType, Symbol, Type,
+};
 use std::collections::{HashMap, HashSet};
 
 /// The state of a function body being emitted.
 #[derive(Default)]
 pub(crate) struct FnCtx {
+    /// Higher-order arguments are being specialized into this body.
+    pub specialized: bool,
+    /// Compile-time callable and tuple arguments of an inlined function.
+    pub objects: HashMap<Symbol, InlineArg>,
     /// Temporaries shared by a data summary block guarded on its inferred extents.
     pub plan_arrays: Option<Vec<(NodeId, Ex)>>,
     /// Statements before the `return`.
@@ -54,10 +60,27 @@ pub(crate) struct FnCtx {
     pub self_inputs: HashSet<Symbol>,
     /// The argument node a broadcast user law binds each local to.
     pub args: HashMap<Symbol, NodeId>,
+    /// Unary link and predictor at this element, for distribution table patterns.
+    pub linked_inputs: HashMap<Symbol, (&'static str, Ex)>,
     /// Module bindings between the body and those inputs (spec §04
     /// "Reification to functions and kernels"): their values change with the
     /// inputs, so the body computes them. Every other binding is captured.
     pub through: HashSet<Symbol>,
+}
+
+#[derive(Clone)]
+pub(crate) enum InlineArg {
+    Callable(NodeId),
+    Tuple(Vec<InlineArg>),
+    Record(HashMap<String, Ex>),
+    Value(Ex),
+}
+
+#[derive(Clone)]
+pub(super) struct FnInstance {
+    name: String,
+    captures: Vec<String>,
+    result: Option<Type>,
 }
 
 /// The unsized Stan type of a function argument or result.
@@ -105,7 +128,7 @@ pub(super) fn identifiers(text: &str) -> Vec<String> {
 }
 
 /// A type with no unresolved part.
-fn concrete(t: &Type) -> bool {
+pub(super) fn concrete(t: &Type) -> bool {
     match t {
         Type::Any | Type::Deferred | Type::Failed(_) => false,
         Type::Array { elem, .. } | Type::TVector { elem, .. } => concrete(elem),
@@ -124,14 +147,156 @@ fn top_rank(ty: Option<&Type>) -> usize {
 }
 
 impl<'m> Emitter<'m> {
+    /// Concatenation of equal-length vector blocks, in their source order.
+    pub(super) fn join_vector_blocks(&mut self, id: NodeId, blocks: NodeId) -> Result<Ex> {
+        let value = self.expr(blocks)?;
+        let Some(t) = self.decls.get(&value.s).cloned() else {
+            return Err(Refusal::not_yet(Some(id), "joinblocks of this value"));
+        };
+        if t.array.len() != 1 || t.base != "vector" || t.dims.len() != 1 {
+            return Err(Refusal::not_yet(
+                Some(id),
+                "joinblocks of non-vector blocks",
+            ));
+        }
+        let name = self.fresh("joined");
+        let decl = self.declare(id, None, false, &name, &[])?;
+        let i = self.loop_var();
+        let (n, k) = (&t.array[0], &t.dims[0]);
+        self.put(self.m.phase_of(id) == Some(Phase::Fixed), vec![
+            format!("{};", decl.render(&name)),
+            format!("for ({i} in 1:{n}) {{\n  {name}[(({i} - 1) * {k} + 1):({i} * {k})] = {}[{i}];\n}}", value.s),
+        ]);
+        self.used.remove(&i);
+        self.record_decl(&name, decl);
+        self.remember(id, &name);
+        Ok(Ex::atom(name))
+    }
+
     /// The `functionof` a callee denotes: a reference to a function binding or
     /// an inline function.
     pub(super) fn user_callee(&self, f: NodeId) -> Option<NodeId> {
+        if let Some(InlineArg::Callable(fun)) = self.bound_object(f) {
+            return Some(fun);
+        }
         let r = self.resolve(f);
         if self.head(r) != Some("functionof") {
             return None;
         }
         Some(r)
+    }
+
+    /// Resolve compile-time selections without trying to print a Stan tuple.
+    pub(super) fn bound_object(&self, id: NodeId) -> Option<InlineArg> {
+        if let Node::Ref(r) = self.m.node(id)
+            && let Some(v) = self.fctx.as_ref()?.objects.get(&r.name)
+        {
+            return Some(v.clone());
+        }
+        let id = self.resolve(id);
+        if self.head(id) == Some("get") {
+            let c = self.call(id)?;
+            let [x, i] = c.args[..] else { return None };
+            let InlineArg::Tuple(parts) = self.bound_object(x)? else {
+                return None;
+            };
+            let Node::Lit(Scalar::Int(i)) = self.m.node(i) else {
+                return None;
+            };
+            return i
+                .checked_sub(1)
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| parts.get(i).cloned());
+        }
+        None
+    }
+
+    pub(super) fn inline_argument(&mut self, id: NodeId) -> Result<InlineArg> {
+        if let Some(v) = self.bound_object(id) {
+            return Ok(v);
+        }
+        if let Some(fun) = self.user_callee(id) {
+            return Ok(InlineArg::Callable(fun));
+        }
+        let resolved = self.resolve(id);
+        if self.head(resolved) == Some("tuple") {
+            let args = self.call(resolved).unwrap().args.to_vec();
+            return args
+                .into_iter()
+                .map(|a| self.inline_argument(a))
+                .collect::<Result<Vec<_>>>()
+                .map(InlineArg::Tuple);
+        }
+        if matches!(self.ty(id), Some(Type::Record(_))) {
+            return self.record_map(id).map(InlineArg::Record);
+        }
+        let mut e = self.expr(id)?;
+        self.refresh_type(id);
+        if self
+            .fctx
+            .as_ref()
+            .is_some_and(|c| c.specialized && !c.inline_only)
+            && self.shape(id).is_some_and(|s| s.rank > 0)
+            && !super::structure::is_identifier(&e.s)
+        {
+            let name = self.place("argument", id, Ok(e))?;
+            e = Ex::atom(name);
+        }
+        Ok(InlineArg::Value(e.operand()))
+    }
+
+    /// Callback result types become known only after its callable argument
+    /// has been specialized. Propagate those results into enclosing arithmetic.
+    pub(super) fn refresh_type(&mut self, id: NodeId) {
+        if self.ty(id).as_ref().is_some_and(concrete) {
+            return;
+        }
+        let scope = self
+            .fctx
+            .as_ref()
+            .map(|c| &c.scoped)
+            .unwrap_or(&self.emitted_types);
+        let seeds: Vec<_> = scope
+            .iter()
+            .filter(|(_, t)| concrete(t))
+            .map(|(&n, t)| (n, t.clone()))
+            .collect();
+        let module = self.scratch.get_or_insert_with(|| self.m.clone());
+        let (types, diagnostics) = flatppl_infer::infer_expression(module, id, &seeds);
+        if diagnostics
+            .iter()
+            .any(|d| d.severity == flatppl_infer::Severity::Error)
+        {
+            return;
+        }
+        for (id, ty) in types.into_iter().filter(|(_, t)| concrete(t)) {
+            self.remember_type(id, ty);
+        }
+    }
+
+    pub(super) fn remember_type(&mut self, id: NodeId, ty: Type) {
+        match &mut self.fctx {
+            Some(ctx) => {
+                ctx.scoped.insert(id, ty);
+            }
+            None => {
+                self.emitted_types.insert(id, ty);
+            }
+        }
+    }
+
+    pub(super) fn bind_inline_argument(ctx: &mut FnCtx, name: Symbol, value: InlineArg) {
+        match value {
+            InlineArg::Value(e) => {
+                ctx.locals.insert(name, e);
+            }
+            InlineArg::Record(m) => {
+                ctx.records.insert(name, m);
+            }
+            value => {
+                ctx.objects.insert(name, value);
+            }
+        }
     }
 
     /// The body and input entries of a `functionof`.
@@ -371,8 +536,13 @@ impl<'m> Emitter<'m> {
         arg_tys: &[Type],
     ) -> Result<(String, Vec<String>)> {
         let key = (fun, format!("{arg_tys:?}"));
-        if let Some(v) = self.fn_memo.get(&key) {
-            return Ok(v.clone());
+        if let Some(instance) = self.fn_memo.get(&key).cloned() {
+            if self.is_user_call(at) == Some(fun)
+                && let Some(ty) = instance.result
+            {
+                self.remember_type(at, ty);
+            }
+            return Ok((instance.name, instance.captures));
         }
         let (body, entries) = self.callable_parts(fun)?;
         if entries.len() != arg_tys.len() {
@@ -392,11 +562,24 @@ impl<'m> Emitter<'m> {
         let outer_owner = self.owner.take();
         self.function_depth += 1;
         let out = self.function_body(at, fun, &base, body, &entries, arg_tys);
+        let result_type = self.ty(body);
         self.function_depth -= 1;
         self.fctx = outer_ctx;
         self.owner = outer_owner;
         let (name, caps) = out?;
-        self.fn_memo.insert(key, (name.clone(), caps.clone()));
+        self.fn_memo.insert(
+            key,
+            FnInstance {
+                name: name.clone(),
+                captures: caps.clone(),
+                result: result_type.clone(),
+            },
+        );
+        if self.is_user_call(at) == Some(fun)
+            && let Some(ty) = result_type
+        {
+            self.remember_type(at, ty);
+        }
         Ok((name, caps))
     }
 
@@ -523,17 +706,22 @@ impl<'m> Emitter<'m> {
                 "a user function called with keyword arguments",
             ));
         }
-        if self.has_record_argument(args) {
+        if self.has_record_argument(args)
+            || args
+                .iter()
+                .any(|&a| matches!(self.ty(a), Some(Type::Function { .. } | Type::Tuple(_))))
+        {
             return self.inline_call(id, fun, args);
         }
         let mut tys = Vec::new();
         let mut parts = Vec::new();
         for &a in args {
+            parts.push(self.expr(a)?.s);
+            self.refresh_type(a);
             tys.push(
                 self.ty(a)
                     .ok_or_else(|| Refusal::not_yet(Some(a), "an untyped argument"))?,
             );
-            parts.push(self.expr(a)?.s);
         }
         let (name, caps) = self.user_function(id, fun, &tys)?;
         Ok(Ex::atom(Self::apply_user(&name, parts, &caps)))
@@ -709,8 +897,8 @@ impl<'m> Emitter<'m> {
         ret_ty: Option<Type>,
     ) -> Result<std::result::Result<(String, Vec<String>), String>> {
         let key = (fun, format!("vectorized {tys:?}"));
-        if let Some(v) = self.fn_memo.get(&key) {
-            return Ok(Ok(v.clone()));
+        if let Some(instance) = self.fn_memo.get(&key) {
+            return Ok(Ok((instance.name.clone(), instance.captures.clone())));
         }
         let (body, entries) = self.callable_parts(fun)?;
         if entries.len() != args.len() {
@@ -738,7 +926,14 @@ impl<'m> Emitter<'m> {
         let out = out?;
         match &out {
             Ok(v) => {
-                self.fn_memo.insert(key, v.clone());
+                self.fn_memo.insert(
+                    key,
+                    FnInstance {
+                        name: v.0.clone(),
+                        captures: v.1.clone(),
+                        result: None,
+                    },
+                );
             }
             // A body that does not lift leaves no names behind.
             Err(_) => {
@@ -1061,6 +1256,7 @@ impl<'m> Emitter<'m> {
         }
         let mut elem_tys = Vec::new();
         let mut locals = HashMap::new();
+        let mut linked_inputs = HashMap::new();
         let arg_nodes: HashMap<Symbol, NodeId> = entries
             .iter()
             .zip(&args)
@@ -1084,6 +1280,20 @@ impl<'m> Emitter<'m> {
             let t = self
                 .ty(a)
                 .ok_or_else(|| Refusal::not_yet(Some(a), "an untyped argument"))?;
+            if let Type::Array { shape, elem } = &t
+                && shape.len() == 1
+                && let Some((link, stan, operand)) = self.elementwise_link(a)
+            {
+                let mut predictor = self.expr(operand)?;
+                if self.fctx.is_none() && !super::structure::is_identifier(&predictor.s) {
+                    predictor = Ex::atom(self.place("eta", operand, Ok(predictor))?);
+                }
+                let cell = Ex::atom(format!("{}[{index}]", predictor.at(P_ATOM)));
+                locals.insert(r.name, Ex::atom(format!("{stan}({})", cell.s)));
+                linked_inputs.insert(r.name, (link, cell));
+                elem_tys.push((**elem).clone());
+                continue;
+            }
             let e = self.expr(a)?;
             let (et, s) = match t {
                 Type::Array { shape, elem } if shape.len() == 1 => {
@@ -1117,6 +1327,7 @@ impl<'m> Emitter<'m> {
             scoped,
             inline_only: true,
             args: arg_nodes,
+            linked_inputs,
             ..Default::default()
         };
         self.mark_boundary(&mut ctx, m, body, &entries)?;

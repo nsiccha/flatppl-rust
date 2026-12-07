@@ -11,6 +11,7 @@
 /// The audit repro, reduced: a `staterror` modifier with no `parameter` and no
 /// `name`, so its per-bin `parameters` array is what names the binding.
 const UTF8_PER_BIN: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     { "name": "singlechannel_model", "type": "histfactory_dist",
       "axes": [{ "name": "obs_x", "edges": [0.0, 1.0, 2.0] }],

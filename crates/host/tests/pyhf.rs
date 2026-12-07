@@ -72,7 +72,7 @@ fn pyhf_observation_batches_preserve_input_order_and_channel_scope()
 fn pyhf_import_composes_with_registered_queries() -> Result<(), Box<dyn std::error::Error>> {
     let mut context = Context::default();
     let model = context.import_pyhf(
-        include_str!("../../hs3/tests/fixtures/2bin_1channel.json"),
+        include_str!("../../pyhf/tests/fixtures/2bin_1channel.json"),
         &PyhfOptions::default(),
         Some("workspace.json"),
         None,
@@ -104,7 +104,7 @@ fn pyhf_import_composes_with_registered_queries() -> Result<(), Box<dyn std::err
 #[test]
 fn nominal_external_centres_compile_like_literal_centres() -> Result<(), Box<dyn std::error::Error>>
 {
-    let workspace = include_str!("../../hs3/tests/fixtures/pyhf_measurements.json");
+    let workspace = include_str!("../../pyhf/tests/fixtures/pyhf_measurements.json");
     let compile = |measurement: &str,
                    auxiliary,
                    centres: Option<Constant>|

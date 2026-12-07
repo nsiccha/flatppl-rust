@@ -1,6 +1,8 @@
 //! Piecewise polynomial interpolation on arbitrary, strictly increasing knots.
 
 use super::*;
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
 
 pub(super) fn lower(m: &mut Module, args: &[NodeId], member: &str) -> Option<(NodeId, NodeId)> {
     let (x, knots, values, policy) = match args {
@@ -27,17 +29,17 @@ pub(super) fn lower(m: &mut Module, args: &[NodeId], member: &str) -> Option<(No
     let one = lit(m, 1.0);
     let two = lit(m, 2.0);
     let three = lit(m, 3.0);
-    let mut valid = build_call(m, "isfinite", &[x]);
+    let mut valid = graph::call(m, BuiltinId::Isfinite, &[x]);
     for &value in xs.iter().chain(&ys) {
-        let finite = build_call(m, "isfinite", &[value]);
-        valid = build_call(m, "land", &[valid, finite]);
+        let finite = graph::call(m, BuiltinId::Isfinite, &[value]);
+        valid = graph::call(m, BuiltinId::Land, &[valid, finite]);
     }
     let mut h = Vec::with_capacity(n - 1);
     let mut delta = Vec::with_capacity(n - 1);
     for i in 0..n - 1 {
         let width = sub(m, xs[i + 1], xs[i]);
-        let positive = build_call(m, "gt", &[width, zero]);
-        valid = build_call(m, "land", &[valid, positive]);
+        let positive = graph::call(m, BuiltinId::Gt, &[width, zero]);
+        valid = graph::call(m, BuiltinId::Land, &[valid, positive]);
         let safe_width = choose(m, positive, width, one);
         h.push(safe_width);
         let difference = sub(m, ys[i + 1], ys[i]);
@@ -73,11 +75,11 @@ pub(super) fn lower(m: &mut Module, args: &[NodeId], member: &str) -> Option<(No
             let value = mul(m, distance, delta[i]);
             add(m, ys[i], value)
         };
-        let lower = build_call(m, "ge", &[x, xs[i]]);
+        let lower = graph::call(m, BuiltinId::Ge, &[x, xs[i]]);
         result = choose(m, lower, value, result);
     }
-    let below = build_call(m, "lt", &[x, xs[0]]);
-    let above = build_call(m, "gt", &[x, xs[n - 1]]);
+    let below = graph::call(m, BuiltinId::Lt, &[x, xs[0]]);
+    let above = graph::call(m, BuiltinId::Gt, &[x, xs[n - 1]]);
     let nan = lit(m, f64::NAN);
     let (left, right) = match policy.as_ref() {
         "constant" => (ys[0], ys[n - 1]),
@@ -96,9 +98,9 @@ pub(super) fn lower(m: &mut Module, args: &[NodeId], member: &str) -> Option<(No
     result = choose(m, below, left, result);
     result = choose(m, above, right, result);
     if policy.as_ref() == "error" {
-        let exterior = build_call(m, "lor", &[below, above]);
-        let interior = build_call(m, "lnot", &[exterior]);
-        valid = build_call(m, "land", &[valid, interior]);
+        let exterior = graph::call(m, BuiltinId::Lor, &[below, above]);
+        let interior = graph::call(m, BuiltinId::Lnot, &[exterior]);
+        valid = graph::call(m, BuiltinId::Land, &[valid, interior]);
     }
     Some((choose(m, valid, result, nan), valid))
 }
@@ -194,27 +196,27 @@ fn endpoint(m: &mut Module, h0: NodeId, h1: NodeId, d0: NodeId, d1: NodeId) -> N
     let denominator = add(m, h0, h1);
     let slope = divide(m, numerator, denominator);
     let correct_sign = same_nonzero_sign(m, slope, d0);
-    let wrong_sign = build_call(m, "lnot", &[correct_sign]);
+    let wrong_sign = graph::call(m, BuiltinId::Lnot, &[correct_sign]);
     let opposite = same_nonzero_sign(m, d0, d1);
-    let turns = build_call(m, "lnot", &[opposite]);
+    let turns = graph::call(m, BuiltinId::Lnot, &[opposite]);
     let bound = mul(m, three, d0);
-    let abs_slope = build_call(m, "abs", &[slope]);
-    let abs_bound = build_call(m, "abs", &[bound]);
-    let large = build_call(m, "gt", &[abs_slope, abs_bound]);
-    let limit = build_call(m, "land", &[turns, large]);
+    let abs_slope = graph::call(m, BuiltinId::Abs, &[slope]);
+    let abs_bound = graph::call(m, BuiltinId::Abs, &[bound]);
+    let large = graph::call(m, BuiltinId::Gt, &[abs_slope, abs_bound]);
+    let limit = graph::call(m, BuiltinId::Land, &[turns, large]);
     let slope = choose(m, limit, bound, slope);
     choose(m, wrong_sign, zero, slope)
 }
 
 fn same_nonzero_sign(m: &mut Module, a: NodeId, b: NodeId) -> NodeId {
     let zero = lit(m, 0.0);
-    let ap = build_call(m, "gt", &[a, zero]);
-    let bp = build_call(m, "gt", &[b, zero]);
-    let positive = build_call(m, "land", &[ap, bp]);
-    let an = build_call(m, "lt", &[a, zero]);
-    let bn = build_call(m, "lt", &[b, zero]);
-    let negative = build_call(m, "land", &[an, bn]);
-    build_call(m, "lor", &[positive, negative])
+    let ap = graph::call(m, BuiltinId::Gt, &[a, zero]);
+    let bp = graph::call(m, BuiltinId::Gt, &[b, zero]);
+    let positive = graph::call(m, BuiltinId::Land, &[ap, bp]);
+    let an = graph::call(m, BuiltinId::Lt, &[a, zero]);
+    let bn = graph::call(m, BuiltinId::Lt, &[b, zero]);
+    let negative = graph::call(m, BuiltinId::Land, &[an, bn]);
+    graph::call(m, BuiltinId::Lor, &[positive, negative])
 }
 
 pub(super) fn entries(m: &mut Module, value: NodeId) -> Option<Vec<NodeId>> {
@@ -230,12 +232,12 @@ pub(super) fn entries(m: &mut Module, value: NodeId) -> Option<Vec<NodeId>> {
         (1..=count)
             .map(|i| {
                 let index = m.alloc(Node::Lit(Scalar::Int(i as i64)));
-                build_call(m, "get", &[value, index])
+                graph::call(m, BuiltinId::Get, &[value, index])
             })
             .collect(),
     )
 }
 
 pub(super) fn choose(m: &mut Module, condition: NodeId, yes: NodeId, no: NodeId) -> NodeId {
-    build_call(m, "ifelse", &[condition, yes, no])
+    graph::call(m, BuiltinId::Ifelse, &[condition, yes, no])
 }

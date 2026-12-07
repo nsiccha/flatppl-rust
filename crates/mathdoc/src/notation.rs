@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use flatppl_core::{CallHead, Module, Node};
+use flatppl_core::{Module, Node};
 
 use crate::{
     ast::{Math, Sym},
@@ -90,10 +90,7 @@ pub fn entries(module: &Module, rows: &[crate::render::BindingRender]) -> Vec<No
             continue;
         }
         let name = match module.node(id) {
-            Node::Call(call) => match call.head {
-                CallHead::Builtin(head) => Some(module.resolve(head)),
-                CallHead::User(_) => None,
-            },
+            Node::Call(call) => call.head.bare_name(module),
             Node::Const(sym) => Some(module.resolve(*sym)),
             _ => None,
         };

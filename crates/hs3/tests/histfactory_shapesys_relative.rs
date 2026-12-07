@@ -9,6 +9,7 @@
 //! ROOT/RooFit on the same document. (The pyhf path keeps absolute vals.)
 
 const HL: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     { "name": "ch", "type": "histfactory_dist",
       "axes": [{ "name": "obs_x", "edges": [0.0, 1.0, 2.0] }],

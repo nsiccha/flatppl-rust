@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+flatppl-convert = { path = "../convert" }
 flatppl-core = { path = "../core" }
 flatppl-infer = { path = "../infer" }
 flatppl-model-analysis = { path = "../model-analysis" }

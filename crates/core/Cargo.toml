@@ -8,3 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+
+[build-dependencies]
+ron = "0.12"
+serde.workspace = true

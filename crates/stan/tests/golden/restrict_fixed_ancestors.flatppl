@@ -1,0 +1,7 @@
+# emit: target=predictive
+flatppl_compat = "0.1"
+theta ~ Normal(0, 1)
+scale ~ LogNormal(theta, 1)
+obs ~ iid(Normal(theta, scale), 3)
+J = lawof(record(obs = obs, scale = scale, theta = theta))
+predictive = restrict(J, record(scale = 1.5, theta = 0.5))

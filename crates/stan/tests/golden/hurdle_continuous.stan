@@ -25,7 +25,7 @@ parameters {
   real b;
 }
 model {
-  vector[N] mu = exp(b * x);
+  vector[N] eta = b * x;
 
   hu ~ beta(2, 2);
   shape ~ gamma(2, 1);
@@ -34,6 +34,6 @@ model {
   if (N - y_obs_n_atom > 0 && (min(y_obs[y_obs_rest]) < 0)) {
     target += negative_infinity();
   } else {
-    target += (N - y_obs_n_atom) * log1m(hu) + gamma_lpdf(y_obs[y_obs_rest] | shape, shape / mu[y_obs_rest]);
+    target += (N - y_obs_n_atom) * log1m(hu) + gamma_lpdf(y_obs[y_obs_rest] | shape, shape / exp(eta[y_obs_rest]));
   }
 }

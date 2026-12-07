@@ -1,26 +1,27 @@
 //! Transposes of linear array permutations, copies, and selections.
 
-use flatppl_core::graph::{build_call, expect_builtin_call};
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
 use flatppl_core::{Dim, Module, Node, NodeId, Type};
 
-use crate::{Emitter, Key, Query, Step, callbacks, contract, tensor};
+use crate::{Boundary, Emitter, Key, Step, callbacks, contract, tensor};
 
 pub(super) fn operands(
     module: &Module,
-    query: &Query<'_>,
-    op: &str,
+    query: &Boundary,
+    op: Option<BuiltinId>,
     args: &[NodeId],
     node: NodeId,
 ) -> Option<(&'static str, Vec<NodeId>)> {
-    match (op, args) {
-        ("blockdiagmat", &[arg]) => {
+    match (op?, args) {
+        (BuiltinId::Blockdiagmat, &[arg]) => {
             let Key::Node(container) = query.key(module, arg).ok()? else {
                 return None;
             };
-            let blocks = expect_builtin_call(module, container, "vector")?;
+            let blocks = graph::expect_call(module, container, BuiltinId::Vector)?;
             Some(("blockdiag literal", blocks.args.to_vec()))
         }
-        ("filter", &[_, data])
+        (BuiltinId::Filter, &[_, data])
             if tensor::real_shape(module, node)
                 .is_some_and(|shape| Some(shape) == tensor::real_shape(module, data)) =>
         {
@@ -83,7 +84,7 @@ pub(super) fn pushforward(
     // program, including when the primal and tangent share the same shape.
     let m = &mut emitter.module;
     let sizing = dimension_arg(m, &sizing)?;
-    Some(build_call(m, step.op, &[tangent, sizing]))
+    Some(graph::call(m, step.operator?, &[tangent, sizing]))
 }
 
 pub(super) fn pullback(
@@ -93,25 +94,31 @@ pub(super) fn pullback(
     slot: usize,
 ) -> Option<NodeId> {
     match (step.op, step.args.as_slice()) {
-        ("splitblocks" | "partition", _) => {
-            Some(build_call(&mut emitter.module, "joinblocks", &[bar]))
-        }
+        ("splitblocks" | "partition", _) => Some(graph::call(
+            &mut emitter.module,
+            BuiltinId::Joinblocks,
+            &[bar],
+        )),
         ("joinblocks", &[arg]) => {
             let (_, cell) = tensor::array_of_arrays(emitter.module.type_of(arg)?)?;
             let shape = tensor::real_shape_of(cell)?.to_vec();
             let size = dimension_arg(&mut emitter.module, &shape)?;
-            Some(build_call(&mut emitter.module, "splitblocks", &[bar, size]))
+            Some(graph::call(
+                &mut emitter.module,
+                BuiltinId::Splitblocks,
+                &[bar, size],
+            ))
         }
         ("tile", &[arg, _]) => {
             let shape = tensor::real_shape(&emitter.module, arg)?.to_vec();
             let m = &mut emitter.module;
             let size = dimension_arg(m, &shape)?;
-            let blocks = build_call(m, "splitblocks", &[bar, size]);
+            let blocks = graph::call(m, BuiltinId::Splitblocks, &[bar, size]);
             let axes: Vec<_> = (0..2 * shape.len())
                 .map(|i| contract::axis(m, &format!("tile_ad_{i}")))
                 .collect();
             let value = contract::indexed(m, blocks, &axes);
-            let sum = constant(m, "sum");
+            let sum = constant(m, BuiltinId::Sum);
             Some(contract::aggregate(m, sum, &axes[shape.len()..], value))
         }
         ("bandedmat", &[array, _]) => {
@@ -160,8 +167,8 @@ pub(super) fn pullback(
                 return None;
             };
             let m = &mut emitter.module;
-            let indices = build_call(m, "indicesof", &[counts]);
-            let indices = build_call(m, "selectbins", &[edges, region, indices]);
+            let indices = graph::call(m, BuiltinId::Indicesof, &[counts]);
+            let indices = graph::call(m, BuiltinId::Selectbins, &[edges, region, indices]);
             m.set_type(
                 indices,
                 Type::Array {
@@ -193,17 +200,17 @@ pub(super) fn blockdiag_pushforward(
                     crate::Error::new(Some(primal), "cannot construct an inactive matrix block")
                 })?;
                 let zero = crate::real(m, 0.0);
-                Ok(build_call(m, "fill", &[zero, size]))
+                Ok(graph::call(m, BuiltinId::Fill, &[zero, size]))
             }
         })
         .collect::<Result<Vec<_>, _>>()?;
     let m = &mut emitter.module;
-    let vector = build_call(m, "vector", &blocks);
-    Ok(build_call(m, "blockdiagmat", &[vector]))
+    let vector = graph::call(m, BuiltinId::Vector, &blocks);
+    Ok(graph::call(m, BuiltinId::Blockdiagmat, &[vector]))
 }
 
-fn constant(m: &mut Module, name: &str) -> NodeId {
-    let name = m.intern(name);
+fn constant(m: &mut Module, op: BuiltinId) -> NodeId {
+    let name = m.intern(op.name());
     m.alloc(Node::Const(name))
 }
 
@@ -217,16 +224,20 @@ fn dimension_arg(m: &mut Module, shape: &[Dim]) -> Option<NodeId> {
         .collect::<Option<Vec<_>>>()?;
     Some(match sizes.as_slice() {
         &[one] => one,
-        _ => build_call(m, "vector", &sizes),
+        _ => graph::call(m, BuiltinId::Vector, &sizes),
     })
 }
 
 fn positions(m: &mut Module, size: u32, base: i64) -> NodeId {
     let count = tensor::int(m, i64::from(size));
-    let zeros = build_call(m, "zeros", &[count]);
-    build_call(
+    let zeros = graph::call(m, BuiltinId::Zeros, &[count]);
+    graph::call(
         m,
-        if base == 0 { "indicesof0" } else { "indicesof" },
+        if base == 0 {
+            BuiltinId::Indicesof0
+        } else {
+            BuiltinId::Indicesof
+        },
         &[zeros],
     )
 }
@@ -234,9 +245,9 @@ fn positions(m: &mut Module, size: u32, base: i64) -> NodeId {
 fn block(m: &mut Module, bar: NodeId, row: NodeId, col: NodeId, rows: u32, cols: u32) -> NodeId {
     let row_index = positions(m, rows, 1);
     let col_index = positions(m, cols, 1);
-    let row_index = tensor::broadcast(m, "add", &[row_index, row]);
-    let col_index = tensor::broadcast(m, "add", &[col_index, col]);
-    build_call(m, "get", &[bar, row_index, col_index])
+    let row_index = tensor::broadcast(m, BuiltinId::Add, &[row_index, row]);
+    let col_index = tensor::broadcast(m, BuiltinId::Add, &[col_index, col]);
+    graph::call(m, BuiltinId::Get, &[bar, row_index, col_index])
 }
 
 fn blocks(m: &mut Module, bar: NodeId, count: u32, rows: u32, cols: u32) -> NodeId {
@@ -245,13 +256,13 @@ fn blocks(m: &mut Module, bar: NodeId, count: u32, rows: u32, cols: u32) -> Node
     let index = callbacks::callback_input(m, "block", &mut boundary);
     let r = tensor::int(m, i64::from(rows));
     let c = tensor::int(m, i64::from(cols));
-    let r = build_call(m, "mul", &[index, r]);
-    let c = build_call(m, "mul", &[index, c]);
+    let r = graph::call(m, BuiltinId::Mul, &[index, r]);
+    let c = graph::call(m, BuiltinId::Mul, &[index, c]);
     let cell = mapped_block(m, bar_cell, r, c, rows, cols);
     let callback = callbacks::reify(m, cell, boundary);
-    let bar = build_call(m, "vector", &[bar]);
+    let bar = graph::call(m, BuiltinId::Vector, &[bar]);
     let indices = positions(m, count, 0);
-    build_call(m, "broadcast", &[callback, bar, indices])
+    graph::call(m, BuiltinId::Broadcast, &[callback, bar, indices])
 }
 
 // Scalar indexing within two coordinate axes gives the Cartesian block;
@@ -266,24 +277,24 @@ fn mapped_block(
 ) -> NodeId {
     let row_positions = positions(m, rows, 1);
     let col_positions = positions(m, cols, 1);
-    let row_positions = tensor::broadcast(m, "add", &[row_positions, row]);
-    let col_positions = tensor::broadcast(m, "add", &[col_positions, col]);
+    let row_positions = tensor::broadcast(m, BuiltinId::Add, &[row_positions, row]);
+    let col_positions = tensor::broadcast(m, BuiltinId::Add, &[col_positions, col]);
     let zero = tensor::int(m, 0);
     let one = tensor::int(m, 1);
-    let row_positions = build_call(m, "addaxes", &[row_positions, zero, one]);
-    let col_positions = build_call(m, "addaxes", &[col_positions, one, zero]);
-    let singleton = build_call(m, "vector", &[one, one]);
-    let held = build_call(m, "fill", &[bar, singleton]);
+    let row_positions = graph::call(m, BuiltinId::Addaxes, &[row_positions, zero, one]);
+    let col_positions = graph::call(m, BuiltinId::Addaxes, &[col_positions, one, zero]);
+    let singleton = graph::call(m, BuiltinId::Vector, &[one, one]);
+    let held = graph::call(m, BuiltinId::Fill, &[bar, singleton]);
 
     let mut boundary = Vec::new();
     let matrix = callbacks::callback_input(m, "source", &mut boundary);
     let r = callbacks::callback_input(m, "row", &mut boundary);
     let c = callbacks::callback_input(m, "column", &mut boundary);
-    let element = build_call(m, "get", &[matrix, r, c]);
+    let element = graph::call(m, BuiltinId::Get, &[matrix, r, c]);
     let callback = callbacks::reify(m, element, boundary);
-    build_call(
+    graph::call(
         m,
-        "broadcast",
+        BuiltinId::Broadcast,
         &[callback, held, row_positions, col_positions],
     )
 }
@@ -296,15 +307,15 @@ fn banded(m: &mut Module, bar: NodeId, rows: u32, width: u32) -> NodeId {
     let source = callbacks::callback_input(m, "source", &mut inner);
     let row = callbacks::callback_input(m, "row", &mut inner);
     let offset = callbacks::callback_input(m, "offset", &mut inner);
-    let column = build_call(m, "add", &[row, offset]);
-    let value = build_call(m, "get", &[source, row, column]);
+    let column = graph::call(m, BuiltinId::Add, &[row, offset]);
+    let value = graph::call(m, BuiltinId::Get, &[source, row, column]);
     let extract = callbacks::reify(m, value, inner);
-    let held = build_call(m, "vector", &[matrix]);
+    let held = graph::call(m, BuiltinId::Vector, &[matrix]);
     let rows = positions(m, rows, 1);
-    let values = build_call(m, "broadcast", &[extract, held, rows, diagonal]);
-    let sum = build_call(m, "sum", &[values]);
+    let values = graph::call(m, BuiltinId::Broadcast, &[extract, held, rows, diagonal]);
+    let sum = graph::call(m, BuiltinId::Sum, &[values]);
     let reduce = callbacks::reify(m, sum, outer);
-    let held = build_call(m, "vector", &[bar]);
+    let held = graph::call(m, BuiltinId::Vector, &[bar]);
     let offsets = positions(m, width, 0);
-    build_call(m, "broadcast", &[reduce, held, offsets])
+    graph::call(m, BuiltinId::Broadcast, &[reduce, held, offsets])
 }

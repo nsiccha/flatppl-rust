@@ -12,6 +12,7 @@ use flatppl_core::{
     BindingId, Call, CallHead, Inputs, Module, NamedKind, Node, NodeId, Phase, Ref, RefNs, Scalar,
     Symbol, Type, ValueSet,
 };
+use flatppl_core::{BuiltinId, ConstRef};
 
 use crate::modules::{CallableWorkspace, Dependency, InferSession, Resolution, Resolved};
 use crate::ops;
@@ -38,7 +39,7 @@ struct Scope {
     seeds: HashMap<NodeId, (Type, Phase, ValueSet)>,
     in_progress: Vec<BindingId>,
     active_bindings: HashSet<BindingId>,
-    noted_gaps: HashSet<Symbol>,
+    noted_gaps: HashSet<String>,
     module_callable_results: HashMap<NodeId, Type>,
     module_callable_interfaces: HashMap<NodeId, crate::callable::Interface>,
     module_set_elements: HashMap<NodeId, Type>,
@@ -220,7 +221,7 @@ pub(crate) struct Inferencer<'m, 's> {
     /// Bodies of recursive callables, which a call must not substitute.
     recursive_bodies: HashSet<NodeId>,
     /// Ops already reported as catalogue gaps (one note per op).
-    noted_gaps: HashSet<Symbol>,
+    noted_gaps: HashSet<String>,
     /// For a cross-module callable reference (`helpers.obs_kernel`), the
     /// dependency's inferred body-result type, keyed by the importer ref node.
     /// `reified_result_type` consults this so applying a cross-module callable
@@ -468,7 +469,7 @@ impl<'m, 's> Inferencer<'m, 's> {
                 self.module.for_each_child(id, |child| stack.push(child));
             }
         }
-        let callable = |i: usize| matches!(self.module.node(bindings[i].1), Node::Call(c) if c.inputs.is_some());
+        let callable = |i: usize| matches!(self.module.node(bindings[i].1), Node::Call(c) if c.is_reification());
         let mut reported = HashSet::new();
         for start in (0..bindings.len()).filter(|&i| callable(i)) {
             // A path back to `start` through the reference graph.
@@ -531,6 +532,13 @@ impl<'m, 's> Inferencer<'m, 's> {
 
     fn finish_module(&mut self) -> Vec<Diagnostic> {
         // Level-aware flush into the module's annotation side-tables.
+        for (&node, catalogue) in &self.module_catalogue_refs {
+            let member = match catalogue.id {
+                Some(member) => flatppl_core::MemberRef::Catalogue(member),
+                None => flatppl_core::MemberRef::External,
+            };
+            self.module.set_member(node, member);
+        }
         for (id, entries) in self.auto_inputs.pop().unwrap() {
             self.module.set_auto_inputs(id, entries);
         }
@@ -564,7 +572,16 @@ impl<'m, 's> Inferencer<'m, 's> {
         // cycle errors and other dep-level errors). Module frames store child
         // diagnostics here after each dependency walk; draining ensures they
         // propagate up through every level of the import chain.
-        self.diags.extend(self.session.drain_dep_diags());
+        self.diags.extend(
+            self.session
+                .drain_dep_diags()
+                .into_iter()
+                .map(|mut diagnostic| {
+                    // A dependency's arena handles cannot identify nodes in this module.
+                    diagnostic.node = None;
+                    diagnostic
+                }),
+        );
         std::mem::take(&mut self.diags)
     }
 
@@ -705,6 +722,7 @@ impl<'m, 's> Inferencer<'m, 's> {
                     }
                     c.extend(call.args.iter().copied());
                     c.extend(call.named.iter().map(|n| n.value));
+                    c.extend(self.module.derivative_boundary_nodes(id));
                     c
                 }
                 // Lit / Const / Hole / Axis / Ref(%local) carry no parametric leaves
@@ -940,9 +958,16 @@ impl<'m, 's> Inferencer<'m, 's> {
                                 work.push(Work::Enter(value));
                             }
                         }
-                        node => {
+                        expression => {
                             let start = work.len();
-                            node.for_each_child(|child| work.push(Work::Enter(child)));
+                            work.extend(
+                                self.module
+                                    .derivative_boundary_nodes(node)
+                                    .iter()
+                                    .copied()
+                                    .map(Work::Enter),
+                            );
+                            expression.for_each_child(|child| work.push(Work::Enter(child)));
                             work[start..].reverse();
                         }
                     }
@@ -1067,8 +1092,9 @@ impl<'m, 's> Inferencer<'m, 's> {
                     ));
                     (Type::Failed("unresolvable name".into()), Phase::Fixed)
                 } else {
-                    self.set_vset(id, ops::const_valueset(&name));
-                    (ops::const_type(&name), Phase::Fixed)
+                    let value = self.module.const_ref(id);
+                    self.set_vset(id, ops::const_valueset(value));
+                    (ops::const_type(value), Phase::Fixed)
                 }
             }
             Node::Ref(r) => match r.ns {
@@ -1120,7 +1146,7 @@ impl<'m, 's> Inferencer<'m, 's> {
         // Children first: callee (user calls), positional, named.
         let callee = match call.head {
             CallHead::User(callee) => Some((callee, self.node_annotation(callee))),
-            CallHead::Builtin(_) => None,
+            CallHead::Builtin(_) | CallHead::Member(_) | CallHead::Unresolved(_) => None,
         };
         let args: Vec<(NodeId, Type, Phase)> = call
             .args
@@ -1148,6 +1174,12 @@ impl<'m, 's> Inferencer<'m, 's> {
             .map(|(_, (_, p))| *p)
             .chain(args.iter().map(|(_, _, p)| *p))
             .chain(named.iter().map(|(_, _, _, p)| *p))
+            .chain(
+                self.module
+                    .derivative_boundary_nodes(id)
+                    .iter()
+                    .map(|&node| self.node_annotation(node).1),
+            )
             .fold(Phase::Fixed, join_phase);
 
         let callee = callee.map(|(n, tp)| (n, tp.0));
@@ -1159,7 +1191,7 @@ impl<'m, 's> Inferencer<'m, 's> {
             {
                 return;
             }
-            if matches!(call.head, CallHead::Builtin(op) if self.module.resolve(op) == "broadcast")
+            if matches!(call.head, CallHead::Builtin(BuiltinId::Broadcast))
                 && let Some((callback, Type::Function { .. }, _)) = args.first()
                 && self.start_imported_call(id, &call, *callback, &args[1..], &named, work)
             {
@@ -1230,9 +1262,12 @@ impl<'m, 's> Inferencer<'m, 's> {
                 value,
             })
             .collect();
-        let head = if matches!(call.head, CallHead::Builtin(_)) {
+        let head = if matches!(
+            call.head,
+            CallHead::Builtin(_) | CallHead::Member(_) | CallHead::Unresolved(_)
+        ) {
             positional.insert(0, local);
-            CallHead::Builtin(dependency.intern("broadcast"))
+            CallHead::Builtin(flatppl_core::BuiltinId::Broadcast)
         } else {
             CallHead::User(local)
         };
@@ -1282,7 +1317,7 @@ impl<'m, 's> Inferencer<'m, 's> {
         let source = ops::resolve_binding_refs(self, node);
         if let Node::Call(call) = self.module.node(source)
             && let CallHead::Builtin(head) = call.head
-            && matches!(self.module.resolve(head), "record" | "tuple")
+            && matches!(head, BuiltinId::Record | BuiltinId::Tuple)
             && call.inputs.is_none()
             && call
                 .args
@@ -1291,7 +1326,6 @@ impl<'m, 's> Inferencer<'m, 's> {
                 .all(|child| self.inferred.contains_key(child))
         {
             let call = call.clone();
-            let head = dependency.intern(self.module.resolve(head));
             let args = call
                 .args
                 .iter()
@@ -1522,7 +1556,7 @@ impl<'m, 's> Inferencer<'m, 's> {
     fn validate_load_assigns(&mut self, call: &Call) {
         let load_check: Option<(String, Vec<(Symbol, NodeId)>)> =
             if let CallHead::Builtin(head) = call.head {
-                if matches!(self.module.resolve(head), "load_module" | "standard_module") {
+                if matches!(head, BuiltinId::LoadModule | BuiltinId::StandardModule) {
                     let path = crate::module_source(self.module, call).map(str::to_owned);
                     let assigns: Vec<(Symbol, NodeId)> = call
                         .named
@@ -1613,12 +1647,11 @@ impl<'m, 's> Inferencer<'m, 's> {
 
     /// Record a catalogue gap for `op`, once. Phase-only runs skip these —
     /// type gaps are irrelevant when types are not requested.
-    pub(crate) fn note_gap(&mut self, op: Symbol) {
+    pub(crate) fn note_gap(&mut self, name: &str) {
         if self.level == Level::Phase {
             return;
         }
-        if self.noted_gaps.insert(op) {
-            let name = self.module.resolve(op).to_string();
+        if self.noted_gaps.insert(name.to_string()) {
             self.diags.push(Diagnostic::note(format!(
                 "no type rule for `{name}` yet — its calls are left %deferred"
             )));
@@ -1662,8 +1695,8 @@ impl<'m, 's> Inferencer<'m, 's> {
 fn is_elementof(module: &Module, id: NodeId) -> bool {
     match module.node(id) {
         Node::Call(c) => match c.head {
-            CallHead::Builtin(h) => module.resolve(h) == "elementof",
-            CallHead::User(_) => false,
+            CallHead::Builtin(h) => h == BuiltinId::Elementof,
+            CallHead::Member(_) | CallHead::Unresolved(_) | CallHead::User(_) => false,
         },
         _ => false,
     }
@@ -1748,25 +1781,29 @@ fn set_const_node(dep: &Module, node: Option<NodeId>) -> ValueSet {
         return ValueSet::Unknown;
     };
     match dep.node(node) {
-        Node::Const(sym) => match dep.resolve(*sym) {
-            "reals" => ValueSet::Reals,
-            "posreals" => ValueSet::PosReals,
-            "nonnegreals" => ValueSet::NonNegReals,
-            "unitinterval" => ValueSet::UnitInterval,
-            "integers" => ValueSet::Integers,
-            "posintegers" => ValueSet::PosIntegers,
-            "nonnegintegers" => ValueSet::NonNegIntegers,
-            "booleans" => ValueSet::Booleans,
-            "complexes" => ValueSet::Complexes,
-            "rngstates" => ValueSet::RngStates,
-            "anything" => ValueSet::Anything,
+        Node::Const(sym) => match dep.const_of(*sym) {
+            Some(ConstRef::Builtin(BuiltinId::Reals)) => ValueSet::Reals,
+            Some(ConstRef::Builtin(BuiltinId::Posreals)) => ValueSet::PosReals,
+            Some(ConstRef::Builtin(BuiltinId::Nonnegreals)) => ValueSet::NonNegReals,
+            Some(ConstRef::Builtin(BuiltinId::Unitinterval)) => ValueSet::UnitInterval,
+            Some(ConstRef::Builtin(BuiltinId::Integers)) => ValueSet::Integers,
+            Some(ConstRef::Builtin(BuiltinId::Posintegers)) => ValueSet::PosIntegers,
+            Some(ConstRef::Builtin(BuiltinId::Nonnegintegers)) => ValueSet::NonNegIntegers,
+            Some(ConstRef::Builtin(BuiltinId::Booleans)) => ValueSet::Booleans,
+            Some(ConstRef::Builtin(BuiltinId::Complexes)) => ValueSet::Complexes,
+            Some(ConstRef::Builtin(BuiltinId::Rngstates)) => ValueSet::RngStates,
+            Some(ConstRef::Builtin(BuiltinId::Anything)) => ValueSet::Anything,
             _ => ValueSet::Unknown,
         },
-        Node::Call(c) if matches!(c.head, CallHead::Builtin(h) if dep.resolve(h) == "interval") => {
+        Node::Call(c) if matches!(c.head, CallHead::Builtin(BuiltinId::Interval)) => {
             let bound = |n: Option<NodeId>| match n.map(|n| dep.node(n)) {
                 Some(Node::Lit(Scalar::Real(r))) => Some(*r),
                 Some(Node::Lit(Scalar::Int(i))) => Some(*i as f64),
-                Some(Node::Const(s)) if dep.resolve(*s) == "inf" => Some(f64::INFINITY),
+                Some(Node::Const(s))
+                    if dep.const_of(*s) == Some(ConstRef::Builtin(BuiltinId::Inf)) =>
+                {
+                    Some(f64::INFINITY)
+                }
                 _ => None,
             };
             match (

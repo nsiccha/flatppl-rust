@@ -25,10 +25,12 @@ impl Emitter<'_> {
             }
             _ => return None,
         };
-        let (module, member) = flatppl_determinizer::standard_function(self.m, callee)?;
-        (module == "ext-linear-algebra"
-            && matches!(member.as_str(), "svd" | "rank" | "lstsq" | "pinv" | "cond"))
-        .then_some((member, args, broadcast))
+        let member = self.member(callee)?;
+        matches!(
+            member,
+            MemberId::ExtLinearAlgebra(La::Svd | La::Rank | La::Lstsq | La::Pinv | La::Cond)
+        )
+        .then(|| (member.member().to_string(), args, broadcast))
     }
 
     fn emit_svd(&mut self, id: NodeId, arg: NodeId, broadcast: bool) -> Result<Svd, EmitError> {
@@ -129,14 +131,15 @@ impl Emitter<'_> {
         args: &[NodeId],
         broadcast: bool,
     ) -> Option<Result<Value, EmitError>> {
-        let (module, member) = flatppl_determinizer::standard_function(self.m, callee)?;
-        if module != "ext-linear-algebra"
-            || !matches!(member.as_str(), "rank" | "lstsq" | "pinv" | "cond")
-        {
+        let member = self.member(callee)?;
+        if !matches!(
+            member,
+            MemberId::ExtLinearAlgebra(La::Rank | La::Lstsq | La::Pinv | La::Cond)
+        ) {
             return None;
         }
         Some((|| {
-            if matches!(member.as_str(), "pinv" | "lstsq")
+            if matches!(member, MemberId::ExtLinearAlgebra(La::Pinv | La::Lstsq))
                 && crate::complex::complex_leaf(self.type_of(id))
             {
                 return Err(EmitError::at(
@@ -144,7 +147,9 @@ impl Emitter<'_> {
                     "complex matrix result requires real/imaginary projections",
                 ));
             }
-            Ok(self.emit_svd_operation(id, &member, args, broadcast)?.0)
+            Ok(self
+                .emit_svd_operation(id, member.member(), args, broadcast)?
+                .0)
         })())
     }
 
@@ -155,11 +160,11 @@ impl Emitter<'_> {
         args: &[NodeId],
         broadcast: bool,
     ) -> Option<Result<Pair, EmitError>> {
-        let (module, member) = flatppl_determinizer::standard_function(self.m, callee)?;
-        if module != "ext-linear-algebra" || !matches!(member.as_str(), "lstsq" | "pinv") {
+        let member = self.member(callee)?;
+        if !matches!(member, MemberId::ExtLinearAlgebra(La::Lstsq | La::Pinv)) {
             return None;
         }
-        Some(self.emit_svd_operation(id, &member, args, broadcast))
+        Some(self.emit_svd_operation(id, member.member(), args, broadcast))
     }
 
     fn emit_svd_operation(

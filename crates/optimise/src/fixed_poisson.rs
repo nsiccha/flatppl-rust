@@ -1,6 +1,7 @@
 //! Partition a fixed indexed Poisson score into compact site scores.
 
 use flatppl_core::graph::{build_call, expect_builtin_call};
+use flatppl_core::{BuiltinId, ConstRef, DistId};
 use flatppl_core::{
     Call, CallHead, Dim, Module, NamedArg, NamedKind, Node, NodeId, Phase, Scalar, ScalarType, Type,
 };
@@ -54,8 +55,8 @@ fn args<'a>(m: &'a Module, id: NodeId, head: &str) -> Option<&'a [NodeId]> {
     call.named.is_empty().then_some(&call.args)
 }
 
-fn constant(m: &Module, id: NodeId, name: &str) -> bool {
-    matches!(m.node(id), Node::Const(value) if m.resolve(*value) == name)
+fn constant(m: &Module, id: NodeId, op: BuiltinId) -> bool {
+    m.const_ref(id) == Some(ConstRef::Builtin(op))
 }
 
 fn fixed_vector(
@@ -137,8 +138,8 @@ impl Partition {
         let &[head, kernel, record, observed] = args(m, lanes, "broadcast")? else {
             return None;
         };
-        if !constant(m, resolve(head)?, "builtin_logdensityof")
-            || !constant(m, resolve(kernel)?, "Poisson")
+        if !constant(m, resolve(head)?, BuiltinId::BuiltinLogdensityof)
+            || !constant(m, resolve(kernel)?, BuiltinId::Dist(DistId::Poisson))
         {
             return None;
         }
@@ -147,7 +148,7 @@ impl Partition {
         let ([record_head], [rate]) = (record.args.as_ref(), record.named.as_ref()) else {
             return None;
         };
-        if !constant(m, resolve(*record_head)?, "record")
+        if !constant(m, resolve(*record_head)?, BuiltinId::Record)
             || rate.kind != NamedKind::Kwarg
             || m.resolve(rate.name) != "rate"
         {
@@ -157,7 +158,7 @@ impl Partition {
         let &[exp, selected] = args(m, rate, "broadcast")? else {
             return None;
         };
-        if !constant(m, resolve(exp)?, "exp") {
+        if !constant(m, resolve(exp)?, BuiltinId::Exp) {
             return None;
         }
         let selected = resolve(selected)?;
@@ -259,13 +260,44 @@ impl Partition {
         let magnitude = map(m, "abs", &[used]);
         let bounded = map(m, "lt", &[magnitude, bound]);
         let safe = build_call(m, "lall", &[bounded]);
-        let compact = self.compact_score(m, source);
-        let guard = build_call(m, "ifelse", &[safe, compact, self.original]);
+        let compact = self.compact_score(m, source, safe);
+        let fallback = self.log_rate_original(m);
+        let guard = build_call(m, "ifelse", &[safe, compact, fallback]);
         m.mark_guarded_likelihood(guard);
         guard
     }
 
-    fn compact_score(&self, m: &mut Module, source: NodeId) -> NodeId {
+    /// The original score with each cell scored from its log rate, as the
+    /// StableHLO link rules write it, so the fallback keeps the Poisson limits
+    /// where `exp` of a log rate overflows.
+    fn log_rate_original(&self, m: &mut Module) -> NodeId {
+        let [lanes, _, _, selected] = self.readers;
+        let Node::Call(call) = m.node(lanes) else {
+            return self.original;
+        };
+        let observed = call.args[3];
+        let record = head(m, "record");
+        let eta = m.intern("eta");
+        let broadcast = flatppl_core::BuiltinId::Broadcast;
+        let parameters = m.alloc(Node::Call(Call {
+            head: CallHead::Builtin(broadcast),
+            args: Box::new([record]),
+            named: Box::new([NamedArg {
+                kind: NamedKind::Kwarg,
+                name: eta,
+                value: selected,
+            }]),
+            inputs: None,
+        }));
+        let law = head(m, flatppl_core::LinkDensity::PoissonLog.tag());
+        let cells = map(m, "builtin_logdensityof", &[law, parameters, observed]);
+        build_call(m, "sum", &[cells])
+    }
+
+    /// The grouped score. Its log rates read `ifelse(safe, eta, 0)`: a target
+    /// may evaluate the branch the guard does not take, and there an
+    /// overflowed `exp` gives a nan derivative through its zero cotangent.
+    fn compact_score(&self, m: &mut Module, source: NodeId, safe: NodeId) -> NodeId {
         let sites = vector(m, self.summaries.iter().map(|(site, _)| Scalar::Int(*site)));
         let totals = vector(
             m,
@@ -285,7 +317,7 @@ impl Partition {
                 .iter()
                 .map(|(_, group)| Scalar::Real(group.log_factorial)),
         );
-        let rate = rates(m, source, sites);
+        let rate = rates(m, source, sites, safe);
         let log_rate = map(m, "log", &[rate]);
         let linear = map(m, "mul", &[totals, log_rate]);
         let exposure = map(m, "mul", &[counts, rate]);
@@ -297,10 +329,10 @@ impl Partition {
         }
         let sites = vector(m, self.native.iter().map(|&(site, _)| Scalar::Int(site)));
         let observed = vector(m, self.native.iter().map(|&(_, count)| Scalar::Int(count)));
-        let rate = rates(m, source, sites);
+        let rate = rates(m, source, sites, safe);
         let record = head(m, "record");
         let rate_name = m.intern("rate");
-        let broadcast = m.intern("broadcast");
+        let broadcast = flatppl_core::BuiltinId::Broadcast;
         let parameters = m.alloc(Node::Call(Call {
             head: CallHead::Builtin(broadcast),
             args: Box::new([record]),
@@ -328,9 +360,11 @@ fn vector(m: &mut Module, values: impl Iterator<Item = Scalar>) -> NodeId {
     build_call(m, "vector", &values)
 }
 
-fn rates(m: &mut Module, source: NodeId, sites: NodeId) -> NodeId {
+fn rates(m: &mut Module, source: NodeId, sites: NodeId, safe: NodeId) -> NodeId {
     let selected = build_call(m, "get", &[source, sites]);
-    map(m, "exp", &[selected])
+    let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
+    let guarded = map(m, "ifelse", &[safe, selected, zero]);
+    map(m, "exp", &[guarded])
 }
 
 fn map(m: &mut Module, op: &str, values: &[NodeId]) -> NodeId {

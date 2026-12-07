@@ -109,8 +109,9 @@ fn minus_infinity(emitter: &Emitter<'_>, node: NodeId) -> bool {
     let Some([argument]) = call(emitter, node, "neg") else {
         return false;
     };
-    match emitter.node(alias(emitter, *argument)) {
-        Node::Const(name) => emitter.resolve(*name) == "inf",
+    let argument = alias(emitter, *argument);
+    match emitter.node(argument) {
+        Node::Const(_) => emitter.const_ref(argument) == Some(ConstRef::Builtin(BuiltinId::Inf)),
         Node::Lit(Scalar::Real(x)) => *x == f64::INFINITY,
         _ => false,
     }

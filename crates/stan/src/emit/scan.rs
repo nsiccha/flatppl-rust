@@ -162,6 +162,25 @@ impl<'m> Emitter<'m> {
             .is_some_and(|init| matches!(self.ty(init), Some(Type::Record(_))))
     }
 
+    pub(super) fn scan_column_type(&self, scan: NodeId, field: &str) -> Option<Type> {
+        let c = self.call(scan)?;
+        let Type::Record(fields) = self.ty(c.args[1])? else {
+            return None;
+        };
+        let elem = fields
+            .iter()
+            .find(|(n, _)| self.name(*n) == field)?
+            .1
+            .clone();
+        let Type::Array { shape, .. } = self.ty(c.args[2])? else {
+            return None;
+        };
+        Some(Type::Array {
+            shape,
+            elem: Box::new(elem),
+        })
+    }
+
     fn step(&mut self, id: NodeId) -> Result<Step> {
         let args = self.call(id).unwrap().args.to_vec();
         let (f, init, xs, param) = (args[0], args[1], args[2], args.get(3).copied());
@@ -802,13 +821,8 @@ impl<'m> Emitter<'m> {
             return Ok(());
         };
         let pr = step.entries[2].1.name;
-        if matches!(self.ty(p), Some(Type::Record(_))) {
-            let map = self.record_map(p)?;
-            ctx.records.insert(pr, map);
-        } else {
-            let e = self.expr(p)?;
-            ctx.locals.insert(pr, e.operand());
-        }
+        let value = self.inline_argument(p)?;
+        Self::bind_inline_argument(ctx, pr, value);
         Ok(())
     }
 
@@ -1015,8 +1029,10 @@ impl<'m> Emitter<'m> {
         let (lo, hi, x, row) = self.scan_loop(step.xs, var)?;
         let mut ctx = FnCtx {
             scoped: types,
+            specialized: self.fctx.as_ref().is_some_and(|c| c.specialized),
             ..Default::default()
         };
+        ctx.declared.insert(var.to_string());
         ctx.locals.insert(step.entries[1].1.name, x.operand());
         self.bind_param(step, &mut ctx)?;
         let acc = step.entries[0].1.name;
@@ -1461,6 +1477,9 @@ impl<'m> Emitter<'m> {
     /// precedence: a record expression, a record argument already bound, a
     /// log weight's record argument, or the last entry of a record scan.
     pub(super) fn record_map(&mut self, a: NodeId) -> Result<HashMap<String, Ex>> {
+        if let Some(super::functions::InlineArg::Record(m)) = self.bound_object(a) {
+            return Ok(m);
+        }
         if let Node::Ref(r) = self.m.node(a)
             && r.ns == RefNs::Local
         {
@@ -1605,20 +1624,20 @@ impl<'m> Emitter<'m> {
         // An expression-only body keeps every call inside it inline too.
         let mut ctx = FnCtx {
             inline_only,
+            specialized: self.fctx.as_ref().is_some_and(|c| c.specialized)
+                || args
+                    .iter()
+                    .any(|&a| matches!(self.ty(a), Some(Type::Function { .. } | Type::Tuple(_)))),
             ..Default::default()
         };
         let mut tys = Vec::new();
         for ((_, r), &a) in entries.iter().zip(args) {
+            let value = self.inline_argument(a)?;
+            self.refresh_type(a);
             let t = self
                 .ty(a)
                 .ok_or_else(|| Refusal::not_yet(Some(a), "an untyped argument"))?;
-            if matches!(t, Type::Record(_)) {
-                let m = self.record_map(a)?;
-                ctx.records.insert(r.name, m);
-            } else {
-                let e = self.expr(a)?;
-                ctx.locals.insert(r.name, e.operand());
-            }
+            Self::bind_inline_argument(&mut ctx, r.name, value);
             tys.push(t);
         }
         ctx.scoped = self.instantiate(id, body, &entries, &tys)?;
@@ -1632,6 +1651,8 @@ impl<'m> Emitter<'m> {
         let outer = self.fctx.replace(ctx);
         let outer_owner = self.owner.replace((name, body));
         let v = self.expr(body);
+        self.refresh_type(body);
+        let result_type = self.ty(body);
         let ctx = std::mem::replace(&mut self.fctx, outer).unwrap();
         self.owner = outer_owner;
         self.merge_declared(&ctx);
@@ -1640,6 +1661,12 @@ impl<'m> Emitter<'m> {
             self.put(fixed, ctx.lines);
         }
         let v = v?;
+        if let Some(ty) = result_type {
+            self.remember_type(id, ty);
+        }
+        if super::structure::is_identifier(&v.s) && self.decls.contains_key(&v.s) {
+            self.remember(id, &v.s);
+        }
         if !nonscalar {
             return Ok(v);
         }

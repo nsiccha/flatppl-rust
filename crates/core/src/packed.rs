@@ -237,7 +237,7 @@ impl Module {
             Node::Call(c)
                 if c.inputs.is_none()
                     && c.named.is_empty()
-                    && matches!(c.head, crate::CallHead::Builtin(h) if self.resolve(h) == "vector")
+                    && c.head == crate::CallHead::Builtin(crate::BuiltinId::Vector)
                     && c.args.iter().all(|&a| matches!(self.node(a), Node::Lit(_))) =>
             {
                 Some(Literals::Nodes(self, &c.args))
@@ -276,7 +276,7 @@ impl Module {
                 let n = p.len();
                 (0..n).map(|i| self.literal_element(vector, i)).collect()
             }
-            Node::Call(c) if matches!(c.head, crate::CallHead::Builtin(h) if self.resolve(h) == "vector") => {
+            Node::Call(c) if c.head == crate::CallHead::Builtin(crate::BuiltinId::Vector) => {
                 Some(c.args.to_vec())
             }
             _ => None,
@@ -329,7 +329,7 @@ impl Module {
             .iter()
             .map(|v| self.alloc(Node::Lit(v.clone())))
             .collect();
-        let head = crate::CallHead::Builtin(self.intern("vector"));
+        let head = crate::CallHead::Builtin(crate::BuiltinId::Vector);
         Some(self.alloc(Node::Call(crate::Call {
             head,
             args,
@@ -364,7 +364,7 @@ mod tests {
             .iter()
             .map(|v| m.alloc(Node::Lit(v.clone())))
             .collect();
-        let head = crate::CallHead::Builtin(m.intern("vector"));
+        let head = crate::CallHead::Builtin(crate::BuiltinId::Vector);
         let call = m.alloc(Node::Call(crate::Call {
             head,
             args,

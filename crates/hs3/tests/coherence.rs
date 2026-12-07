@@ -59,7 +59,7 @@ fn every_recognized_dist_kind_has_a_dispatch_arm() {
         // Barebones single-distribution document. The dispatch matches on `type`
         // before validating fields, so this reaches the arm for every kind.
         let json = format!(
-            r#"{{"distributions":[{{"name":"d","type":"{kind}"}}],"parameter_points":[]}}"#
+            r#"{{"metadata":{{"hs3_version":"0.2"}},"distributions":[{{"name":"d","type":"{kind}"}}],"parameter_points":[]}}"#
         );
         match flatppl_hs3::read_hs3(&json) {
             Ok(_) => {} // converted fine (kind is handled)
@@ -75,13 +75,13 @@ fn every_recognized_dist_kind_has_a_dispatch_arm() {
 
 #[test]
 fn analyses_block_is_detected() {
-    let with = r#"{"distributions":[],"analyses":[{"name":"a"}]}"#;
-    let without = r#"{"distributions":[]}"#;
+    let with = r#"{"metadata":{"hs3_version":"0.2"},"distributions":[],"analyses":[{"name":"a"}]}"#;
+    let without = r#"{"metadata":{"hs3_version":"0.2"},"distributions":[]}"#;
     assert!(flatppl_hs3::document_has_analyses(with));
     assert!(!flatppl_hs3::document_has_analyses(without));
     // An empty `analyses` array dropped nothing → no note.
     assert!(!flatppl_hs3::document_has_analyses(
-        r#"{"distributions":[],"analyses":[]}"#
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[],"analyses":[]}"#
     ));
 }
 
@@ -90,7 +90,7 @@ fn analyses_block_is_detected() {
 /// converter that swallows everything.
 #[test]
 fn truly_unknown_dist_kind_is_unknown_dist_type() {
-    let json = r#"{"distributions":[{"name":"d","type":"definitely_not_a_real_dist"}],"parameter_points":[]}"#;
+    let json = r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"name":"d","type":"definitely_not_a_real_dist"}],"parameter_points":[]}"#;
     match flatppl_hs3::read_hs3(json) {
         Err(Error::UnknownDistType(t)) => assert_eq!(t, "definitely_not_a_real_dist"),
         other => panic!("expected UnknownDistType, got: {other:?}"),
@@ -118,7 +118,7 @@ fn checked_and_unchecked_agree() {
 /// not be rejected by the mixed-measure guard.
 #[test]
 fn same_variate_product_all_discrete_is_allowed() {
-    let json = r#"{"distributions":[
+    let json = r#"{"metadata":{"hs3_version":"0.2"},"distributions":[
         {"name":"prod","type":"product_dist","factors":["p1","p2"]},
         {"name":"p1","type":"poisson_dist","mean":"l1","x":"n"},
         {"name":"p2","type":"poisson_dist","mean":"l2","x":"n"}

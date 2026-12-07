@@ -83,10 +83,14 @@ impl Design {
 }
 
 impl Emitter<'_> {
+    /// A Bernoulli law on a fixed design and response. `parameter` is the
+    /// linear predictor of a link density (`logit`), or a probability whose
+    /// logit the emitter recovers.
     pub(super) fn reduce_bernoulli_design(
         &mut self,
-        probability: NodeId,
+        parameter: NodeId,
         observed: NodeId,
+        logit: bool,
     ) -> Option<Value> {
         if self.target != crate::Target::Cpu
             || self.fold_design_scans
@@ -115,12 +119,16 @@ impl Emitter<'_> {
             return None;
         }
         trial.fold_design_scans = true;
-        let p = trial.lower_node(probability).ok()?;
+        let p = trial.lower_node(parameter).ok()?;
         trial.fold_design_scans = false;
         if p.ty != y.ty || trial.batch_rank(&p) != 0 {
             return None;
         }
-        let z = trial.invlogit_operand(&p)?;
+        let z = if logit {
+            p
+        } else {
+            trial.invlogit_operand(&p)?
+        };
         let result = trial.count_bernoulli_rows(&z, &y)?;
         *self = trial;
         Some(result)

@@ -12,6 +12,7 @@ egglog = { version = "3.0", default-features = false }
 flatppl-core = { path = "../core" }
 flatppl-determinizer = { path = "../determinizer" }
 flatppl-infer = { path = "../infer" }
+flatppl-optimise = { path = "../optimise" }
 
 [dev-dependencies]
 flatppl-syntax = { path = "../syntax" }

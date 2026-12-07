@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use flatppl_core::graph::{rebuild_with_children, resolve_ref};
 use flatppl_core::{BindingId, CallHead, DEFAULT_MAX_DEPTH, Module, Node, NodeId, RefNs};
+use flatppl_core::{BuiltinId, ConstRef, DistId};
 
 use crate::project::Cuts;
 
@@ -133,7 +134,12 @@ fn sampled_law(m: &Module, cuts: &Cuts, id: NodeId) -> Option<NodeId> {
     };
     let glm_family = builtin(law, "broadcast")
         && matches!(m.node(law), Node::Call(b) if matches!(b.args.first().map(|&op| m.node(op)),
-            Some(Node::Const(op)) if matches!(m.resolve(*op), "Normal" | "Bernoulli" | "Poisson")));
+        Some(Node::Const(op)) if matches!(
+            m.const_of(*op),
+            Some(ConstRef::Builtin(BuiltinId::Dist(
+                DistId::Normal | DistId::Bernoulli | DistId::Poisson
+            )))
+        )));
     (builtin(id, "draw")
         && glm_family
         && !cuts.blocked(m, id)

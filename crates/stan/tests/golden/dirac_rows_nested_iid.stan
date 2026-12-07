@@ -53,19 +53,16 @@ parameters {
   vector[4] v;
 }
 model {
-  vector[4] psi = inv_logit(u);
-  vector[4] theta = inv_logit(v);
-
   Omega ~ beta(2, 2);
   u ~ std_normal();
   v ~ std_normal();
   for (j in 1:counts_n_atom) {
     int i = counts_atom[j];
-    target += log_mix(Omega, J * log_mix(psi[i], binomial_lpmf(0 | K, theta[i]), 0), 0);
+    target += log_mix(Omega, J * log_mix(inv_logit(u[i]), binomial_logit_lpmf(0 | K, v[i]), 0), 0);
   }
   for (j in 1:(4 - counts_n_atom)) {
     int i = counts_rest[j];
     int m = J - counts_row_n_atom[i];
-    target += log(Omega) + counts_row_n_atom[i] * log_mix(psi[i], binomial_lpmf(0 | K, theta[i]), 0) + m * log(psi[i]) + binomial_lpmf(counts_other[counts_other_start[i]:(counts_other_start[i] + m - 1)] | K, theta[i]);
+    target += log(Omega) + counts_row_n_atom[i] * log_mix(inv_logit(u[i]), binomial_logit_lpmf(0 | K, v[i]), 0) + m * log(inv_logit(u[i])) + binomial_logit_lpmf(counts_other[counts_other_start[i]:(counts_other_start[i] + m - 1)] | K, v[i]);
   }
 }

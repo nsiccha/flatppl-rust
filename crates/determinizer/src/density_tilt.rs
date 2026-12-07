@@ -2,6 +2,9 @@
 //! ordinary normalize/logweighted path.
 
 use super::*;
+use crate::density::builtin_op;
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
 
 #[derive(Clone, Copy)]
 pub(crate) enum NormalSet {
@@ -29,23 +32,23 @@ pub(crate) enum SetLaw {
 }
 
 pub(crate) fn on_set(m: &mut Module, node: NodeId) -> Result<Option<SetLaw>, RefuseError> {
-    let Some(call) = expect_builtin_call(m, node, "tilt") else {
+    let Some(call) = graph::expect_call(m, node, BuiltinId::Tilt) else {
         return Ok(None);
     };
     let [source, base] = *call.args else {
         return Ok(None);
     };
     let (base, _) = resolve_ref_chain(m, base);
-    let Some(lebesgue) = expect_builtin_call(m, base, "Lebesgue") else {
+    let Some(lebesgue) = graph::expect_call(m, base, BuiltinId::Lebesgue) else {
         return Ok(None);
     };
     let Some(support) = named_or_positional(m, lebesgue, "support") else {
         return Ok(None);
     };
     let (set, _) = resolve_ref_chain(m, support);
-    let kind = match builtin_name(m, set) {
-        Some("ordered") => NormalSet::Ordered,
-        Some("zerosum") => NormalSet::ZeroSum,
+    let kind = match builtin_op(m, set) {
+        Some(BuiltinId::Ordered) => NormalSet::Ordered,
+        Some(BuiltinId::Zerosum) => NormalSet::ZeroSum,
         _ => return Ok(None),
     };
     let n = iid_static_size(m, base).filter(|&n| n > 0).ok_or_else(|| {
@@ -56,7 +59,7 @@ pub(crate) fn on_set(m: &mut Module, node: NodeId) -> Result<Option<SetLaw>, Ref
         )
     })?;
     let (mut source, _) = resolve_ref_chain(m, source);
-    if let Some(law) = expect_builtin_call(m, source, "lawof") {
+    if let Some(law) = graph::expect_call(m, source, BuiltinId::Lawof) {
         let Some(&value) = law.args.first() else {
             return Ok(None);
         };
@@ -75,7 +78,7 @@ pub(crate) fn on_set(m: &mut Module, node: NodeId) -> Result<Option<SetLaw>, Ref
             "tilt source must have the same static vector size as its base",
         ));
     }
-    let inner = expect_builtin_call(m, source, "iid")
+    let inner = graph::expect_call(m, source, BuiltinId::Iid)
         .and_then(|c| c.args.first())
         .copied();
     if let Some(inner) = inner {
@@ -122,7 +125,7 @@ pub(crate) fn on_set(m: &mut Module, node: NodeId) -> Result<Option<SetLaw>, Ref
     let law = inner
         .map(|inner| resolve_ref_chain(m, inner).0)
         .unwrap_or(source);
-    let law = builtin_name(m, law).unwrap_or("source measure");
+    let law = builtin_op(m, law).map_or("source measure", BuiltinId::name);
     let reason = match kind {
         NormalSet::Ordered => {
             format!("tilt on ordered requires iid of a continuous scalar law; {law} is unsupported")
@@ -135,7 +138,7 @@ pub(crate) fn on_set(m: &mut Module, node: NodeId) -> Result<Option<SetLaw>, Ref
 }
 
 fn broadcast_normal(m: &mut Module, source: NodeId) -> Option<(NodeId, NodeId)> {
-    let call = expect_builtin_call(m, source, "broadcast")?.clone();
+    let call = graph::expect_call(m, source, BuiltinId::Broadcast)?.clone();
     let (&head, parameters) = call.args.split_first()?;
     let head = resolve_ref_chain(m, head).0;
     if !is_normal_const(m, head) {
@@ -163,15 +166,15 @@ pub(super) fn lower_density(
             } => {
                 let density = lower_measure_density(m, source, point)?;
                 let n = m.alloc(Node::Lit(Scalar::Real(n as f64 + 1.0)));
-                let constant = build_call(m, "loggamma", &[n]);
-                let density = build_call(m, "add", &[density, constant]);
-                let support = build_call(m, "in", &[point, support]);
+                let constant = graph::call(m, BuiltinId::Loggamma, &[n]);
+                let density = graph::call(m, BuiltinId::Add, &[density, constant]);
+                let support = graph::call(m, BuiltinId::In, &[point, support]);
                 Ok(gate_density(m, support, density))
             }
         };
     }
-    let call =
-        expect_builtin_call(m, node, "tilt").ok_or_else(|| refuse(node, m, "expected tilt"))?;
+    let call = graph::expect_call(m, node, BuiltinId::Tilt)
+        .ok_or_else(|| refuse(node, m, "expected tilt"))?;
     let [source, base] = *call.args else {
         return Err(refuse(node, m, "tilt expects two positional measures"));
     };
@@ -184,15 +187,15 @@ pub(super) fn lower_density(
         ));
     };
     let (label, reference, value) = broadcast::placeholder(m, *domain.clone());
-    let density = build_call(m, "logdensityof", &[source, value]);
-    let head = CallHead::Builtin(m.intern("functionof"));
+    let density = graph::call(m, BuiltinId::Logdensityof, &[source, value]);
+    let head = CallHead::Builtin(flatppl_core::BuiltinId::Functionof);
     let weight = m.alloc(Node::Call(Call {
         head,
         args: vec![density].into(),
         named: vec![].into(),
         inputs: Some(Inputs::Spec(vec![(label, reference)].into())),
     }));
-    let weighted = build_call(m, "logweighted", &[weight, base]);
+    let weighted = graph::call(m, BuiltinId::Logweighted, &[weight, base]);
     m.set_type(
         weighted,
         Type::Measure {
@@ -200,27 +203,27 @@ pub(super) fn lower_density(
             mass: Mass::Unknown,
         },
     );
-    let normalized = build_call(m, "normalize", &[weighted]);
+    let normalized = graph::call(m, BuiltinId::Normalize, &[weighted]);
     lower_normalize(m, normalized, point, &[])
 }
 
 fn normal_density(m: &mut Module, normal: NormalOnSet, point: NodeId) -> NodeId {
     let half = m.alloc(Node::Lit(Scalar::Real(0.5)));
     let log_tau = m.alloc(Node::Lit(Scalar::Real(std::f64::consts::TAU.ln() / 2.0)));
-    let log_sigma = build_call(m, "log", &[normal.sigma]);
-    let scale_constant = build_call(m, "add", &[log_sigma, log_tau]);
+    let log_sigma = graph::call(m, BuiltinId::Log, &[normal.sigma]);
+    let scale_constant = graph::call(m, BuiltinId::Add, &[log_sigma, log_tau]);
     let centered = match normal.kind {
-        NormalSet::Ordered => elementwise(m, "sub", &[point, normal.mu]),
+        NormalSet::Ordered => elementwise(m, BuiltinId::Sub, &[point, normal.mu]),
         NormalSet::ZeroSum => point,
     };
-    let standard = elementwise(m, "divide", &[centered, normal.sigma]);
-    let square = elementwise(m, "mul", &[standard, standard]);
-    let sum = build_call(m, "sum", &[square]);
-    let penalty = build_call(m, "mul", &[half, sum]);
+    let standard = elementwise(m, BuiltinId::Divide, &[centered, normal.sigma]);
+    let square = elementwise(m, BuiltinId::Mul, &[standard, standard]);
+    let sum = graph::call(m, BuiltinId::Sum, &[square]);
+    let penalty = graph::call(m, BuiltinId::Mul, &[half, sum]);
     let (dimension, constant) = match normal.kind {
         NormalSet::Ordered => {
             let arg = m.alloc(Node::Lit(Scalar::Real(normal.n as f64 + 1.0)));
-            (normal.n, build_call(m, "loggamma", &[arg]))
+            (normal.n, graph::call(m, BuiltinId::Loggamma, &[arg]))
         }
         NormalSet::ZeroSum => {
             let constant = m.alloc(Node::Lit(Scalar::Real((normal.n as f64).ln() / 2.0)));
@@ -228,10 +231,10 @@ fn normal_density(m: &mut Module, normal: NormalOnSet, point: NodeId) -> NodeId 
         }
     };
     let dimension = m.alloc(Node::Lit(Scalar::Real(dimension as f64)));
-    let scaled = build_call(m, "mul", &[dimension, scale_constant]);
-    let density = build_call(m, "sub", &[constant, scaled]);
-    let density = build_call(m, "sub", &[density, penalty]);
-    let support = build_call(m, "in", &[point, normal.support]);
+    let scaled = graph::call(m, BuiltinId::Mul, &[dimension, scale_constant]);
+    let density = graph::call(m, BuiltinId::Sub, &[constant, scaled]);
+    let density = graph::call(m, BuiltinId::Sub, &[density, penalty]);
+    let support = graph::call(m, BuiltinId::In, &[point, normal.support]);
     gate_density(m, support, density)
 }
 
@@ -240,31 +243,31 @@ fn normal_density(m: &mut Module, normal: NormalOnSet, point: NodeId) -> NodeId 
 fn zerosum_density(m: &mut Module, normal: NormalOnSet, point: NodeId) -> NodeId {
     if normal.n == 1 {
         let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
-        let support = build_call(m, "in", &[point, normal.support]);
+        let support = graph::call(m, BuiltinId::In, &[point, normal.support]);
         return gate_density(m, support, zero);
     }
     let (mu, sigma, variance, total) = normal_parameters(m, &normal);
     let center = project_sum(m, mu, variance, total);
-    let delta = elementwise(m, "sub", &[point, center]);
-    let standard = elementwise(m, "divide", &[delta, sigma]);
-    let square = elementwise(m, "mul", &[standard, standard]);
-    let sum = build_call(m, "sum", &[square]);
-    let log_sigma = elementwise(m, "log", &[sigma]);
-    let log_sigma = build_call(m, "sum", &[log_sigma]);
-    let log_total = build_call(m, "log", &[total]);
+    let delta = elementwise(m, BuiltinId::Sub, &[point, center]);
+    let standard = elementwise(m, BuiltinId::Divide, &[delta, sigma]);
+    let square = elementwise(m, BuiltinId::Mul, &[standard, standard]);
+    let sum = graph::call(m, BuiltinId::Sum, &[square]);
+    let log_sigma = elementwise(m, BuiltinId::Log, &[sigma]);
+    let log_sigma = graph::call(m, BuiltinId::Sum, &[log_sigma]);
+    let log_total = graph::call(m, BuiltinId::Log, &[total]);
     let half = m.alloc(Node::Lit(Scalar::Real(0.5)));
-    let half_log_total = build_call(m, "mul", &[half, log_total]);
-    let scale = build_call(m, "maximum", &[sigma]);
-    let log_scale = build_call(m, "log", &[scale]);
-    let normalizer = build_call(m, "add", &[log_scale, half_log_total]);
+    let half_log_total = graph::call(m, BuiltinId::Mul, &[half, log_total]);
+    let scale = graph::call(m, BuiltinId::Maximum, &[sigma]);
+    let log_scale = graph::call(m, BuiltinId::Log, &[scale]);
+    let normalizer = graph::call(m, BuiltinId::Add, &[log_scale, half_log_total]);
     let constant = m.alloc(Node::Lit(Scalar::Real(
         (normal.n as f64 - 1.0) * std::f64::consts::TAU.ln() / 2.0,
     )));
-    let density = build_call(m, "sub", &[normalizer, log_sigma]);
-    let density = build_call(m, "sub", &[density, constant]);
-    let penalty = build_call(m, "mul", &[half, sum]);
-    let density = build_call(m, "sub", &[density, penalty]);
-    let support = build_call(m, "in", &[point, normal.support]);
+    let density = graph::call(m, BuiltinId::Sub, &[normalizer, log_sigma]);
+    let density = graph::call(m, BuiltinId::Sub, &[density, constant]);
+    let penalty = graph::call(m, BuiltinId::Mul, &[half, sum]);
+    let density = graph::call(m, BuiltinId::Sub, &[density, penalty]);
+    let support = graph::call(m, BuiltinId::In, &[point, normal.support]);
     gate_density(m, support, density)
 }
 
@@ -274,15 +277,15 @@ pub(crate) fn normal_parameters(
 ) -> (NodeId, NodeId, NodeId, NodeId) {
     let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
     let n = m.alloc(Node::Lit(Scalar::Int(normal.n as i64)));
-    let zeros = build_call(m, "fill", &[zero, n]);
-    let mu = elementwise(m, "add", &[normal.mu, zeros]);
-    let sigma = elementwise(m, "add", &[normal.sigma, zeros]);
+    let zeros = graph::call(m, BuiltinId::Fill, &[zero, n]);
+    let mu = elementwise(m, BuiltinId::Add, &[normal.mu, zeros]);
+    let sigma = elementwise(m, BuiltinId::Add, &[normal.sigma, zeros]);
     // Only variance ratios enter the projection. Scale before squaring so
     // finite standard deviations need not have representable variances.
-    let scale = build_call(m, "maximum", &[sigma]);
-    let relative = elementwise(m, "divide", &[sigma, scale]);
-    let variance = elementwise(m, "mul", &[relative, relative]);
-    let total = build_call(m, "sum", &[variance]);
+    let scale = graph::call(m, BuiltinId::Maximum, &[sigma]);
+    let relative = elementwise(m, BuiltinId::Divide, &[sigma, scale]);
+    let variance = elementwise(m, BuiltinId::Mul, &[relative, relative]);
+    let total = graph::call(m, BuiltinId::Sum, &[variance]);
     (mu, sigma, variance, total)
 }
 
@@ -292,17 +295,17 @@ pub(crate) fn project_sum(
     variance: NodeId,
     total: NodeId,
 ) -> NodeId {
-    let sum = build_call(m, "sum", &[value]);
-    let ratio = build_call(m, "divide", &[sum, total]);
-    let correction = elementwise(m, "mul", &[variance, ratio]);
-    elementwise(m, "sub", &[value, correction])
+    let sum = graph::call(m, BuiltinId::Sum, &[value]);
+    let ratio = graph::call(m, BuiltinId::Divide, &[sum, total]);
+    let correction = elementwise(m, BuiltinId::Mul, &[variance, ratio]);
+    elementwise(m, BuiltinId::Sub, &[value, correction])
 }
 
-pub(crate) fn elementwise(m: &mut Module, name: &str, args: &[NodeId]) -> NodeId {
-    let head = m.intern(name);
+pub(crate) fn elementwise(m: &mut Module, op: BuiltinId, args: &[NodeId]) -> NodeId {
+    let head = m.intern(op.name());
     let head = m.alloc(Node::Const(head));
     let args: Vec<_> = std::iter::once(head).chain(args.iter().copied()).collect();
-    build_call(m, "broadcast", &args)
+    graph::call(m, BuiltinId::Broadcast, &args)
 }
 
 /// Apply both kernels by name before normalizing. A closed operand ignores the
@@ -319,7 +322,7 @@ pub(super) fn lower_application(
         return None;
     };
     let (callee, _) = resolve_ref_chain(m, callee);
-    let tilt = expect_builtin_call(m, callee, "tilt")?.clone();
+    let tilt = graph::expect_call(m, callee, BuiltinId::Tilt)?.clone();
     Some((|| {
         let [source, base] = *tilt.args else {
             return Err(refuse(callee, m, "tilt expects two operands"));
@@ -348,7 +351,7 @@ pub(super) fn lower_application(
         let supplied: Vec<_> = inputs.iter().copied().zip(values).collect();
         let source = apply_operand(m, source, &supplied, point)?;
         let base = apply_operand(m, base, &supplied, point)?;
-        let closed = build_call(m, "tilt", &[source, base]);
+        let closed = graph::call(m, BuiltinId::Tilt, &[source, base]);
         lower_density(m, closed, point)
     })())
 }
@@ -411,7 +414,7 @@ fn apply_operand(
         && (!matches!(m.type_of(result), Some(Type::Measure { .. }))
             || measure_reaches_draw(m, result, &[]))
     {
-        let law = build_call(m, "lawof", &[result]);
+        let law = graph::call(m, BuiltinId::Lawof, &[result]);
         if let Some(ty) = m.type_of(result).cloned() {
             m.set_type(law, ty);
         }

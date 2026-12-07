@@ -11,6 +11,7 @@
 // directly observable in the emitted text. `gaussian_dist` ignores the domain
 // entirely, so the same test with gaussian would be vacuous.
 const NAMED_RANGE_JSON: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     {"name": "u", "type": "uniform_dist", "x": "x"}
   ],

@@ -35,6 +35,7 @@ mod trace;
 
 use crate::modules::InferSession;
 
+use flatppl_core::BuiltinId;
 use flatppl_core::{Module, NodeId, Type};
 use std::collections::HashMap;
 
@@ -56,6 +57,16 @@ pub fn builtin_catalogue() -> &'static Catalogue {
 /// domain is a scalar (`exp`, `log`, `logit`). Over an array variate such a
 /// name is no `pushfwd` map: the map is written `fn(name.(_))`. Array-domain
 /// names (`neg`, `inv`, `sum`) and distribution names are not.
+/// [`scalar_domain_function`] for the base builtin `op`.
+pub fn scalar_domain_function_of(op: flatppl_core::BuiltinId) -> bool {
+    use catalogue::{ParamSig, Sig};
+    matches!(
+        catalogue::builtin().base_of(op),
+        Some(Sig::Function { params, .. } | Sig::Structural { params, .. })
+            if matches!(params[..], [ParamSig::Scalar(_)])
+    )
+}
+
 pub fn scalar_domain_function(name: &str) -> bool {
     use catalogue::{ParamSig, Sig};
     matches!(
@@ -107,7 +118,9 @@ pub fn measure_chart(module: &Module, node: NodeId) -> MeasureChart {
         _ => return own(),
     };
     let head = match call.head {
-        CallHead::Builtin(head) => head,
+        CallHead::Builtin(head) => head.name(),
+        CallHead::Member(member) => member.member(),
+        CallHead::Unresolved(head) => module.resolve(head),
         // An applied kernel or callable yields the measure its body builds.
         CallHead::User(callee) => {
             return match (applied_body(module, callee), own()) {
@@ -123,7 +136,7 @@ pub fn measure_chart(module: &Module, node: NodeId) -> MeasureChart {
     let inner = |i: usize| call.args.get(i).map(|&a| measure_chart(module, a));
     let point =
         |c: &MeasureChart| matches!(c, MeasureChart::PointMass | MeasureChart::PointMassMix);
-    let walked = match module.resolve(head) {
+    let walked = match head {
         "LKJ" | "LKJCholesky" => Some(MeasureChart::NoReference),
         "Dirac" => Some(MeasureChart::PointMass),
         "pushfwd" | "weighted" | "logweighted" | "bayesupdate" => inner(1),
@@ -152,7 +165,7 @@ pub fn measure_chart(module: &Module, node: NodeId) -> MeasureChart {
             let CallHead::Builtin(h) = c.head else {
                 return None;
             };
-            if !matches!(module.resolve(h), "record" | "tuple" | "vector") {
+            if !matches!(h, BuiltinId::Record | BuiltinId::Tuple | BuiltinId::Vector) {
                 return None;
             }
             c.args
@@ -226,7 +239,7 @@ fn drawn_law(module: &Module, node: NodeId) -> Option<NodeId> {
     }
     let rhs = module.binding(module.binding_by_name(r.name)?).rhs;
     match module.node(rhs) {
-        Node::Call(c) if matches!(c.head, CallHead::Builtin(h) if module.resolve(h) == "draw") => {
+        Node::Call(c) if matches!(c.head, CallHead::Builtin(BuiltinId::Draw)) => {
             c.args.first().copied()
         }
         Node::Ref(_) => drawn_law(module, rhs),
@@ -243,7 +256,7 @@ fn applied_body(module: &Module, mut callee: NodeId) -> Option<NodeId> {
             Node::Ref(r) if r.ns == RefNs::SelfMod => {
                 callee = module.binding(module.binding_by_name(r.name)?).rhs;
             }
-            Node::Call(c) if c.inputs.is_some() => return c.args.first().copied(),
+            Node::Call(c) if c.is_reification() => return c.args.first().copied(),
             _ => return None,
         }
     }
@@ -343,6 +356,44 @@ pub fn distribution_param_ranks(name: &str) -> Option<Vec<usize>> {
 /// element. `None` if `name` isn't a known distribution.
 pub fn distribution_param_sets(name: &str) -> Option<Vec<ParamSet>> {
     catalogue::builtin().distribution_param_sets(name)
+}
+
+/// The fixed scalar support of distribution `name` (§08/§09), e.g. `Gamma` →
+/// `NonNegReals`. `None` for a non-scalar, structural or unknown support.
+pub fn distribution_scalar_support(name: &str) -> Option<ParamSet> {
+    catalogue::builtin().distribution_scalar_support(name)
+}
+
+/// [`distribution_scalar_support`] for the catalogue row `id`.
+pub fn distribution_scalar_support_of(id: flatppl_core::CatalogueId) -> Option<ParamSet> {
+    catalogue::builtin().distribution_scalar_support_of(id)
+}
+
+/// [`distribution_param_names`] for the catalogue row `id`.
+pub fn distribution_param_names_of(id: flatppl_core::CatalogueId) -> Option<Vec<String>> {
+    catalogue::builtin().distribution_param_names_of(id)
+}
+
+/// [`distribution_param_ranks`] for the catalogue row `id`.
+pub fn distribution_param_ranks_of(id: flatppl_core::CatalogueId) -> Option<Vec<usize>> {
+    catalogue::builtin().distribution_param_ranks_of(id)
+}
+
+/// [`distribution_param_sets`] for the catalogue row `id`.
+pub fn distribution_param_sets_of(id: flatppl_core::CatalogueId) -> Option<Vec<ParamSet>> {
+    catalogue::builtin().distribution_param_sets_of(id)
+}
+
+/// [`constructor_param_names`] for the catalogue row `id`.
+pub fn constructor_param_names_of(id: flatppl_core::CatalogueId) -> Option<Vec<String>> {
+    use flatppl_core::{BuiltinId, CatalogueId};
+    distribution_param_names_of(id).or_else(|| match id {
+        CatalogueId::Base(BuiltinId::Dirac) => Some(vec!["value".to_string()]),
+        CatalogueId::Base(BuiltinId::Lebesgue | BuiltinId::Counting) => {
+            Some(vec!["support".to_string()])
+        }
+        _ => None,
+    })
 }
 
 /// The value set of every real result of base function `name`, when §07 states

@@ -31,6 +31,9 @@ fn mass_suffix(mass: Mass) -> &'static str {
 pub struct Module {
     interner: Interner,
     nodes: Arena<NodeId, Node>,
+    has_graph_ad: bool,
+    /// Reference handles for derivative boundaries, used when specializing local parameters.
+    derivative_boundaries: SecondaryMap<NodeId, Box<[NodeId]>>,
     bindings: Arena<BindingId, Binding>,
     /// Source / insertion order of bindings. FlatPPL is order-irrelevant; this is
     /// kept only for faithful round-tripping.
@@ -59,6 +62,12 @@ pub struct Module {
     /// data, not a node, so it has no span of its own. Editor metadata: not
     /// projected into any output format.
     boundary_spans: SecondaryMap<NodeId, Box<[(Span, Span)]>>,
+    /// The §09 standard-module member each `(%ref <alias> <member>)` node
+    /// resolves to (`flatppl-infer`, or the builder that allocated the ref).
+    /// Inference metadata: FlatPIR re-derives it from the `standard_module`
+    /// binding, so no output format carries it. [`crate::graph::verify_members`]
+    /// checks that no reachable reference lacks its entry.
+    members: SecondaryMap<NodeId, crate::MemberRef>,
     /// Bindings a determinization query replaced with the point it was scored at
     /// (`flatppl-determinizer`), each mapped to the RHS the pin replaced. The RHS is
     /// then a literal indistinguishable from a model constant, and a later query
@@ -142,7 +151,50 @@ impl Module {
 
     /// Allocate an expression node, returning its handle.
     pub fn alloc(&mut self, node: Node) -> NodeId {
-        self.nodes.alloc(node)
+        let boundary = match &node {
+            Node::Call(call)
+                if matches!(
+                    call.head,
+                    CallHead::Builtin(crate::BuiltinId::Jvp | crate::BuiltinId::Vjp)
+                ) =>
+            {
+                match &call.inputs {
+                    Some(crate::Inputs::Spec(entries)) => Some(
+                        entries
+                            .iter()
+                            .map(|(_, r)| self.nodes.alloc(Node::Ref(*r)))
+                            .collect::<Box<[_]>>(),
+                    ),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if matches!(&node, Node::Call(call) if matches!(call.head, CallHead::Builtin(
+            crate::BuiltinId::Jvp | crate::BuiltinId::Vjp | crate::BuiltinId::Tangent
+            | crate::BuiltinId::Cotangent | crate::BuiltinId::Untangent
+            | crate::BuiltinId::TangentSet | crate::BuiltinId::CotangentSet)))
+        {
+            self.has_graph_ad = true;
+        }
+        let id = self.nodes.alloc(node);
+        if let Some(boundary) = boundary {
+            self.derivative_boundaries.insert(id, boundary);
+        }
+        id
+    }
+
+    /// Conservative constant-time gate for graph differentiation passes.
+    pub fn has_graph_ad(&self) -> bool {
+        self.has_graph_ad
+    }
+
+    /// Reference nodes corresponding to the ordered `Call.inputs` derivative boundary.
+    pub fn derivative_boundary_nodes(&self, id: NodeId) -> &[NodeId] {
+        self.derivative_boundaries
+            .get(id)
+            .map(|nodes| nodes.as_ref())
+            .unwrap_or_default()
     }
 
     /// Add a top-level binding (appends to source order; indexes it by name).
@@ -316,9 +368,14 @@ impl Module {
         self.bindings.len()
     }
 
+    /// The symbol of `name` if this module interned it. Never interns.
+    pub fn symbol(&self, name: &str) -> Option<Symbol> {
+        self.interner.lookup(name)
+    }
+
     /// Resolve a symbol to its name.
-    pub fn resolve(&self, sym: Symbol) -> &str {
-        self.interner.resolve(sym)
+    pub fn resolve(&self, name: impl crate::Spelled) -> &str {
+        name.spelling(&self.interner)
     }
 
     /// Render a [`Type`] in a concise, code-like notation, resolving interned
@@ -398,6 +455,15 @@ impl Module {
             Type::Any => out.push_str("any"),
             Type::Scalar(st) => {
                 let _ = write!(out, "{st}");
+            }
+            Type::Tangent(inner) | Type::Cotangent(inner) => {
+                out.push_str(if matches!(ty, Type::Tangent(_)) {
+                    "tangent<"
+                } else {
+                    "cotangent<"
+                });
+                self.write_type(out, inner);
+                out.push('>');
             }
             Type::Array { shape, elem } => {
                 self.write_type(out, elem);
@@ -549,9 +615,12 @@ impl Module {
         self.bindings().filter(|(_, b)| b.public)
     }
 
-    /// Visit the child sub-nodes of a node (delegates to [`Node::for_each_child`]).
-    pub fn for_each_child(&self, id: NodeId, f: impl FnMut(NodeId)) {
-        self.node(id).for_each_child(f);
+    /// Visit expression children and the reference handles of a derivative boundary.
+    pub fn for_each_child(&self, id: NodeId, mut f: impl FnMut(NodeId)) {
+        self.node(id).for_each_child(&mut f);
+        for &reference in self.derivative_boundary_nodes(id) {
+            f(reference);
+        }
     }
 
     /// Structural equality of two expression trees: same shape, same literals,
@@ -589,6 +658,8 @@ impl Module {
                     }
                     match (x.head, y.head) {
                         (CallHead::Builtin(p), CallHead::Builtin(q)) if p == q => {}
+                        (CallHead::Member(p), CallHead::Member(q)) if p == q => {}
+                        (CallHead::Unresolved(p), CallHead::Unresolved(q)) if p == q => {}
                         (CallHead::User(p), CallHead::User(q)) => pending.push((p, q)),
                         _ => return false,
                     }
@@ -672,6 +743,35 @@ impl Module {
         self.auto_inputs.insert(id, entries);
     }
 
+    /// What the bare value name `name` of a `Node::Const` denotes.
+    pub fn const_of(&self, name: Symbol) -> Option<crate::ConstRef> {
+        crate::ConstRef::from_name(self.resolve(name))
+    }
+
+    /// What the bare value name at `id` denotes. `None` for a node that is not a
+    /// `Node::Const`, or for a name that resolves to nothing (inference reports it).
+    pub fn const_ref(&self, id: NodeId) -> Option<crate::ConstRef> {
+        match self.node(id) {
+            Node::Const(name) => crate::ConstRef::from_name(self.resolve(*name)),
+            _ => None,
+        }
+    }
+
+    /// The compiled-in standard-module member the reference `id` resolves to.
+    pub fn member_of(&self, id: NodeId) -> Option<crate::MemberId> {
+        match self.members.get(id) {
+            Some(crate::MemberRef::Catalogue(member)) => Some(*member),
+            _ => None,
+        }
+    }
+    /// The recorded resolution of the standard-module reference `id`, if any.
+    pub fn member_ref_of(&self, id: NodeId) -> Option<crate::MemberRef> {
+        self.members.get(id).copied()
+    }
+    pub fn set_member(&mut self, id: NodeId, member: crate::MemberRef) {
+        self.members.insert(id, member);
+    }
+
     /// The `(keyword, value)` spans of a reification's keyword boundary
     /// `functionof(…, a = _a_)`, aligned with its `%specinputs` entries.
     pub fn boundary_spans_of(&self, id: NodeId) -> Option<&[(Span, Span)]> {
@@ -684,14 +784,8 @@ impl Module {
     /// Collect the local bindings and module aliases that `root`'s subtree
     /// references, including `functionof` / `kernelof` reification inputs.
     ///
-    /// [`Module::for_each_child`] deliberately excludes a `Call`'s
-    /// [`Inputs`](crate::Inputs) bucket, so a binding referenced only through a
-    /// `(name, %ref self <name>)` reification input, such as `g` in
-    /// `k = kernelof(pushfwd(f, g), …)`, would look unreferenced to a body-only
-    /// walk. This walk also scans each call's inputs, so it only makes
-    /// "referenced" more inclusive. A module alias counts as referenced through
-    /// any `%ref <alias> member`. Dead-binding sweeps, root-based pruning and
-    /// dependency edges all use it.
+    /// Reification boundaries can hold references outside the expression children.
+    /// Include these sources and imported module aliases when pruning bindings.
     pub fn collect_referenced_names(&self, root: NodeId, out: &mut HashSet<Symbol>) {
         use crate::node::Inputs;
         let mut pending = vec![root];
@@ -834,7 +928,7 @@ mod tests {
         m.set_span(seven, Span { start: 4, end: 5 });
         let nine = m.alloc(Node::Lit(Scalar::Int(9)));
         m.set_span(nine, Span { start: 7, end: 8 });
-        let add = m.intern("add");
+        let add = crate::BuiltinId::Add;
         let call = m.alloc(Node::Call(Call {
             head: CallHead::Builtin(add),
             args: vec![seven, nine].into(),
@@ -994,7 +1088,7 @@ mod tests {
     #[test]
     fn structural_equality_preserves_sharing_and_distinct_child_pairs() {
         let mut m = Module::new();
-        let add = m.intern("add");
+        let add = crate::BuiltinId::Add;
         let one = m.alloc(Node::Lit(Scalar::Int(1)));
         let same_one = m.alloc(Node::Lit(Scalar::Int(1)));
         let two = m.alloc(Node::Lit(Scalar::Int(2)));
@@ -1072,7 +1166,7 @@ mod tests {
         // Build `x = add(1, 2)`.
         let one = m.alloc(Node::Lit(Scalar::Int(1)));
         let two = m.alloc(Node::Lit(Scalar::Int(2)));
-        let add = m.intern("add");
+        let add = crate::BuiltinId::Add;
         let call = m.alloc(Node::Call(Call {
             head: CallHead::Builtin(add),
             args: vec![one, two].into(),

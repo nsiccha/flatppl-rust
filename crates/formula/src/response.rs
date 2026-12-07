@@ -375,7 +375,7 @@ pub(crate) fn truncated_normal_rows(
         argument(b, name, value)
     });
     let result = row(b, mean, scale, bounds);
-    let head = CallHead::Builtin(b.sym("functionof"));
+    let head = CallHead::Builtin(flatppl_core::BuiltinId::Functionof);
     let callback = b.m.alloc(Node::Call(Call {
         head,
         args: Box::new([result]),

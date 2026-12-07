@@ -63,3 +63,54 @@ fn array_rules_preserve_source_types_with_both_operands_active() {
         }
     }
 }
+
+#[test]
+fn exponential_gradient_reuses_the_primal_without_a_unit_array_product() {
+    for (set, output) in [("reals", "exp.(x)"), ("cartpow(reals, 8)", "sum(exp.(x))")] {
+        let source =
+            format!("x = elementof({set})\ninputs = x\noutputs = gradient({output}, x).x\n");
+        let mut module = flatppl_syntax::parse(&source).unwrap();
+        let diagnostics = flatppl_infer::infer(&mut module);
+        assert!(
+            diagnostics.iter().all(|d| d.severity != Severity::Error),
+            "{diagnostics:?}"
+        );
+        let mut derivative = flatppl_autodiff::lower_graph_requests(&module).unwrap();
+        prepare_source(&mut derivative);
+        let text = flatppl_syntax::print(&derivative);
+        assert!(!text.contains("fill(1.0") && !text.contains(".*"), "{text}");
+        assert_eq!(text.matches("exp.(x)").count(), 1, "{text}");
+        lower(&text);
+    }
+}
+
+#[test]
+fn unit_products_keep_broadcast_expansion_and_promoted_values() {
+    for (shape, inputs) in [("[2, 1]", "x"), ("[2, 3]", "(x, weights)")] {
+        let source = format!(
+            "x = elementof(cartpow(reals, [2, 3]))\nweights = fill(1.0, {shape})\ninputs = {inputs}\noutputs = gradient(sum(exp.(x) .* weights), x).x\n"
+        );
+        let mut module = flatppl_syntax::parse(&source).unwrap();
+        let diagnostics = flatppl_infer::infer(&mut module);
+        assert!(
+            diagnostics.iter().all(|d| d.severity != Severity::Error),
+            "{diagnostics:?}"
+        );
+        let mut derivative = flatppl_autodiff::lower_graph_requests(&module).unwrap();
+        prepare_source(&mut derivative);
+        let text = flatppl_syntax::print(&derivative);
+        assert!(text.contains(".*"), "{text}");
+        let reparsed = lower(&text);
+        let output = reparsed
+            .binding(
+                reparsed
+                    .binding_by_name(reparsed.symbol("outputs").unwrap())
+                    .unwrap(),
+            )
+            .rhs;
+        assert!(
+            matches!(reparsed.type_of(output), Some(flatppl_core::Type::Array { shape, .. }) if shape.as_ref() == [flatppl_core::Dim::Static(2), flatppl_core::Dim::Static(3)]),
+            "{text}"
+        );
+    }
+}

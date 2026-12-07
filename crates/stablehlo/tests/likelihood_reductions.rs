@@ -10,10 +10,12 @@ fn model(source: &str) -> Module {
         .collect::<Vec<_>>();
     assert!(errors.is_empty(), "{errors:?}");
     let roots = [module.intern("inputs"), module.intern("outputs")];
-    flatppl_determinizer::determinize_with_roots(
+    // Determinize as the StableHLO backend does: its emitter reads the laws.
+    flatppl_determinizer::determinize_with_options(
         &module,
         &flatppl_infer::ModuleBundle::new(),
         Some(&roots),
+        &EmitOptions::default().lowering_options(),
     )
     .unwrap()
 }
@@ -32,6 +34,31 @@ fn emit(source: &str, dtype: Dtype) -> String {
 
 fn evaluates_logit(line: &str) -> bool {
     line.contains("stablehlo.logistic ") || line.contains("stablehlo.exponential ")
+}
+
+#[test]
+fn fixed_negative_binomial_counts_share_the_shape_normalizer() {
+    let source = "k=[8,15]\na=elementof(cartpow(posreals,2))\nr=elementof(posreals)\n\
+        inputs=(a,r)\noutputs=logdensityof(NegativeBinomial2.(a,r),k)";
+    let guarded = |ir: &str| ir.contains("\"stablehlo.case\"");
+    assert!(guarded(&emit(source, Dtype::F64)));
+    for fallback in [
+        source.replace("[8,15]", "[7,15]"),
+        source.replace("NegativeBinomial2.(a,r)", "NegativeBinomial2.(a,9.0)"),
+        source.replace("inputs=(a,r)", "inputs=(a,r,k)"),
+        source.replace("r=elementof(posreals)", "r=elementof(cartpow(posreals,2))"),
+    ] {
+        assert!(!guarded(&emit(&fallback, Dtype::F64)));
+    }
+    assert!(!guarded(&emit(source, Dtype::F32)));
+    let gpu = EmitOptions {
+        dtype: Dtype::F64,
+        target: flatppl_stablehlo::Target::Gpu,
+        ..Default::default()
+    };
+    assert!(!guarded(
+        &flatppl_stablehlo::emit(&model(source), Mode::LogDensity, &gpu).unwrap()
+    ));
 }
 
 #[test]

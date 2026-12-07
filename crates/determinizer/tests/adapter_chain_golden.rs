@@ -9,7 +9,7 @@
 //! emitted FlatPDL: `Normal(0, 1)` at `a`, then `Exponential(rate = a)` at `b`,
 //! then `Gamma(shape = 2, rate = b)` at `c`.
 mod common;
-use common::pir_binding;
+use common::{call_arg, pir_binding, strip_meta};
 use flatppl_determinizer::determinize;
 
 fn pir(src: &str) -> String {
@@ -66,18 +66,24 @@ fn a_record_chain_prefix_keep_drops_an_adapter_step() {
 fn a_scalar_cat_chain_adapter_reads_its_slot_of_the_cat() {
     // The third step is fed the `cat` `[a, b]` whole; the adapter reads `b`.
     let p = pir(&format!(
-        "{SCALAR_CHAIN}lp = logdensityof(jc, [0.3, 0.5, 0.7])"
+        "{SCALAR_CHAIN}observed = [0.3, 0.5, 0.7]\ninputs = observed\nlp = logdensityof(jc, observed)\noutputs = lp"
     ));
-    let lp = pir_binding(&p, "lp");
+    let lp = strip_meta(&pir_binding(&p, "lp"));
     assert_eq!(lp.matches("builtin_logdensityof").count(), 3, "{lp}");
-    assert!(
-        lp.contains("(%field rate 0.3)"),
-        "Exponential at a = 0.3: {lp}"
+    assert_eq!(
+        call_arg(&lp, "builtin_logdensityof Exponential", 0),
+        "(record (%field rate (get0 (%ref self observed) 0)))",
+        "Exponential's rate reads a: {lp}"
     );
-    assert!(lp.contains("Gamma"), "{lp}");
-    assert!(
-        lp.contains("(get "),
-        "Gamma's rate reads a slot of the cat: {lp}"
+    assert_eq!(
+        call_arg(&lp, "builtin_logdensityof Gamma", 0),
+        "(record (%field shape 2.0) (%field rate (get0 (%ref self observed) 1)))",
+        "Gamma's rate reads b: {lp}"
+    );
+    assert_eq!(
+        call_arg(&lp, "builtin_logdensityof Gamma", 1),
+        "(get0 (%ref self observed) 2)",
+        "Gamma scores c: {lp}"
     );
 }
 

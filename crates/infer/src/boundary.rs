@@ -14,6 +14,7 @@
 //! `likelihoodof` binds the point, a record, to every input by name, one input
 //! included.
 
+use flatppl_core::BuiltinId;
 use flatppl_core::{CallHead, Dim, Node, NodeId, RefNs, Symbol, Type};
 
 use crate::callable::{Interface, interface};
@@ -81,6 +82,10 @@ fn mismatched(expected: &Type, actual: &Type, strict: bool) -> bool {
         })
     };
     match (expected, actual) {
+        (Tangent(a), Tangent(b)) | (Cotangent(a), Cotangent(b)) => mismatched(a, b, true),
+        (Tangent(_) | Cotangent(_), other) | (other, Tangent(_) | Cotangent(_)) => {
+            !matches!(other, Deferred | Failed(_) | Any | Var(_))
+        }
         (Scalar(want), Scalar(have)) => strict && rank(have) > rank(want),
         (Scalar(_), Array { .. } | TVector { .. } | Record(_) | Tuple(_) | Table { .. }) => true,
         (Array { .. } | TVector { .. }, Scalar(_) | Record(_) | Tuple(_) | Table { .. }) => true,
@@ -207,12 +212,13 @@ fn field_names(inf: &Inferencer<'_, '_>, ty: &Type) -> Option<Vec<(Symbol, Strin
 /// any number of inputs (spec §06 `likelihoodof`); see [`check_point`].
 pub(crate) fn refuse_bad_likelihood_point(
     inf: &mut Inferencer<'_, '_>,
-    name: &str,
+    op: BuiltinId,
     args: &[ArgInfo],
 ) -> Option<Type> {
-    let (point_ty, what) = match name {
-        "densityof" | "logdensityof" => (args.get(1)?.1.clone(), "point"),
-        "bayesupdate" => match &args.get(1)?.1 {
+    let name = op.name();
+    let (point_ty, what) = match op {
+        BuiltinId::Densityof | BuiltinId::Logdensityof => (args.get(1)?.1.clone(), "point"),
+        BuiltinId::Bayesupdate => match &args.get(1)?.1 {
             Type::Measure { domain, .. } => ((**domain).clone(), "prior's variate"),
             _ => return None,
         },
@@ -242,10 +248,11 @@ pub(crate) fn refuse_bad_likelihood_point(
 /// located static error, rather than a value broadcast up to the variate's shape.
 pub(crate) fn refuse_point_outside_variate(
     inf: &mut Inferencer<'_, '_>,
-    name: &str,
+    op: BuiltinId,
     args: &[ArgInfo],
 ) -> Option<Type> {
-    if !matches!(name, "densityof" | "logdensityof") {
+    let name = op.name();
+    if !matches!(op, BuiltinId::Densityof | BuiltinId::Logdensityof) {
         return None;
     }
     let Type::Measure { domain, .. } = &args.first()?.1 else {
@@ -304,7 +311,7 @@ fn likelihood_kernel(inf: &Inferencer<'_, '_>, likelihood: NodeId) -> Option<Nod
     let CallHead::Builtin(op) = call.head else {
         return None;
     };
-    (inf.module.resolve(op) == "likelihoodof")
+    (op == BuiltinId::Likelihoodof)
         .then(|| call.args.first().copied())
         .flatten()
 }
@@ -398,7 +405,7 @@ fn joint_likelihood_interface(inf: &Inferencer<'_, '_>, likelihood: &ArgInfo) ->
     let CallHead::Builtin(op) = call.head else {
         return None;
     };
-    if inf.module.resolve(op) != "joint_likelihood" || call.args.is_empty() {
+    if op != BuiltinId::JointLikelihood || call.args.is_empty() {
         return None;
     }
     let mut names: Vec<String> = Vec::new();
@@ -511,17 +518,18 @@ fn check_point(
 /// be exactly the step's inputs.
 pub(crate) fn refuse_bad_chain_boundary(
     inf: &mut Inferencer<'_, '_>,
-    name: &str,
+    op: BuiltinId,
     args: &[ArgInfo],
     named: &[NamedInfo],
 ) -> Option<Type> {
-    if !matches!(name, "kchain" | "jointchain") {
+    let name = op.name();
+    if !matches!(op, BuiltinId::Kchain | BuiltinId::Jointchain) {
         return None;
     }
     // Keyword form `jointchain(name1 = M, name2 = K1, ...)`: the components are
     // the keyword values. Its fed value is the record of the preceding labels, not
     // the `cat` of their variates (see the doc comment).
-    let labelled = args.is_empty() && !named.is_empty() && name == "jointchain";
+    let labelled = args.is_empty() && !named.is_empty() && op == BuiltinId::Jointchain;
     let steps: Vec<(NodeId, &Type)> = if labelled {
         named.iter().map(|(_, node, ty, _)| (*node, ty)).collect()
     } else if named.is_empty() {

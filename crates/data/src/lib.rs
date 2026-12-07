@@ -5,10 +5,12 @@
 
 #[cfg(feature = "arrow")]
 mod arrow;
+pub mod constants;
 mod delimited;
 #[cfg(feature = "safetensors")]
 pub mod safetensors;
 mod table;
+pub use constants::Constant;
 
 pub use delimited::{TextTable, read_csv, read_wsv};
 pub use table::{Column, ColumnValues, Table};

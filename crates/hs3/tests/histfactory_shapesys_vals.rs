@@ -7,6 +7,7 @@
 
 // hl-style native HS3: shapesys `data` is `{ "vals": [3.0, 7.0] }`.
 const HL_VALS_OBJECT: &str = r#"{
+  "metadata":{"hs3_version":"0.2"},
   "distributions": [
     { "name": "singlechannel_model", "type": "histfactory_dist",
       "axes": [{ "name": "obs_x", "edges": [0.0, 1.0, 2.0] }],

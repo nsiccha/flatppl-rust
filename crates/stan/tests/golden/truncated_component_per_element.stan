@@ -29,10 +29,10 @@ parameters {
   real b;
 }
 model {
-  vector[N] mu = exp(b * x);
+  vector[N] eta = b * x;
 
   hu ~ beta(2, 2);
   b ~ std_normal();
   target += y_obs_n_atom * log(hu);
-  target += (N - y_obs_n_atom) * log1m(hu) + (N - y_obs_n_atom > 0 && (min(y_obs[y_obs_rest]) < 1) ? negative_infinity() : poisson_lpmf(y_obs[y_obs_rest] | mu[y_obs_rest]) - poisson_lccdf(0 | mu[y_obs_rest]));
+  target += (N - y_obs_n_atom) * log1m(hu) + (N - y_obs_n_atom > 0 && (min(y_obs[y_obs_rest]) < 1) ? negative_infinity() : poisson_lpmf(y_obs[y_obs_rest] | exp(eta[y_obs_rest])) - poisson_lccdf(0 | exp(eta[y_obs_rest])));
 }

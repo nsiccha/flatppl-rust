@@ -139,7 +139,8 @@ impl Emitter<'_> {
                     // same tensor path as their surrounding scan.
                     if name == "builtin_touniform"
                         && call.args.first().is_some_and(|&kernel| {
-                            matches!(self.m.node(kernel), Node::Const(s) if self.m.resolve(*s) == "Cauchy")
+                            self.m.const_ref(kernel)
+                                == Some(ConstRef::Builtin(BuiltinId::Dist(DistId::Cauchy)))
                         })
                     {
                         pending.extend(self.m.node(id).children());
@@ -163,6 +164,9 @@ impl Emitter<'_> {
                             | "logit"
                             | "log1p"
                             | "expm1"
+                            | "log1mexp"
+                            | "softplus"
+                            | "logaddexp"
                             | "abs"
                             | "abs2"
                             | "real"
@@ -250,6 +254,7 @@ impl Emitter<'_> {
                             | "Normal"
                             | "Cauchy"
                             | "Bernoulli"
+                            | "%density_bernoulli_logit"
                             | "Uniform"
                             | "Exponential"
                             | "inf"

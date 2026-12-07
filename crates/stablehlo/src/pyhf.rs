@@ -11,17 +11,17 @@ impl Emitter<'_> {
         args: &[NodeId],
         broadcast: bool,
     ) -> Option<Result<Value, EmitError>> {
-        let (module, member) = flatppl_determinizer::standard_function(self.m, callee)?;
-        if module != "pyhf-helpers" {
+        let MemberId::PyhfHelpers(member) = self.member(callee)? else {
             return None;
-        }
+        };
+        let member = member.name();
         if matches!(self.m.node(id), Node::Call(call) if !call.named.is_empty()) {
             return Some(Err(EmitError::at(
                 id,
                 "pyhf helper arguments must be bound by determinize",
             )));
         }
-        Some(self.emit_pyhf_call(id, &member, args, broadcast))
+        Some(self.emit_pyhf_call(id, member, args, broadcast))
     }
 
     fn emit_pyhf_call(
@@ -192,7 +192,7 @@ impl Emitter<'_> {
                     let [yields, row, all] = self.call_args(cell, "get")? else {
                         return None;
                     };
-                    if !matches!(self.node(*all), Node::Const(sym) if self.resolve(*sym) == "all") {
+                    if self.const_ref(*all) != Some(ConstRef::Builtin(BuiltinId::All)) {
                         return None;
                     }
                     let yields = self.resolve_ref_one(*yields);
@@ -227,9 +227,8 @@ impl Emitter<'_> {
         let CallHead::User(callee) = call.head else {
             return None;
         };
-        let (module, member) = flatppl_determinizer::standard_function(self.m, callee)?;
-        match (module.as_str(), member.as_str(), &call.args[..]) {
-            ("pyhf-helpers", "sample_yields", &[nominal, shifts, factors])
+        match (self.member(callee)?, &call.args[..]) {
+            (MemberId::PyhfHelpers(PyhfHelpers::SampleYields), &[nominal, shifts, factors])
                 if call.named.is_empty() =>
             {
                 self.yield_block(nominal, shifts, factors)
@@ -395,8 +394,7 @@ impl Emitter<'_> {
             return None;
         };
         if !call.named.is_empty()
-            || flatppl_determinizer::standard_function(self.m, callee)
-                != Some(("pyhf-helpers".into(), "expected_counts".into()))
+            || self.member(callee) != Some(MemberId::PyhfHelpers(PyhfHelpers::ExpectedCounts))
         {
             return None;
         }
@@ -743,8 +741,7 @@ impl Emitter<'_> {
         };
         if self.resolve(head) != "broadcast"
             || !call.named.is_empty()
-            || flatppl_determinizer::standard_function(self.m, callee)
-                != Some(("pyhf-helpers".into(), "histosys_shift".into()))
+            || self.member(callee) != Some(MemberId::PyhfHelpers(PyhfHelpers::HistosysShift))
         {
             return None;
         }

@@ -97,6 +97,19 @@ impl Catalogue {
         }
     }
 
+    /// The ruleset a query of this catalogue runs. The CPU schedule of
+    /// StableHLO holds every rule of its GPU schedule.
+    fn schedule(self) -> &'static str {
+        if self.lowered {
+            return "query-portable-lowered";
+        }
+        match self.profile {
+            Profile::Portable => "query-portable",
+            Profile::Stan => "query-stan",
+            Profile::StableHlo { .. } => "query-cpu",
+        }
+    }
+
     fn index(self) -> usize {
         if self.lowered {
             return 16;
@@ -131,7 +144,12 @@ fn catalogue(config: Catalogue, rows: usize, rules: &RulePolicy) -> EGraph {
             .as_ref()
             .is_none_or(|(_, used)| used + rows > 4 * MAX_INPUT_ROWS)
         {
-            *cached = Some((build_catalogue(config, rules), 0));
+            let mut template = build_catalogue(config, rules);
+            // Egglog plans each rule's query on its first run and keeps the
+            // plan in the graph. Plan them once here, on the empty template,
+            // so that no clone plans every rule again.
+            let _ = template.step_rules(config.schedule());
+            *cached = Some((template, 0));
         }
         let (template, used) = cached.as_mut().expect("initialized rule catalogue");
         *used += rows;
@@ -149,9 +167,10 @@ fn build_catalogue(config: Catalogue, rules: &RulePolicy) -> EGraph {
     if config.lowered {
         // The lowered stage reads lowered heads only. Source-stage rules
         // would match them too, so they stay out of its catalogue.
+        load("links", include_str!("rules/links.egg"));
         load(
             "lowered-schedule",
-            "(unstable-combined-ruleset query-portable-lowered analysis)",
+            "(unstable-combined-ruleset query-portable-lowered analysis links)",
         );
         return graph;
     }
@@ -181,8 +200,9 @@ fn build_catalogue(config: Catalogue, rules: &RulePolicy) -> EGraph {
             load("mathematical", include_str!("rules/mathematical.egg"));
             load("sharing", include_str!("rules/sharing.egg"));
             load("hoisting", include_str!("rules/hoisting.egg"));
+            load("stablehlo_links", include_str!("rules/stablehlo_links.egg"));
             let mut schedule = String::from(
-                "(unstable-combined-ruleset query-gpu query-portable mathematical selector-facts sharing",
+                "(unstable-combined-ruleset query-gpu query-portable mathematical selector-facts sharing stablehlo-links",
             );
             if config.predicates_and_reductions {
                 load("statistical", include_str!("rules/statistical.egg"));
@@ -320,17 +340,11 @@ fn optimise_query(
     // The emitter's GPU fusion can make a full negation and gather cheaper
     // than an independently materialized narrow map. Keep that schedule on GPU.
     let rules = match profile {
-        Profile::Portable if config.lowered => "query-portable-lowered",
-        Profile::Portable => "query-portable",
-        Profile::Stan => "query-stan",
-        Profile::StableHlo {
-            target: Target::Cpu,
-            ..
-        } => "query-cpu",
         Profile::StableHlo {
             target: Target::Gpu,
             ..
         } => "query-gpu",
+        _ => config.schedule(),
     };
     let mut matches = 0usize;
     let saturated = saturate(&mut graph, rules, &mut matches);
@@ -360,6 +374,15 @@ fn has_candidates(terms: &[Term], facts: &[Fact], profile: Profile) -> bool {
         }
     );
     let stan = matches!(profile, Profile::Stan);
+    // A law with a link: the emitter scores it from the link's operand.
+    if hlo
+        && terms.iter().any(|term| {
+            crate::lowered::linked_law(terms, term)
+                || crate::lowered::reduced_log_rate_term(terms, term)
+        })
+    {
+        return true;
+    }
     let mut singleton_vectors = HashSet::new();
     let mut singleton_matrices = HashSet::new();
     let mut empty_vectors = HashSet::new();
@@ -369,7 +392,13 @@ fn has_candidates(terms: &[Term], facts: &[Fact], profile: Profile) -> bool {
         match (fact.name, fact.args.as_slice()) {
             (name, _) if name.starts_with("conjugate-") => return true,
             (_, _) if crate::gaussian::has_candidate(fact, terms) => return true,
-            ("portable-exclusive-transposed-cell" | "concat-read" | "fixed-singleton-stack", _) => {
+            (
+                "portable-exclusive-transposed-cell"
+                | "concat-read"
+                | "fixed-singleton-stack"
+                | "restacked-matrix",
+                _,
+            ) => {
                 return true;
             }
             ("measure-alias", _) => return true,
@@ -689,6 +718,9 @@ impl ExecutionDag {
                             },
                             data_boundary: costs.data_boundary[class],
                             written: written[class].contains(&choice),
+                            linked_law: costs.linked[class]
+                                && matches!(term, Term::Call(head, _)
+                                    if crate::lowered::unstable_head(head)),
                         });
                         costs.cost(class, term).saturating_add(extra)
                     })
@@ -885,6 +917,8 @@ fn children(term: &Term) -> &[usize] {
 struct CostModel {
     /// A named broadcast moves every lane of its result.
     lanes: bool,
+    /// The class holds a law whose link parameter a rule scored from its operand.
+    linked: Vec<bool>,
     data_boundary: Vec<bool>,
     elements: Vec<u64>,
     selectors: Vec<u64>,
@@ -913,6 +947,15 @@ impl CostModel {
                 data_boundary[class] = true;
             }
         })?;
+        let mut linked = vec![false; classes.len()];
+        // Both link rule files declare the relation.
+        if config.lowered || matches!(config.profile, Profile::StableHlo { .. }) {
+            state.constructor_enodes("linked-law", |row| {
+                if let Some(&class) = classes.get(&row.children[0]) {
+                    linked[class] = true;
+                }
+            })?;
+        }
         if config.measures {
             state.constructor_enodes("gaussian-folded-native", |row| {
                 if let Some(&class) = classes.get(&row.children[0]) {
@@ -946,6 +989,7 @@ impl CostModel {
             Profile::Portable | Profile::Stan => {
                 return Ok(Self {
                     lanes: false,
+                    linked,
                     data_boundary,
                     elements,
                     selectors,
@@ -975,6 +1019,7 @@ impl CostModel {
         if config.lowered {
             return Ok(Self {
                 lanes: true,
+                linked,
                 data_boundary,
                 elements,
                 selectors,
@@ -1004,6 +1049,7 @@ impl CostModel {
         }
         Ok(Self {
             lanes: false,
+            linked,
             data_boundary,
             elements,
             selectors,

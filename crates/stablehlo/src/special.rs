@@ -116,10 +116,11 @@ impl Emitter<'_> {
         args: &[NodeId],
         broadcast: bool,
     ) -> Option<Result<(Value, Value), EmitError>> {
-        let (module, member) = flatppl_determinizer::standard_function(self.m, callee)?;
-        if module != "special-functions"
-            || !matches!(member.as_str(), "bessel_j" | "bessel_i" | "bessel_i_scaled")
-        {
+        let member = self.member(callee)?;
+        if !matches!(
+            member,
+            MemberId::SpecialFunctions(Sf::BesselJ | Sf::BesselI | Sf::BesselIScaled)
+        ) {
             return None;
         }
         Some((|| {
@@ -137,7 +138,7 @@ impl Emitter<'_> {
             } else {
                 None
             };
-            let (re, im) = self.bessel_principal_parts(&member, &values[0], &values[1]);
+            let (re, im) = self.bessel_principal_parts(member.member(), &values[0], &values[1]);
             Ok(match parent {
                 Some(parent) => {
                     let frame = self.broadcast_frame.clone();
@@ -157,17 +158,17 @@ impl Emitter<'_> {
         args: &[NodeId],
         broadcast: bool,
     ) -> Option<Result<Value, EmitError>> {
-        let (module, member) = flatppl_determinizer::standard_function(self.m, callee)?;
-        if module != "special-functions" {
+        let MemberId::SpecialFunctions(member) = self.member(callee)? else {
             return None;
-        }
+        };
+        let member = member.name();
         let Some(&(_, arity)) = SPECIAL_FUNCTIONS.iter().find(|(name, _)| *name == member) else {
             return Some(Err(EmitError::at(
                 id,
                 format!("special-functions.{member} has no StableHLO lowering"),
             )));
         };
-        Some(self.emit_special_function_call(id, &member, arity, args, broadcast))
+        Some(self.emit_special_function_call(id, member, arity, args, broadcast))
     }
 
     fn emit_special_function_call(

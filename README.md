@@ -18,7 +18,8 @@ This monorepo is a Cargo workspace; member crates live under `crates/`:
 * [`flatppl-optimise`](crates/optimise) — output-driven pruning and egglog rewrites for the typed model DAG
 * [`flatppl-model-analysis`](crates/model-analysis) — dependency analysis, scalar conjugacy, sufficient statistics, incremental scores and Normal coordinate maps
 * [`flatppl-autodiff`](crates/autodiff) — source-to-source AD with egglog rules
-* [`flatppl-hs3`](crates/hs3) — HS3 / pyhf → FlatPPL importer
+* [`flatppl-pyhf`](crates/pyhf) — pyhf / HistFactory → FlatPPL importer
+* [`flatppl-hs3`](crates/hs3) — HS3 0.3 and legacy ROOT import, including HistFactory
 * [`flatppl-formula`](crates/formula) — Gaussian regression formulas → FlatPPL, with reusable data recipes
 * [`flatppl-convert`](crates/convert) — shared IR construction helpers for converters
 * [`flatppl-fileaccess`](crates/fileaccess) — resolve a `source` (local path or `http`/`https` URL) to a local file, with the shared remote-content cache (native host layer)
@@ -32,15 +33,14 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the design and the road ahead.
 
 ## Installation (early users)
 
-Requires a Rust toolchain (≥ 1.85, e.g. via [rustup](https://rustup.rs)).
-The crates are not published to crates.io yet; install the CLI straight from
-the repository:
+Install the CLI and its importers from source with a current stable Rust toolchain. [Install Rust](https://rustup.rs)
 
 ```sh
-cargo install --git https://github.com/flatppl/flatppl-rust flatppl-cli
+cargo install --locked --all-features --git https://github.com/flatppl/flatppl-rust flatppl-cli
 ```
 
-This places a `flatppl` binary on your Cargo bin path:
+Use `flatppl-lsp` in place of `flatppl-cli` to install the standalone language server.
+The CLI installs as `flatppl` on your Cargo bin path.
 
 ```sh
 flatppl convert model.flatppl model.flatpir   # FlatPPL → FlatPIR
@@ -60,7 +60,20 @@ outside that width refuses, and a computed integer beyond it wraps.
 
 ### Source differentiation
 
-Build the CLI with `--features autodiff` and request the derivative explicitly.
+Use `gradient`, `jvp` or `vjp` in a query. The usual `determinize` and
+`stablehlo` commands lower these expressions. Each selected variable cuts the
+derivative at that node.
+
+```flatppl
+x = elementof(reals)
+u = x * x
+inputs = x
+outputs = (value = u, slope = gradient(u, x).x)
+```
+
+At `x = 3.0` the query returns `(value = 9.0, slope = 6.0)`. The host
+supplies only `x`. To append derivatives to an existing query, build the CLI
+with `--features autodiff` and run the query transform.
 
 ```sh
 flatppl autodiff query.flatppl --wrt theta -o gradient.flatppl
@@ -68,8 +81,8 @@ flatppl autodiff query.flatppl --wrt theta -o gradient.flatppl
 
 Gradient mode requires one real scalar output. Repeat `--wrt` for each selected
 query input. Inputs can be real scalars, fixed-shape real arrays, records,
-fixed-row tables, or promoted fixed tuples of these. Each selected tuple
-position must support a derivative. Record and table derivatives contain the
+fixed-row tables, or promoted fixed tuples of these. Discrete tuple
+positions take shape-matched zeros. Record and table derivatives contain the
 real fields in declaration order. Arrays retain their shape and tables retain
 their row count. The result lists the original value followed by gradients in
 the requested order.

@@ -1,6 +1,9 @@
 //! Local derivatives for pivoted LU and reduced QR.
 
 use super::*;
+use flatppl_core::BuiltinId;
+use flatppl_core::StdModule;
+use flatppl_core::graph;
 
 pub(super) fn check_types(module: &Module, step: &Step<'_>) -> Result<(), Error> {
     if let [input] = step.args.as_slice()
@@ -36,16 +39,16 @@ pub(in crate::linalg) fn field(m: &mut Module, value: NodeId, name: &str) -> Nod
 }
 
 fn diagonal_nonzero(m: &mut Module, a: NodeId) -> NodeId {
-    let diagonal = build_call(m, "diag", &[a]);
-    let magnitude = tensor::broadcast(m, "abs", &[diagonal]);
-    let minimum = build_call(m, "minimum", &[magnitude]);
+    let diagonal = graph::call(m, BuiltinId::Diag, &[a]);
+    let magnitude = tensor::broadcast(m, BuiltinId::Abs, &[diagonal]);
+    let minimum = graph::call(m, BuiltinId::Minimum, &[magnitude]);
     let zero = real(m, 0.0);
-    build_call(m, "lt", &[zero, minimum])
+    graph::call(m, BuiltinId::Lt, &[zero, minimum])
 }
 
 pub(in crate::linalg) fn guarded(m: &mut Module, value: NodeId, valid: NodeId) -> NodeId {
     let nan = real(m, f64::NAN);
-    tensor::broadcast(m, "ifelse", &[valid, value, nan])
+    tensor::broadcast(m, BuiltinId::Ifelse, &[valid, value, nan])
 }
 
 fn named_factors(m: &mut Module, fields: &[(&str, NodeId)]) -> NodeId {
@@ -53,7 +56,7 @@ fn named_factors(m: &mut Module, fields: &[(&str, NodeId)]) -> NodeId {
         .iter()
         .map(|&(name, value)| (m.intern(name), value))
         .collect::<Vec<_>>();
-    record::build_named(m, "record", &fields)
+    record::build_named(m, BuiltinId::Record, &fields)
 }
 
 pub(crate) fn factorization_part(
@@ -69,19 +72,14 @@ pub(crate) fn factorization_part(
     let m = &mut emitter.module;
     let tri = if step.op == "lu" {
         let callee = callee(m, step.node)?;
-        member(m, callee, "solve_triangular")?
+        member(m, callee, SOLVE_TRIANGULAR)?
     } else {
         let alias = flatppl_core::graph::standard_module_alias(
             m,
-            "ext-linear-algebra",
-            "0.1",
+            StdModule::ExtLinearAlgebra,
             "__ext_linear_algebra",
         );
-        let name = m.intern("solve_triangular");
-        m.alloc(Node::Ref(Ref {
-            ns: RefNs::Module(alias),
-            name,
-        }))
+        flatppl_core::graph::member_ref(m, alias, SOLVE_TRIANGULAR)
     };
     let output = emitter.primal(step.node);
     let m = &mut emitter.module;
@@ -104,14 +102,14 @@ fn lu_part(
     let l = field(m, output, "L");
     let u = field(m, output, "U");
     let candidates = triangle(m, l, n, true, true);
-    let magnitude = tensor::broadcast(m, "abs", &[candidates]);
-    let largest = build_call(m, "maximum", &[magnitude]);
+    let magnitude = tensor::broadcast(m, BuiltinId::Abs, &[candidates]);
+    let largest = graph::call(m, BuiltinId::Maximum, &[magnitude]);
     let one = real(m, 1.0);
     // Subdiagonal entries are candidate-to-pivot ratios. A unit magnitude
     // identifies a tie in partial pivoting at that step.
-    let unique = build_call(m, "lt", &[largest, one]);
+    let unique = graph::call(m, BuiltinId::Lt, &[largest, one]);
     let invertible = diagonal_nonzero(m, u);
-    let valid = build_call(m, "land", &[unique, invertible]);
+    let valid = graph::call(m, BuiltinId::Land, &[unique, invertible]);
     if forward {
         let pa = product(m, p, bar);
         let ly = triangular_call(m, tri, l, pa, true, true);
@@ -124,8 +122,8 @@ fn lu_part(
         let du = guarded(m, du, valid);
         let zero = real(m, 0.0);
         let n = tensor::int(m, n);
-        let dims = build_call(m, "vector", &[n, n]);
-        let dp = build_call(m, "fill", &[zero, dims]);
+        let dims = graph::call(m, BuiltinId::Vector, &[n, n]);
+        let dp = graph::call(m, BuiltinId::Fill, &[zero, dims]);
         let dp = guarded(m, dp, valid);
         named_factors(m, &[("P", dp), ("L", dl), ("U", du)])
     } else {
@@ -137,7 +135,7 @@ fn lu_part(
         let lower = triangle(m, lower, n, true, true);
         let upper = product(m, du, ut);
         let upper = triangle(m, upper, n, false, false);
-        let y = build_call(m, "add", &[lower, upper]);
+        let y = graph::call(m, BuiltinId::Add, &[lower, upper]);
         let x = triangular_call(m, tri, lt, y, false, true);
         let x = right_solve(m, tri, x, u, true);
         let pt = transpose(m, p);
@@ -160,25 +158,25 @@ fn qr_signs_regular(m: &mut Module, q: NodeId, rows: i64, cols: i64) -> NodeId {
     let two = real(m, 2.0);
     for k in 1..=cols {
         let index = tensor::int(m, k);
-        let pivot = build_call(m, "get", &[peeled, index, index]);
-        let pivot_zero = build_call(m, "iszero", &[pivot]);
-        let pivot_nonzero = build_call(m, "lnot", &[pivot_zero]);
-        regular = build_call(m, "land", &[regular, pivot_nonzero]);
+        let pivot = graph::call(m, BuiltinId::Get, &[peeled, index, index]);
+        let pivot_zero = graph::call(m, BuiltinId::Iszero, &[pivot]);
+        let pivot_nonzero = graph::call(m, BuiltinId::Lnot, &[pivot_zero]);
+        regular = graph::call(m, BuiltinId::Land, &[regular, pivot_nonzero]);
         if k == cols {
             break;
         }
-        let vector = build_call(m, "get", &[peeled, all, index]);
-        let at = tensor::broadcast(m, "equal", &[axis, index]);
-        let basis = tensor::broadcast(m, "ifelse", &[at, one, zero]);
-        let w = build_call(m, "sub", &[basis, vector]);
+        let vector = graph::call(m, BuiltinId::Get, &[peeled, all, index]);
+        let at = tensor::broadcast(m, BuiltinId::Equal, &[axis, index]);
+        let basis = tensor::broadcast(m, BuiltinId::Ifelse, &[at, one, zero]);
+        let w = graph::call(m, BuiltinId::Sub, &[basis, vector]);
         let norm_squared = math::dot(m, w, w);
-        let factor = build_call(m, "divide", &[two, norm_squared]);
+        let factor = graph::call(m, BuiltinId::Divide, &[two, norm_squared]);
         let w = column(m, w);
         let wt = transpose(m, w);
         let projection = product(m, wt, peeled);
         let correction = product(m, w, projection);
         let correction = product(m, factor, correction);
-        peeled = build_call(m, "sub", &[peeled, correction]);
+        peeled = graph::call(m, BuiltinId::Sub, &[peeled, correction]);
     }
     regular
 }
@@ -198,7 +196,7 @@ fn qr_part(
     let rt = transpose(m, r);
     let invertible = diagonal_nonzero(m, r);
     let signs_regular = qr_signs_regular(m, q, rows, n);
-    let valid = build_call(m, "land", &[invertible, signs_regular]);
+    let valid = graph::call(m, BuiltinId::Land, &[invertible, signs_regular]);
     // For F = dA R^-1 and C = Q^T F, dQ = F - Q K and dR = K R,
     // where K is C minus its strictly lower, skew-symmetric part.
     if forward {
@@ -207,9 +205,9 @@ fn qr_part(
         let lower = triangle(m, c, n, true, true);
         let upper = triangle(m, c, n, false, false);
         let lower_t = transpose(m, lower);
-        let k = build_call(m, "add", &[upper, lower_t]);
+        let k = graph::call(m, BuiltinId::Add, &[upper, lower_t]);
         let qk = product(m, q, k);
-        let dq = build_call(m, "sub", &[f, qk]);
+        let dq = graph::call(m, BuiltinId::Sub, &[f, qk]);
         let dr = product(m, k, r);
         let dq = guarded(m, dq, valid);
         let dr = guarded(m, dr, valid);
@@ -219,13 +217,13 @@ fn qr_part(
         let dr = field(m, bar, "R");
         let right = product(m, dr, rt);
         let left = product(m, qt, dq);
-        let dk = build_call(m, "sub", &[right, left]);
+        let dk = graph::call(m, BuiltinId::Sub, &[right, left]);
         let upper = triangle(m, dk, n, false, false);
         let strict_upper = triangle(m, dk, n, false, true);
         let strict_lower = transpose(m, strict_upper);
-        let dc = build_call(m, "add", &[upper, strict_lower]);
+        let dc = graph::call(m, BuiltinId::Add, &[upper, strict_lower]);
         let qdc = product(m, q, dc);
-        let df = build_call(m, "add", &[dq, qdc]);
+        let df = graph::call(m, BuiltinId::Add, &[dq, qdc]);
         let da = right_solve(m, tri, df, r, true);
         guarded(m, da, valid)
     }

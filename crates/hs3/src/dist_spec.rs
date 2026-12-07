@@ -262,7 +262,7 @@ static SPECS: &[DistSpec] = &[
         variate: Variate::Scalar("x"),
         needs_hepphys: false,
         doc_line: Some(
-            "HS3 chebychev_dist → normalize(truncate(weighted(functionof(1+Σ a_k·T_k(t)), Lebesgue(reals)), interval))",
+            "HS3 chebychev_dist → normalize(weighted(functionof(1+Σ a_k·T_k(t)), Lebesgue(interval)))",
         ),
         known_fields: &["coefficients", "x"],
     },

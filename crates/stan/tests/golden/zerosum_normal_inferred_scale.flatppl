@@ -1,0 +1,7 @@
+flatppl_compat = "0.1"
+scale ~ Exponential(1)
+effects ~ tilt(iid(Normal(0, scale), 3), Lebesgue(zerosum(3)))
+prior = lawof(record(scale = scale, effects = effects))
+y ~ Normal(effects[1], 1)
+L = likelihoodof(kernelof(record(y = y), scale = scale, effects = effects), record(y = 0.0))
+post = bayesupdate(L, prior)

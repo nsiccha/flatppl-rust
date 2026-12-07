@@ -94,8 +94,21 @@
   :ruleset pullbacks)
 (rewrite (Pullback "invprobit" 1 0)
   (Binary "mul" (Bar) (Unary "exp" (StandardNormalLogPdf (Arg 0)))) :ruleset pullbacks)
+; probit'(p) = sqrt(2 pi) exp(x^2/2) with x = probit(p). Past |x| = sqrt(2), exp(x^2/2)
+; amplifies the rounding of x by about x^2 ulps; there min(p, 1 - p) = erfc(|x|/sqrt 2)/2
+; gives the exact form sqrt(pi/2) erfcx(|x|/sqrt 2) / min(p, 1 - p), in which
+; min(p, 1 - p) is exact and erfcx is well conditioned. The endpoints keep inf.
 (rewrite (Pullback "probit" 1 0)
-  (Binary "mul" (Bar) (Unary "exp" (Unary "neg" (StandardNormalLogPdf (Out)))))
+  (Binary "mul" (Bar)
+    (Ternary "ifelse"
+      (Binary "land"
+        (Binary "gt" (Unary "abs" (Out)) (Real 1.4142135623730951))
+        (Unary "isfinite" (Out)))
+      (Binary "divide"
+        (Binary "mul" (Real 1.2533141373155003)
+          (SpecialUnary "erfcx" (Binary "mul" (Real 0.7071067811865476) (Unary "abs" (Out)))))
+        (Binary "min" (Arg 0) (Binary "sub" (Real 1.0) (Arg 0))))
+      (Unary "exp" (Unary "neg" (StandardNormalLogPdf (Out))))))
   :ruleset pullbacks)
 
 ; The lower-tail ratio phi(x)/Phi(x) simplifies to a reciprocal scaled
@@ -129,7 +142,7 @@
       (Unary "expm1" (LogCdfSafeDelta))) (Real 0.0)) :ruleset pullbacks)
 
 ; Differentiate regularized tails with respect to their integration limit.
-; Shape derivatives use opt-in numerical integration of the gamma score.
+; Gamma shape derivatives use differentiated series and continued fractions.
 (rewrite (Pullback "gammainc" 2 0) (GammaShape) :ruleset pullbacks)
 (rewrite (Pullback "gammaincc" 2 0) (GammaShape) :ruleset pullbacks)
 (rewrite (Pullback "log_gammainc" 2 0) (GammaShape) :ruleset pullbacks)

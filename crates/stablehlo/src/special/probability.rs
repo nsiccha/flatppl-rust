@@ -4,10 +4,44 @@
 
 use super::*;
 
+/// Taylor coefficients of the first five uniform-expansion terms in δ=x/a−1.
+/// DLMF 8.12.8–10 gives c₀=(1−δ/η)/δ and (δ/η)²=δ²/[2(δ−log(1+δ))].
+/// For later rows the nonnegative powers come from (1+δ)c'ₙ₋₁/δ.
+const fn temme_coefficients() -> [[f64; 32]; 5] {
+    let mut inverse_root = [0.0; 33];
+    inverse_root[0] = 1.0;
+    let mut rows = [[0.0; 32]; 5];
+    let mut n = 1;
+    while n <= 32 {
+        let mut sum = 0.0;
+        let mut j = 1_usize;
+        while j <= n {
+            let sign = if j.is_multiple_of(2) { 1.0 } else { -1.0 };
+            sum += (2 * n - j) as f64 * sign * inverse_root[n - j] / (j + 2) as f64;
+            j += 1;
+        }
+        inverse_root[n] = -sum / n as f64;
+        rows[0][n - 1] = -inverse_root[n];
+        n += 1;
+    }
+    let mut order = 1;
+    while order < rows.len() {
+        let mut k = 0;
+        while k < 32 - 2 * order {
+            rows[order][k] =
+                (k + 2) as f64 * rows[order - 1][k + 2] + (k + 1) as f64 * rows[order - 1][k + 1];
+            k += 1;
+        }
+        order += 1;
+    }
+    rows
+}
+
+const TEMME: [[f64; 32]; 5] = temme_coefficients();
+
 impl Emitter<'_> {
-    /// DLMF 8.12.3–10. Two uniform Temme terms suffice above 10^6;
-    /// Taylor forms remove the removable singularities at x=a.
-    fn temme_gamma_log(&mut self, a: &Value, x: &Value, upper: bool) -> Value {
+    /// Uniform Temme expansion around x=a, with the smaller tail evaluated directly.
+    fn temme_gamma_log_tail(&mut self, a: &Value, x: &Value) -> (Value, Value) {
         let zero = self.scalar(0.0);
         let one = self.scalar(1.0);
         let half = self.scalar(0.5);
@@ -39,7 +73,7 @@ impl Emitter<'_> {
         let ratio = self.select(&small, &ratio, &direct_ratio);
         let ratio = self.sqrt(&ratio);
         let eta = self.mul(&bounded, &ratio);
-        let near_threshold = self.scalar(0.01);
+        let near_threshold = self.scalar(0.25);
         let near = self.compare("LT", &magnitude, &near_threshold);
         let safe_d = self.select(&near, &one, &bounded);
         let safe_eta = self.select(&near, &one, &eta);
@@ -55,38 +89,17 @@ impl Emitter<'_> {
         let one_twelfth = self.scalar(1.0 / 12.0);
         let correction = self.mul(&one_twelfth, &inverse_d);
         let c1_direct = self.sub(&c1_direct, &correction);
-        let c0 = crate::registry::horner(
-            self,
-            &bounded,
-            &[
-                -1.0 / 3.0,
-                1.0 / 12.0,
-                -23.0 / 540.0,
-                353.0 / 12960.0,
-                -589.0 / 30240.0,
-                81083.0 / 5443200.0,
-                -7783.0 / 653184.0,
-                514303.0 / 52254720.0,
-                -646245559.0 / 77598259200.0,
-            ],
-        );
-        let c1 = crate::registry::horner(
-            self,
-            &bounded,
-            &[
-                -1.0 / 540.0,
-                -1.0 / 288.0,
-                23.0 / 6048.0,
-                -3733.0 / 1088640.0,
-                3253.0 / 1088640.0,
-                -135719.0 / 52254720.0,
-                176215213.0 / 77598259200.0,
-            ],
-        );
+        let c0 = crate::registry::horner(self, &bounded, &TEMME[0][..24]);
+        let c1 = crate::registry::horner(self, &bounded, &TEMME[1][..19]);
         let c0 = self.select(&near, &c0, &c0_direct);
         let c1 = self.select(&near, &c1, &c1_direct);
-        let c1 = self.div(&c1, a);
-        let coefficient = self.add(&c0, &c1);
+        let c2 = crate::registry::horner(self, &bounded, &TEMME[2][..15]);
+        let c3 = crate::registry::horner(self, &bounded, &TEMME[3][..12]);
+        let c4 = crate::registry::horner(self, &bounded, &TEMME[4][..8]);
+        let coefficient = [c3, c2, c1, c0].into_iter().fold(c4, |s, c| {
+            let scaled = self.div(&s, a);
+            self.add(&c, &scaled)
+        });
         let loga = self.log(a);
         let log_two_pi = self.scalar((2.0 * std::f64::consts::PI).ln());
         let log_scale = self.add(&loga, &log_two_pi);
@@ -107,12 +120,7 @@ impl Emitter<'_> {
         let log_tail = self.log(&scaled_tail);
         let square = self.mul(&argument, &argument);
         let log_tail = self.sub(&log_tail, &square);
-        let other = self.special_log1mexp(&log_tail);
-        if upper {
-            self.select(&positive_eta, &log_tail, &other)
-        } else {
-            self.select(&positive_eta, &other, &log_tail)
-        }
+        (log_tail, positive_eta)
     }
     /// a log(x) - x - log Gamma(a), with the large-shape cancellation
     /// removed analytically near x=a.
@@ -239,7 +247,7 @@ impl Emitter<'_> {
         self.select(&small, &polynomial, &direct)
     }
 
-    fn small_gamma_logs(&mut self, a: &Value, x: &Value) -> (Value, Value) {
+    fn small_gamma_log_tail(&mut self, a: &Value, x: &Value) -> (Value, Value) {
         let one = self.constant_like(1.0, x);
         let zero = self.constant_like(0.0, x);
         let axes = self.axes_of(&one);
@@ -273,10 +281,8 @@ impl Emitter<'_> {
         let correction = self.log1p(&correction);
         let log_p = self.add(&logarithm, &correction);
         let split = self.scalar(-std::f64::consts::LN_2);
-        let small_p = self.compare("LT", &log_p, &split);
-        let complement = self.special_log1mexp(&log_p);
-        let log_q = self.select(&small_p, &complement, &log_q);
-        (log_p, log_q)
+        let upper = self.compare("GE", &log_p, &split);
+        (self.select(&upper, &log_q, &log_p), upper)
     }
 
     /// DLMF 8.17.7 with its leading one excluded from the series. The
@@ -462,32 +468,242 @@ impl Emitter<'_> {
         let a = self.convert(a, ElemKind::Real);
         let x = self.convert(x, ElemKind::Real);
         let (a, x) = self.broadcast_pair(&a, &x);
-        let zero = self.constant_like(0.0, &x);
-        let one = self.constant_like(1.0, &x);
-        let positive_a = self.compare("GT", &a, &zero);
-        let nonnegative_x = self.compare("GE", &x, &zero);
-        let valid = self.and(&positive_a, &nonnegative_x);
-        let finite_a = self.special_finite(&a);
-        let finite_x = self.special_finite(&x);
-        let valid = self.and(&valid, &finite_a);
+        let (log_tail, tail_is_upper, valid, converged) = self.gamma_log_tail(&a, &x);
         if checked {
             self.record_runtime_error(&valid, 12);
+            let invalid = self.not(&valid);
+            let status_ok = self.or(&invalid, &converged);
+            self.record_runtime_error(&status_ok, 10);
         }
-        let a = self.select(&valid, &a, &one);
-        let finite_input = self.and(&valid, &finite_x);
-        let infinity = self.constant_like(f64::INFINITY, &x);
-        let infinite_x = self.compare("EQ", &x, &infinity);
-        let x = self.select(&finite_input, &x, &one);
-        let actual_a = a;
-        let actual_x = x;
-        let temme_threshold = self.scalar(1e6);
+        let direct = if upper {
+            tail_is_upper
+        } else {
+            self.not(&tail_is_upper)
+        };
+        let output = if logarithmic {
+            let complement = self.special_log1mexp(&log_tail);
+            self.select(&direct, &log_tail, &complement)
+        } else {
+            let tail = self.exp(&log_tail);
+            let complement = self.expm1(&log_tail);
+            let complement = self.neg(&complement);
+            self.select(&direct, &tail, &complement)
+        };
+        let zero = self.constant_like(0.0, &x);
+        let one = self.constant_like(1.0, &x);
+        let at_zero = self.compare("EQ", &x, &zero);
+        let first_shape = self.compare("EQ", &a, &one);
+        let linear = self.and(&at_zero, &first_shape);
+        let first_order = self.select(&linear, &x, &zero);
+        let minus_infinity = self.scalar(f64::NEG_INFINITY);
+        let endpoint = match (upper, logarithmic) {
+            (true, true) => {
+                let negative = self.neg(&first_order);
+                self.log1p(&negative)
+            }
+            (false, true) => minus_infinity.clone(),
+            (true, false) => self.sub(&one, &first_order),
+            (false, false) => first_order,
+        };
+        let output = self.select(&at_zero, &endpoint, &output);
+        let infinity = self.scalar(f64::INFINITY);
+        let at_infinity = self.compare("EQ", &x, &infinity);
+        let endpoint = match (upper, logarithmic) {
+            (true, true) => minus_infinity,
+            (false, false) => one,
+            _ => zero,
+        };
+        let output = self.select(&at_infinity, &endpoint, &output);
+        let ok = self.and(&valid, &converged);
+        let nan = self.scalar(f64::NAN);
+        self.select(&ok, &output, &nan)
+    }
+
+    /// Both tails use the same series or continued fraction. A shape-specialized
+    /// call lets consumers share it while retaining each tail's stable formula.
+    fn gamma_log_tail(&mut self, a: &Value, x: &Value) -> (Value, Value, Value, Value) {
+        if self.constants.contains_key(&a.ssa) || self.constants.contains_key(&x.ssa) {
+            return self.gamma_log_tail_body(a, x);
+        }
+        let ty = x.ty.render(self.dtype, ElemKind::Real);
+        let pred = render_i1(&x.ty);
+        let shape_and_dtype = ty[7..ty.len() - 1].replace('?', "dyn");
+        let name = format!("__flatppl_gamma_log_tail_{shape_and_dtype}");
+        if !self.solve_helpers.contains_key(&name) {
+            let mut helper = self.scratch_emitter();
+            let a = Value {
+                ssa: "%a".into(),
+                ..a.clone()
+            };
+            let x = Value {
+                ssa: "%x".into(),
+                ..x.clone()
+            };
+            let (tail, upper, valid, converged) = helper.gamma_log_tail_body(&a, &x);
+            let args = [(a.ssa, a.ty, a.elem), (x.ssa, x.ty, x.elem)];
+            let definition =
+                helper.finish_function(&name, &args, &[&tail, &upper, &valid, &converged], true);
+            self.solve_helpers.insert(name.clone(), definition);
+        }
+        let rhs = format!(
+            "func.call @{name}({}, {}) : ({ty}, {ty}) -> ({ty}, {pred}, {pred}, {pred})",
+            a.ssa, x.ssa
+        );
+        let axes = self.axes_of(x);
+        let key = (rhs, None);
+        let result = if let Some(ssa) = self.pure_ops.get(&key) {
+            ssa.clone()
+        } else {
+            let ssa = self.fresh();
+            self.push(&format!("{ssa}:4 = {}", key.0));
+            self.pure_ops.insert(key, ssa.clone());
+            ssa
+        };
+        let mut field = |i, elem| {
+            let ssa = format!("{result}#{i}");
+            self.remember_axes(&ssa, axes.clone());
+            Value {
+                ssa,
+                ty: x.ty.clone(),
+                elem,
+            }
+        };
+        (
+            field(0, ElemKind::Real),
+            field(1, ElemKind::Bool),
+            field(2, ElemKind::Bool),
+            field(3, ElemKind::Bool),
+        )
+    }
+
+    fn gamma_log_tail_body(&mut self, a: &Value, x: &Value) -> (Value, Value, Value, Value) {
+        let zero = self.constant_like(0.0, x);
+        let one = self.constant_like(1.0, x);
+        let positive_a = self.compare("GT", a, &zero);
+        let nonnegative_x = self.compare("GE", x, &zero);
+        let valid = self.and(&positive_a, &nonnegative_x);
+        let finite_a = self.special_finite(a);
+        let finite_x = self.special_finite(x);
+        let valid = self.and(&valid, &finite_a);
+        let positive_x = self.compare("GT", x, &zero);
+        let interior = self.and(&finite_x, &positive_x);
+        let interior = self.and(&valid, &interior);
+        let a = self.select(&interior, a, &one);
+        let x = self.select(&interior, x, &one);
+        let half = self.scalar(0.5);
+        let eighth = self.scalar(0.125);
+        let eight = self.scalar(8.0);
+        let a_min = self.compare("GE", &a, &half);
+        let a_max = self.compare("LE", &a, &eight);
+        let x_min = self.compare("GE", &x, &eighth);
+        let x_max = self.compare("LE", &x, &eight);
+        let shapes = self.and(&a_min, &a_max);
+        let arguments = self.and(&x_min, &x_max);
+        let moderate = self.and(&shapes, &arguments);
+        let safe_a = self.select(&moderate, &a, &one);
+        let safe_x = self.select(&moderate, &x, &one);
+        let (tail, upper) = self.native_products(|e| e.moderate_gamma_log_tail(&safe_a, &safe_x));
+        let ok = self.compare("GT", &one, &zero);
+        let other = self.not(&moderate);
+        let values = self.matrix_if_values(&other, &[tail, upper, ok], |e| {
+            let (tail, upper, converged) = e.gamma_tail_finite(a, x);
+            vec![tail, upper, converged]
+        });
+        (
+            values[0].clone(),
+            values[1].clone(),
+            valid,
+            values[2].clone(),
+        )
+    }
+
+    fn moderate_gamma_log_tail(&mut self, a: &Value, x: &Value) -> (Value, Value) {
+        let one = self.constant_like(1.0, x);
+        let two = self.scalar(2.0);
+        let a_plus_one = self.add(a, &one);
+        let beyond_mean = self.compare("GT", x, &a_plus_one);
+        let beyond_two = self.compare("GT", x, &two);
+        let direct_upper = self.and(&beyond_mean, &beyond_two);
+        let safe_x = self.add(a, &two);
+        let safe_x = self.select(&direct_upper, x, &safe_x);
+        let b = self.add(&safe_x, &one);
+        let b = self.sub(&b, a);
+        let mut series_num = one.clone();
+        let mut series_den = one.clone();
+        let mut frac_num = b.clone();
+        let mut prev_num = one.clone();
+        let mut frac_den = one.clone();
+        let mut prev_den = self.constant_like(0.0, x);
+        let terms = match self.dtype {
+            Dtype::F32 => 24,
+            Dtype::F64 => 40,
+        };
+        // The positive series remainder is at most the next term divided by
+        // 1−x/(a+N+2). Its maximum here occurs at (a,x)=(0.5,2) or (7,8):
+        // below 1e-9 after 24 terms and 6e-21 after 40. Scale each backwards
+        // Horner step by its (a+n)/n factor to avoid a divide at every step.
+        // For the upper tail use the DLMF 8.9.2 convergents, divided by
+        // (k+1)! so the forward numerators and denominators stay in range.
+        for k in 1..=terms {
+            let reciprocal = self.scalar(1.0 / (terms + 1 - k) as f64);
+            let ratio = self.mul(a, &reciprocal);
+            let factor = self.add(&one, &ratio);
+            series_den = self.mul(&series_den, &factor);
+            let ratio = self.mul(x, &reciprocal);
+            let term = self.mul(&ratio, &series_num);
+            series_num = self.add(&series_den, &term);
+            let n = self.scalar(k as f64);
+            let twice = self.scalar((2 * k) as f64);
+            let reciprocal = self.scalar(1.0 / (k + 1) as f64);
+            let d = self.add(&b, &twice);
+            let d = self.mul(&d, &reciprocal);
+            let c = self.sub(a, &n);
+            let c = self.mul(&c, &reciprocal);
+            let num = self.mul(&frac_num, &d);
+            let prev = self.mul(&prev_num, &c);
+            prev_num = frac_num;
+            frac_num = self.add(&num, &prev);
+            let den = self.mul(&frac_den, &d);
+            let prev = self.mul(&prev_den, &c);
+            prev_den = frac_den;
+            frac_den = self.add(&den, &prev);
+        }
+        let logx = self.log(x);
+        let prefactor = self.mul(a, &logx);
+        let prefactor = self.sub(&prefactor, x);
+        let gamma = self.lgamma(a);
+        let prefactor = self.sub(&prefactor, &gamma);
+        let series_den = self.mul(&series_den, a);
+        let sum = self.div(&series_num, &series_den);
+        let log_sum = self.log(&sum);
+        let log_p = self.add(&prefactor, &log_sum);
+        let fraction = self.div(&frac_den, &frac_num);
+        let log_fraction = self.log(&fraction);
+        let log_q = self.add(&prefactor, &log_fraction);
+        let log_direct = self.select(&direct_upper, &log_q, &log_p);
+        (log_direct, direct_upper)
+    }
+
+    fn gamma_tail_finite(&mut self, actual_a: Value, actual_x: Value) -> (Value, Value, Value) {
+        let zero = self.constant_like(0.0, &actual_x);
+        let one = self.constant_like(1.0, &actual_x);
+        // Below 256 the series budget is at most 12 sqrt(a)+64 <= 256.
+        // Above it, the uniform expansion covers the central band. On its
+        // lower side the ratio of successive series terms is at most 0.75.
+        let temme_threshold = self.scalar(256.0);
         let large_shape = self.compare("GE", &actual_a, &temme_threshold);
         let difference = self.sub(&actual_x, &actual_a);
         let delta = self.div(&difference, &actual_a);
         let magnitude = self.abs(&delta);
         let half = self.scalar(0.5);
-        let near = self.compare("LT", &magnitude, &half);
+        let quarter = self.scalar(0.25);
+        let near = self.compare("LE", &magnitude, &quarter);
         let use_temme = self.and(&large_shape, &near);
+        let million = self.scalar(1e6);
+        let very_large = self.compare("GE", &actual_a, &million);
+        let wide = self.compare("LT", &magnitude, &half);
+        let use_wide_temme = self.and(&very_large, &wide);
+        let use_temme = self.or(&use_temme, &use_wide_temme);
         let small_shape = self.compare("LT", &actual_a, &half);
         let small_argument = self.compare("LE", &actual_x, &one);
         let positive_argument = self.compare("GT", &actual_x, &zero);
@@ -508,10 +724,10 @@ impl Emitter<'_> {
         let sixty_four = self.scalar(64.0);
         let series_budget = self.mul(&root_a, &twelve);
         let series_budget = self.add(&series_budget, &sixty_four);
-        let maximum = self.scalar(16384.0);
+        let maximum = self.scalar(256.0);
         let series_budget = self.min(&series_budget, &maximum);
         let series = self.special_loop(
-            16384,
+            256,
             &series_budget,
             &[initial.clone(), initial, zero.clone()],
             |e, index, state| {
@@ -540,8 +756,9 @@ impl Emitter<'_> {
         let log_p = self.select(&xs_positive, &log_p, &minus_infinity);
 
         let xc = self.max(&x, &threshold);
-        let b = self.add(&xc, &one);
-        let b = self.sub(&b, &a);
+        // Keep the unit when xc and a coincide beyond unit precision.
+        let b = self.sub(&xc, &a);
+        let b = self.add(&b, &one);
         let inverse = self.div(&one, &b);
         let c = self.scalar(match self.dtype {
             Dtype::F32 => 1e30,
@@ -552,10 +769,10 @@ impl Emitter<'_> {
         let sixteen = self.scalar(16.0);
         let fraction_budget = self.mul(&fourth_root, &sixteen);
         let fraction_budget = self.add(&fraction_budget, &sixty_four);
-        let maximum = self.scalar(4096.0);
+        let maximum = self.scalar(128.0);
         let fraction_budget = self.min(&fraction_budget, &maximum);
         let fraction = self.special_loop(
-            4096,
+            128,
             &fraction_budget,
             &[b, c, inverse.clone(), inverse, zero.clone()],
             |e, index, state| {
@@ -579,7 +796,8 @@ impl Emitter<'_> {
                 let converged = e.compare("LE", &diff, &tolerance);
                 let done = e.compare("NE", &state[4], &zero);
                 let keep = e.or(&done, &converged);
-                let h = e.select(&done, &state[3], &h);
+                // At a positive integer shape a, a-n first vanishes at n=a.
+                // Subsequent factors can still contribute to the shape tangent.
                 let flag = e.convert(&keep, ElemKind::Real);
                 vec![b, c, d, h, flag]
             },
@@ -587,90 +805,24 @@ impl Emitter<'_> {
         let log_scale = self.gamma_log_prefactor(&a, &xc);
         let log_fraction = self.log(&fraction[3]);
         let log_q = self.add(&log_scale, &log_fraction);
-        let (lower, higher) = if logarithmic {
-            let other_p = self.special_log1mexp(&log_q);
-            let other_q = self.special_log1mexp(&log_p);
-            (
-                self.select(&use_series, &log_p, &other_p),
-                self.select(&use_series, &other_q, &log_q),
-            )
-        } else {
-            let p = self.exp(&log_p);
-            let q = self.exp(&log_q);
-            let other_p = self.expm1(&log_q);
-            let other_p = self.neg(&other_p);
-            let other_q = self.expm1(&log_p);
-            let other_q = self.neg(&other_q);
-            (
-                self.select(&use_series, &p, &other_p),
-                self.select(&use_series, &other_q, &q),
-            )
-        };
-        let value = if upper { higher } else { lower };
-        let value = if !logarithmic {
-            let at_zero = self.compare("EQ", &actual_x, &zero);
-            let first_shape = self.compare("EQ", &actual_a, &one);
-            let endpoint = self.select(&first_shape, &actual_x, &zero);
-            let endpoint = if upper {
-                self.sub(&one, &endpoint)
-            } else {
-                endpoint
-            };
-            self.select(&at_zero, &endpoint, &value)
-        } else {
-            value
-        };
+        let tail = self.select(&use_series, &log_p, &log_q);
+        let upper = self.not(&use_series);
         let temme_a = self.select(&use_temme, &actual_a, &temme_threshold);
         let temme_x = self.select(&use_temme, &actual_x, &temme_threshold);
-        let temme = self.temme_gamma_log(&temme_a, &temme_x, upper);
-        let temme = if logarithmic { temme } else { self.exp(&temme) };
-        let value = self.select(&use_temme, &temme, &value);
+        let (temme_tail, temme_upper) = self.temme_gamma_log_tail(&temme_a, &temme_x);
+        let tail = self.select(&use_temme, &temme_tail, &tail);
+        let upper = self.select(&use_temme, &temme_upper, &upper);
         let small_a = self.scalar(0.1);
         let small_a = self.select(&use_small, &actual_a, &small_a);
         let small_x = self.select(&use_small, &actual_x, &half);
-        let (small_p, small_q) = self.small_gamma_logs(&small_a, &small_x);
-        let small_value = if upper { small_q } else { small_p };
-        let small_value = if logarithmic {
-            small_value
-        } else {
-            self.exp(&small_value)
-        };
-        let value = self.select(&use_small, &small_value, &value);
-        let value = if logarithmic && upper {
-            let at_zero = self.compare("EQ", &actual_x, &zero);
-            let first_shape = self.compare("EQ", &actual_a, &one);
-            let linear_endpoint = self.and(&at_zero, &first_shape);
-            let argument = self.select(&linear_endpoint, &actual_x, &zero);
-            let negative = self.neg(&argument);
-            let endpoint = self.log1p(&negative);
-            self.select(&linear_endpoint, &endpoint, &value)
-        } else {
-            value
-        };
-        let infinite_endpoint = if logarithmic {
-            if upper {
-                self.scalar(f64::NEG_INFINITY)
-            } else {
-                zero.clone()
-            }
-        } else if upper {
-            zero.clone()
-        } else {
-            one.clone()
-        };
-        let value = self.select(&infinite_x, &infinite_endpoint, &value);
+        let (small_tail, small_upper) = self.small_gamma_log_tail(&small_a, &small_x);
+        let tail = self.select(&use_small, &small_tail, &tail);
+        let upper = self.select(&use_small, &small_upper, &upper);
         let converged = self.select(&use_series, &series[2], &fraction[4]);
         let converged = self.compare("GT", &converged, &zero);
         let converged = self.or(&converged, &use_temme);
         let converged = self.or(&converged, &use_small);
-        let invalid = self.not(&valid);
-        let status_ok = self.or(&invalid, &converged);
-        if checked {
-            self.record_runtime_error(&status_ok, 10);
-        }
-        let valid = self.and(&valid, &converged);
-        let nan = self.scalar(f64::NAN);
-        self.select(&valid, &value, &nan)
+        (tail, upper, converged)
     }
 
     pub(super) fn regularized_beta(&mut self, a: &Value, b: &Value, x: &Value) -> Value {

@@ -1,7 +1,10 @@
 //! Shape-dependent rules for the real extended linear algebra functions.
 
-use flatppl_core::graph::{build_call, resolve_ref};
-use flatppl_core::{Call, CallHead, Dim, Module, Node, NodeId, Ref, RefNs, Scalar, Type};
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
+use flatppl_core::graph::resolve_ref;
+use flatppl_core::member::members::ExtLinearAlgebra;
+use flatppl_core::{Call, CallHead, Dim, MemberId, Module, Node, NodeId, Ref, RefNs, Scalar, Type};
 
 use crate::{Emitter, Error, Step, math, real, record, tensor};
 
@@ -154,24 +157,28 @@ fn callee(module: &Module, node: NodeId) -> Option<NodeId> {
     }
 }
 
-fn member(module: &mut Module, callee: NodeId, name: &str) -> Option<NodeId> {
+const EIGEN: MemberId = MemberId::ExtLinearAlgebra(ExtLinearAlgebra::Eigen);
+const EIGH: MemberId = MemberId::ExtLinearAlgebra(ExtLinearAlgebra::Eigh);
+const MATEXP: MemberId = MemberId::ExtLinearAlgebra(ExtLinearAlgebra::Matexp);
+const SOLVE_TRIANGULAR: MemberId = MemberId::ExtLinearAlgebra(ExtLinearAlgebra::SolveTriangular);
+
+/// A reference to `member` through the module alias `callee` already uses.
+fn member(module: &mut Module, callee: NodeId, member: MemberId) -> Option<NodeId> {
     let Node::Ref(Ref {
         ns: RefNs::Module(alias),
         ..
-    }) = module.node(resolve_ref(module, callee).0)
+    }) = *module.node(resolve_ref(module, callee).0)
     else {
         return None;
     };
-    let ns = RefNs::Module(*alias);
-    let name = module.intern(name);
-    Some(module.alloc(Node::Ref(Ref { ns, name })))
+    Some(flatppl_core::graph::member_ref(module, alias, member))
 }
 
 fn indices(module: &mut Module, start: i64, count: i64) -> NodeId {
     let values: Vec<_> = (start..start + count)
         .map(|i| tensor::int(module, i))
         .collect();
-    build_call(module, "vector", &values)
+    graph::call(module, BuiltinId::Vector, &values)
 }
 
 pub(super) fn kron_part(
@@ -205,28 +212,29 @@ pub(super) fn kron_part(
         .collect();
     for i in 0..rows {
         let row_selector = indices(m, 1 + i * block_rows, block_rows);
-        let row = build_call(m, "get", &[bar, row_selector, all]);
+        let row = graph::call(m, BuiltinId::Get, &[bar, row_selector, all]);
         let i = tensor::int(m, i + 1);
         let mut d_a_row = Vec::new();
         for (j, &selector) in (1..=cols).zip(&col_selectors) {
-            let block = build_call(m, "get", &[row, all, selector]);
+            let block = graph::call(m, BuiltinId::Get, &[row, all, selector]);
             if slot == 0 {
                 d_a_row.push(math::dot(m, block, b));
             } else {
                 let j = tensor::int(m, j);
-                let cell = build_call(m, "get", &[a, i, j]);
-                d_b.push(build_call(m, "mul", &[cell, block]));
+                let cell = graph::call(m, BuiltinId::Get, &[a, i, j]);
+                d_b.push(graph::call(m, BuiltinId::Mul, &[cell, block]));
             }
         }
         if slot == 0 {
-            rows_of_d_a.push(build_call(m, "vector", &d_a_row));
+            rows_of_d_a.push(graph::call(m, BuiltinId::Vector, &d_a_row));
         }
     }
     if slot == 0 {
-        let rows = build_call(m, "vector", &rows_of_d_a);
-        Some(build_call(m, "rowstack", &[rows]))
+        let rows = graph::call(m, BuiltinId::Vector, &rows_of_d_a);
+        Some(graph::call(m, BuiltinId::Rowstack, &[rows]))
     } else {
-        d_b.into_iter().reduce(|a, b| build_call(m, "add", &[a, b]))
+        d_b.into_iter()
+            .reduce(|a, b| graph::call(m, BuiltinId::Add, &[a, b]))
     }
 }
 
@@ -247,26 +255,26 @@ fn triangle(m: &mut Module, value: NodeId, n: i64, lower: bool, strict: bool) ->
     let indices = indices(m, 1, n);
     let zero_axes = tensor::int(m, 0);
     let one_axis = tensor::int(m, 1);
-    let rows = build_call(m, "addaxes", &[indices, zero_axes, one_axis]);
-    let cols = build_call(m, "addaxes", &[indices, one_axis, zero_axes]);
+    let rows = graph::call(m, BuiltinId::Addaxes, &[indices, zero_axes, one_axis]);
+    let cols = graph::call(m, BuiltinId::Addaxes, &[indices, one_axis, zero_axes]);
     let args = if lower { [cols, rows] } else { [rows, cols] };
-    let used = tensor::broadcast(m, if strict { "lt" } else { "le" }, &args);
+    let used = tensor::broadcast(m, if strict { BuiltinId::Lt } else { BuiltinId::Le }, &args);
     let zero = real(m, 0.0);
-    tensor::broadcast(m, "ifelse", &[used, value, zero])
+    tensor::broadcast(m, BuiltinId::Ifelse, &[used, value, zero])
 }
 
 fn product(m: &mut Module, lhs: NodeId, rhs: NodeId) -> NodeId {
-    build_call(m, "mul", &[lhs, rhs])
+    graph::call(m, BuiltinId::Mul, &[lhs, rhs])
 }
 
 fn transpose(m: &mut Module, x: NodeId) -> NodeId {
-    build_call(m, "transpose", &[x])
+    graph::call(m, BuiltinId::Transpose, &[x])
 }
 
 fn column(m: &mut Module, x: NodeId) -> NodeId {
     let before = tensor::int(m, 0);
     let after = tensor::int(m, 1);
-    build_call(m, "addaxes", &[x, before, after])
+    graph::call(m, BuiltinId::Addaxes, &[x, before, after])
 }
 
 // The same real Frobenius pairing covers one or many right-hand sides.
@@ -308,7 +316,7 @@ pub(super) fn solve_part(
             let rhs = if slot == 0 {
                 let da = triangle(m, bar, n, lower, unit);
                 let dax = product(m, da, x);
-                build_call(m, "neg", &[dax])
+                graph::call(m, BuiltinId::Neg, &[dax])
             } else {
                 bar
             };
@@ -320,7 +328,7 @@ pub(super) fn solve_part(
                 return Some(z);
             }
             let za = paired_rows(m, z, x, vector);
-            let za = build_call(m, "neg", &[za]);
+            let za = graph::call(m, BuiltinId::Neg, &[za]);
             Some(triangle(m, za, n, lower, unit))
         }
     } else if forward {
@@ -331,9 +339,9 @@ pub(super) fn solve_part(
             let dlt = transpose(m, dl);
             let left = product(m, dl, lt);
             let right = product(m, l, dlt);
-            let sum = build_call(m, "add", &[left, right]);
+            let sum = graph::call(m, BuiltinId::Add, &[left, right]);
             let dx = product(m, sum, x);
-            build_call(m, "neg", &[dx])
+            graph::call(m, BuiltinId::Neg, &[dx])
         } else {
             bar
         };
@@ -345,10 +353,10 @@ pub(super) fn solve_part(
         }
         let zx = paired_rows(m, z, x, vector);
         let xz = transpose(m, zx);
-        let sum = build_call(m, "add", &[zx, xz]);
+        let sum = graph::call(m, BuiltinId::Add, &[zx, xz]);
         let l = triangle(m, a, n, true, false);
         let dz = product(m, sum, l);
-        let dz = build_call(m, "neg", &[dz]);
+        let dz = graph::call(m, BuiltinId::Neg, &[dz]);
         Some(triangle(m, dz, n, true, false))
     }
 }
@@ -383,7 +391,7 @@ fn lu_solve_part(
     if forward && slot == 1 {
         return Some(user_call(m, callee, &[factors, bar]));
     }
-    let tri = member(m, callee, "solve_triangular")?;
+    let tri = member(m, callee, SOLVE_TRIANGULAR)?;
     let l = record::project(m, factors, *l_name);
     let u = record::project(m, factors, *u_name);
     // The unit diagonal of L and the permutation matrix are discrete data.
@@ -397,8 +405,8 @@ fn lu_solve_part(
         let du = record::project(m, bar, *u_name);
         let du = triangle(m, du, n, false, false);
         let dux = product(m, du, x);
-        let rhs = build_call(m, "add", &[dy, dux]);
-        let rhs = build_call(m, "neg", &[rhs]);
+        let rhs = graph::call(m, BuiltinId::Add, &[dy, dux]);
+        let rhs = graph::call(m, BuiltinId::Neg, &[rhs]);
         return Some(triangular_call(m, tri, u, rhs, false, false));
     }
     let ut = transpose(m, u);
@@ -413,16 +421,16 @@ fn lu_solve_part(
     let upper = triangle(m, u, n, false, false);
     let y = product(m, upper, x);
     let dl = paired_rows(m, z_l, y, vector);
-    let dl = build_call(m, "neg", &[dl]);
+    let dl = graph::call(m, BuiltinId::Neg, &[dl]);
     let dl = triangle(m, dl, n, true, true);
     let du = paired_rows(m, z_u, x, vector);
-    let du = build_call(m, "neg", &[du]);
+    let du = graph::call(m, BuiltinId::Neg, &[du]);
     let du = triangle(m, du, n, false, false);
     let p_bar = record::is_differentiable(p_ty).then(|| {
         let zero = real(m, 0.0);
         let size = tensor::int(m, n);
-        let dims = build_call(m, "vector", &[size, size]);
-        build_call(m, "fill", &[zero, dims])
+        let dims = graph::call(m, BuiltinId::Vector, &[size, size]);
+        graph::call(m, BuiltinId::Fill, &[zero, dims])
     });
     let bar = fields
         .iter()
@@ -438,5 +446,5 @@ fn lu_solve_part(
             }
         })
         .collect::<Vec<_>>();
-    Some(record::build_named(m, "record", &bar))
+    Some(record::build_named(m, BuiltinId::Record, &bar))
 }

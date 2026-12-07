@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use crate::mlir::{ElemKind, Lowered};
 use crate::{EmitError, Emitter, Value};
+use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{CallHead, Node, NodeId, ScalarType, Type};
 
 pub(crate) fn complex_leaf(ty: Option<&Type>) -> bool {
@@ -432,7 +433,9 @@ pub(crate) fn parts(
         parts(e, resolved, memo)?
     } else {
         match e.node(id).clone() {
-            Node::Const(s) if e.resolve(s) == "im" => (e.scalar(0.0), e.scalar(1.0)),
+            Node::Const(_) if e.const_ref(id) == Some(ConstRef::Builtin(BuiltinId::Im)) => {
+                (e.scalar(0.0), e.scalar(1.0))
+            }
             Node::Call(c) => {
                 if let CallHead::User(callee) = c.head {
                     if let Some(result) = user_parts(e, id, callee, &c.args, false) {
@@ -502,7 +505,7 @@ pub(crate) fn parts(
                     if let Some(result) = user_parts(e, id, *callee, args, true) {
                         return result;
                     }
-                    if matches!(e.node(*callee), Node::Const(s) if e.resolve(*s) == "complex")
+                    if e.const_ref(*callee) == Some(ConstRef::Builtin(BuiltinId::Complex))
                         && let [re, im] = args
                     {
                         let re = e.lower_node(*re)?;

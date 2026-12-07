@@ -1,6 +1,7 @@
 //! Repeated fixed observations share the original scalar density calculation.
 
 use super::{Expr, Factor, Reducer, call, num, op, resolve};
+use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{Module, Node, NodeId, Scalar, ScalarType, Type};
 
 pub(super) fn fixed_scalar(m: &Module, id: NodeId, reducer: &Reducer) -> Option<Scalar> {
@@ -8,7 +9,9 @@ pub(super) fn fixed_scalar(m: &Module, id: NodeId, reducer: &Reducer) -> Option<
     match m.node(id) {
         Node::Lit(value @ (Scalar::Int(_) | Scalar::Bool(_))) => Some(value.clone()),
         Node::Lit(Scalar::Real(value)) if !value.is_nan() => Some(Scalar::Real(*value)),
-        Node::Const(name) if m.resolve(*name) == "inf" => Some(Scalar::Real(f64::INFINITY)),
+        Node::Const(_) if m.const_ref(id) == Some(ConstRef::Builtin(BuiltinId::Inf)) => {
+            Some(Scalar::Real(f64::INFINITY))
+        }
         _ => {
             let negative = call(m, id, "neg")?;
             let [value] = *negative.args else { return None };

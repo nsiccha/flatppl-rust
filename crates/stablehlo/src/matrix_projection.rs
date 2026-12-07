@@ -29,7 +29,7 @@ impl Emitter<'_> {
             return None;
         }
         let (masked, [op, left, right]) = self.projection_call(masked, "broadcast")?;
-        if !matches!(self.node(op), Node::Const(op) if self.resolve(*op) == "mul") {
+        if self.const_ref(op) != Some(ConstRef::Builtin(BuiltinId::Mul)) {
             return None;
         }
         let (selected, [row, matrix], col, selected_first) =
@@ -165,7 +165,12 @@ impl Emitter<'_> {
             };
             let container = match (self.resolve(op), call.args.as_ref()) {
                 ("get" | "get0", [container, ..]) => container,
-                ("broadcast", [head, container, ..]) if matches!(self.node(*head), Node::Const(op) if matches!(self.resolve(*op), "get" | "get0")) => {
+                ("broadcast", [head, container, ..])
+                    if matches!(
+                        self.const_ref(*head),
+                        Some(ConstRef::Builtin(BuiltinId::Get | BuiltinId::Get0))
+                    ) =>
+                {
                     container
                 }
                 _ => continue,

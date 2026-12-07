@@ -40,8 +40,8 @@
 //! non-associative at the `cmp` level, so this is a genuine parse error, not
 //! an unimplemented-but-valid construct.
 
-use crate::builder::Builder;
 use crate::error::{Error, Result};
+use flatppl_convert::Builder;
 use flatppl_core::id::NodeId;
 use flatppl_core::node::{Call, CallHead, Inputs, Node, Ref, RefNs};
 
@@ -78,8 +78,16 @@ impl Callback {
 /// Identifier references become `self_ref` nodes (resolved at module level).
 /// Numeric literals become `lit_real` nodes.
 pub fn parse_expr_inline(b: &mut Builder, src: &str) -> Result<NodeId> {
-    let tokens = tokenize(src)?;
-    let mut p = Parser::new(&tokens, b);
+    parse(b, src, false)
+}
+
+pub(crate) fn parse_v03(b: &mut Builder, src: &str) -> Result<NodeId> {
+    parse(b, src, true)
+}
+
+fn parse(b: &mut Builder, src: &str, v03: bool) -> Result<NodeId> {
+    let tokens = tokenize(src, v03)?;
+    let mut p = Parser::new(&tokens, b, v03);
     let node = p.parse_expr()?;
     if p.pos < p.tokens.len() {
         return Err(Error::Unsupported(format!(
@@ -106,9 +114,15 @@ pub fn parse_expr_inline(b: &mut Builder, src: &str) -> Result<NodeId> {
 /// than an error: this helper is used to *discover* declarations, and any real
 /// tokenization failure surfaces later when the expression itself is parsed.
 pub fn free_identifiers(src: &str) -> Vec<String> {
-    let Ok(toks) = tokenize(src) else {
-        return Vec::new();
-    };
+    identifiers(src, false).unwrap_or_default()
+}
+
+pub(crate) fn v03_identifiers(src: &str) -> Result<Vec<String>> {
+    identifiers(src, true)
+}
+
+fn identifiers(src: &str, v03: bool) -> Result<Vec<String>> {
+    let toks = tokenize(src, v03)?;
     let mut out: Vec<String> = Vec::new();
     for (i, t) in toks.iter().enumerate() {
         if let Tok::Ident(name) = t {
@@ -117,19 +131,22 @@ pub fn free_identifiers(src: &str) -> Vec<String> {
                 continue;
             }
             // Parser-inlined constants are never module references.
-            if matches!(
-                name.as_str(),
-                "PI" | "Pi"
-                    | "pi"
-                    | "EULER"
-                    | "Euler"
-                    | "TRUE"
-                    | "True"
-                    | "true"
-                    | "FALSE"
-                    | "False"
-                    | "false"
-            ) {
+            if matches!(name.as_str(), "PI" | "EULER" | "TRUE" | "FALSE")
+                || !v03
+                    && matches!(
+                        name.as_str(),
+                        "PI" | "Pi"
+                            | "pi"
+                            | "EULER"
+                            | "Euler"
+                            | "TRUE"
+                            | "True"
+                            | "true"
+                            | "FALSE"
+                            | "False"
+                            | "false"
+                    )
+            {
                 continue;
             }
             if !out.iter().any(|s| s == name) {
@@ -137,7 +154,7 @@ pub fn free_identifiers(src: &str) -> Vec<String> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -242,7 +259,7 @@ pub(crate) fn wrap_callback(
             b.call("tuple", &values)
         })
     };
-    let head = CallHead::Builtin(b.m.intern("functionof"));
+    let head = CallHead::Builtin(flatppl_core::BuiltinId::Functionof);
     let function = b.m.alloc(Node::Call(Call {
         head,
         args: Box::new([rewritten]),
@@ -258,7 +275,7 @@ pub(crate) fn wrap_callback(
 /// Recursively copy the sub-graph rooted at `node`, replacing every
 /// `SelfMod` ref named `target_sym` with the supplied expression.
 /// Returns the (possibly new) root NodeId.
-fn rewrite_self_ref(
+pub(crate) fn rewrite_self_ref(
     b: &mut Builder,
     node: NodeId,
     target_sym: flatppl_core::id::Symbol,
@@ -315,6 +332,7 @@ fn rewrite_self_ref(
 
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
+    Int(i64),
     Num(f64),
     Ident(String),
     Plus,
@@ -343,7 +361,7 @@ enum Tok {
 
 fn token_repr(t: &Tok) -> &'static str {
     match t {
-        Tok::Num(_) => "<number>",
+        Tok::Int(_) | Tok::Num(_) => "<number>",
         Tok::Ident(_) => "<ident>",
         Tok::Plus => "+",
         Tok::Minus => "-",
@@ -369,7 +387,12 @@ fn token_repr(t: &Tok) -> &'static str {
     }
 }
 
-fn tokenize(src: &str) -> Result<Vec<Tok>> {
+fn tokenize(src: &str, v03: bool) -> Result<Vec<Tok>> {
+    if v03 && !src.is_ascii() {
+        return Err(Error::Unsupported(
+            "HS3 expression identifiers must be ASCII".into(),
+        ));
+    }
     let mut toks = Vec::new();
     let chars: Vec<char> = src.chars().collect();
     let mut i = 0;
@@ -377,6 +400,11 @@ fn tokenize(src: &str) -> Result<Vec<Tok>> {
         match chars[i] {
             ' ' | '\t' | '\r' | '\n' => {
                 i += 1;
+                if v03 && matches!(toks.last(), Some(Tok::Ident(_))) && chars.get(i) == Some(&'(') {
+                    return Err(Error::Unsupported(
+                        "whitespace before a function's opening parenthesis".into(),
+                    ));
+                }
             }
             '0'..='9' | '.' => {
                 let start = i;
@@ -397,9 +425,23 @@ fn tokenize(src: &str) -> Result<Vec<Tok>> {
                     i += 1;
                 }
                 let s: String = chars[start..i].iter().collect();
+                if v03 && s.bytes().all(|c| c.is_ascii_digit()) {
+                    let integer = s.parse::<i64>().map_err(|_| {
+                        Error::Unsupported(format!(
+                            "HS3 integer literal outside the FlatPPL integer range: {s}"
+                        ))
+                    })?;
+                    toks.push(Tok::Int(integer));
+                    continue;
+                }
                 let v = s.parse::<f64>().map_err(|_| {
                     Error::Unsupported(format!("expression parser: bad number literal `{s}`"))
                 })?;
+                if v03 && !v.is_finite() {
+                    return Err(Error::Unsupported(format!(
+                        "nonfinite HS3 number literal `{s}`"
+                    )));
+                }
                 toks.push(Tok::Num(v));
             }
             c if c.is_alphabetic() || c == '_' => {
@@ -505,11 +547,11 @@ fn tokenize(src: &str) -> Result<Vec<Tok>> {
                     ));
                 }
             }
-            '?' => {
+            '?' if !v03 => {
                 toks.push(Tok::Question);
                 i += 1;
             }
-            ':' => {
+            ':' if !v03 => {
                 toks.push(Tok::Colon);
                 i += 1;
             }
@@ -544,6 +586,7 @@ fn equality_unsupported(op: &str) -> Error {
 }
 
 struct Parser<'b, 'm> {
+    v03: bool,
     tokens: &'b [Tok],
     pos: usize,
     b: &'b mut Builder<'m>,
@@ -555,8 +598,9 @@ struct Parser<'b, 'm> {
 }
 
 impl<'b, 'm> Parser<'b, 'm> {
-    fn new(tokens: &'b [Tok], b: &'b mut Builder<'m>) -> Self {
+    fn new(tokens: &'b [Tok], b: &'b mut Builder<'m>, v03: bool) -> Self {
         Parser {
+            v03,
             tokens,
             pos: 0,
             b,
@@ -668,13 +712,71 @@ impl<'b, 'm> Parser<'b, 'm> {
     // and rejected (see `equality_unsupported`).
     fn parse_equality(&mut self) -> Result<NodeId> {
         let lhs = self.parse_cmp()?;
-        match self.peek() {
-            Some(Tok::EqEq) => Err(equality_unsupported("==")),
-            Some(Tok::BangEq) => Err(equality_unsupported("!=")),
-            Some(Tok::EqEqEq) => Err(equality_unsupported("===")),
-            Some(Tok::BangEqEq) => Err(equality_unsupported("!==")),
-            _ => Ok(lhs),
+        let Some(op @ (Tok::EqEq | Tok::BangEq | Tok::EqEqEq | Tok::BangEqEq)) =
+            self.peek().cloned()
+        else {
+            return Ok(lhs);
+        };
+        if !self.v03 {
+            return Err(equality_unsupported(token_repr(&op)));
         }
+        self.advance();
+        let rhs = self.parse_cmp()?;
+        let discrete = |id| match self.b.m.node(id) {
+            Node::Lit(flatppl_core::Scalar::Int(_) | flatppl_core::Scalar::Bool(_)) => true,
+            Node::Call(call) => matches!(
+                call.head.builtin().map(|b| b.name()),
+                Some(
+                    "ceil"
+                        | "floor"
+                        | "land"
+                        | "lor"
+                        | "lnot"
+                        | "lt"
+                        | "le"
+                        | "gt"
+                        | "ge"
+                        | "equal"
+                        | "unequal"
+                )
+            ),
+            _ => false,
+        };
+        if discrete(lhs) && discrete(rhs) {
+            let cmp = if matches!(op, Tok::BangEq | Tok::BangEqEq) {
+                "unequal"
+            } else {
+                "equal"
+            };
+            return Ok(self.b.call(cmp, &[lhs, rhs]));
+        }
+        // Inclusive order in both directions includes equal infinities and
+        // signed zero. Neither order holds for NaN.
+        let le = self.b.call("le", &[lhs, rhs]);
+        let ge = self.b.call("ge", &[lhs, rhs]);
+        let mut equal = self.b.call("land", &[le, ge]);
+        if matches!(op, Tok::EqEq | Tok::BangEq) {
+            // Four machine epsilons relative to magnitude correspond to
+            // four to eight ULPs. The floor retains subnormal resolution.
+            let a = self.b.call("abs", &[lhs]);
+            let b = self.b.call("abs", &[rhs]);
+            let scale = self.b.call("max", &[a, b]);
+            let min = self.b.lit_real(f64::MIN_POSITIVE);
+            let scale = self.b.call("max", &[min, scale]);
+            let eps = self.b.lit_real(4.0 * f64::EPSILON);
+            let tol = self.b.call("mul", &[eps, scale]);
+            let delta = self.b.call("sub", &[lhs, rhs]);
+            let distance = self.b.call("abs", &[delta]);
+            let close = self.b.call("le", &[distance, tol]);
+            let finite = self.b.call("isfinite", &[scale]);
+            let close = self.b.call("land", &[finite, close]);
+            equal = self.b.call("lor", &[equal, close]);
+        }
+        Ok(if matches!(op, Tok::BangEq | Tok::BangEqEq) {
+            self.b.call("lnot", &[equal])
+        } else {
+            equal
+        })
     }
 
     // cmp = add ( ('<'|'<='|'>'|'>=') add )?   — NON-associative: chaining
@@ -780,6 +882,11 @@ impl<'b, 'm> Parser<'b, 'm> {
     // atom = NUMBER | '(' expr ')' | IDENT | IDENT '(' args... ')'
     fn parse_atom(&mut self) -> Result<NodeId> {
         match self.peek() {
+            Some(Tok::Int(v)) => {
+                let v = *v;
+                self.advance();
+                Ok(self.b.lit_int(v))
+            }
             Some(Tok::Num(_)) => {
                 let v = self.next_num().expect("peeked Num");
                 Ok(self.b.lit_real(v))
@@ -828,6 +935,9 @@ impl<'b, 'm> Parser<'b, 'm> {
     /// (and their case variants) are inlined as boolean literals.
     /// All other identifiers become `self_ref` nodes.
     fn ident_node(&mut self, name: &str) -> NodeId {
+        if self.v03 && !matches!(name, "PI" | "EULER" | "TRUE" | "FALSE") {
+            return self.b.self_ref(name);
+        }
         match name {
             "PI" | "Pi" | "pi" => self.b.lit_real(std::f64::consts::PI),
             "EULER" | "Euler" => self.b.lit_real(std::f64::consts::E),
@@ -861,6 +971,8 @@ impl<'b, 'm> Parser<'b, 'm> {
 
         // Map to FlatPPL builtins
         let flatppl_name = match name {
+            "floor" | "ceil" if self.v03 && args.len() == 1 => name,
+            "ifelse" if self.v03 && args.len() == 3 => name,
             // 1-argument math functions
             "exp" | "log" | "sqrt" | "abs" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" => {
                 if args.len() != 1 {
@@ -881,7 +993,7 @@ impl<'b, 'm> Parser<'b, 'm> {
                 }
                 name
             }
-            "erf" | "erfc" => {
+            "erf" | "erfc" if !self.v03 || name == "erf" => {
                 if args.len() != 1 {
                     return Err(Error::Unsupported(format!(
                         "expression parser: `{name}` expects 1 argument, got {}",
@@ -909,7 +1021,7 @@ impl<'b, 'm> Parser<'b, 'm> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::builder::Builder;
+    use flatppl_convert::Builder;
     use flatppl_core::Module;
     use flatppl_syntax::{Syntax, parse, print_with};
 

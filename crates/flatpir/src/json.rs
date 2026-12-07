@@ -176,6 +176,22 @@ fn enc_list(items: &[Sexpr]) -> Value {
             Value::Array(arr)
         }
         "functionof" | "kernelof" => enc_reified(head, items),
+        "jvp" | "vjp" => {
+            let mut result = enc_reified(
+                head,
+                &[
+                    items[0].clone(),
+                    items[1].clone(),
+                    items[3].clone(),
+                    items[4].clone(),
+                ],
+            );
+            result
+                .as_array_mut()
+                .expect("boundary call")
+                .insert(2, enc(&items[2]));
+            result
+        }
         _ => {
             let mut arr = vec![json!(head)];
             arr.extend(items[1..].iter().map(enc));

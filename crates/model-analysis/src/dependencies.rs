@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+use flatppl_core::{BuiltinId, ConstRef, DistId};
 use flatppl_core::{
     Call, CallHead, Dim, Inputs, Module, Node, NodeId, Ref, RefNs, Scalar, ScalarType, Symbol,
     Type, ValueSet,
@@ -562,7 +563,9 @@ fn known_number(m: &Module, id: NodeId, depth: usize) -> Option<f64> {
     match m.node(id) {
         Node::Lit(Scalar::Real(value)) => Some(*value),
         Node::Lit(Scalar::Int(value)) => Some(*value as f64),
-        Node::Const(name) if m.resolve(*name) == "inf" => Some(f64::INFINITY),
+        Node::Const(_) if m.const_ref(id) == Some(ConstRef::Builtin(BuiltinId::Inf)) => {
+            Some(f64::INFINITY)
+        }
         _ => {
             let c = call(m, id, "neg")?;
             let [value] = *c.args else { return None };
@@ -577,7 +580,7 @@ fn normal_coordinate(deps: &mut Dependencies<'_>, node: NodeId) -> Option<Normal
     let [family, parameters, point] = *c.args else {
         return None;
     };
-    if !matches!(m.node(family),Node::Const(name) if m.resolve(*name)=="Normal") {
+    if m.const_ref(family) != Some(ConstRef::Builtin(BuiltinId::Dist(DistId::Normal))) {
         return None;
     }
     let path = deps.input_path(point, &[])?;

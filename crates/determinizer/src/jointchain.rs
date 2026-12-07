@@ -16,13 +16,15 @@
 //!   * scalar-cat — components are scalar draws; output is a vector; a kernel's
 //!     single input binds to the `cat` of all prior slices.
 
+use crate::density::builtin_op;
 use crate::density::{
-    MEASURE_COMBINATOR_OPS, build_call, build_density_term, build_record, builtin_name,
-    draw_argument, expect_builtin_call, fold_add, lookup_field, lower_measure_density,
-    materialize_record_value, resolve_ref, resolve_ref_chain,
+    MEASURE_COMBINATOR_OPS, build_density_term, build_record, draw_argument, fold_add,
+    lookup_field, lower_measure_density, materialize_record_value, resolve_ref, resolve_ref_chain,
 };
 use crate::kernel::resolve_reified;
 use crate::refuse::RefuseError;
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
 use flatppl_core::{Call, CallHead, Module, NamedKind, Node, NodeId, Scalar, Symbol, Type};
 
 /// A resolved single-draw component: its variate field name (record-form) or
@@ -43,7 +45,7 @@ pub(crate) fn lower_jointchain(
         return lower_keyword_family(m, node, &components, v);
     }
     let args: Vec<NodeId> = {
-        let c = expect_builtin_call(m, node, "jointchain")
+        let c = graph::expect_call(m, node, BuiltinId::Jointchain)
             .ok_or_else(|| refuse_jc(node, "expected jointchain"))?;
         if !c.named.is_empty() {
             return Err(refuse_jc(
@@ -91,7 +93,7 @@ pub(crate) fn record_variate_fields(m: &Module, node: NodeId) -> Option<Vec<Symb
             .then(|| components.iter().map(|(label, _)| *label).collect());
     }
     let args: Vec<NodeId> = {
-        let c = expect_builtin_call(m, node, "jointchain")?;
+        let c = graph::expect_call(m, node, BuiltinId::Jointchain)?;
         if !c.named.is_empty() || c.args.len() < 2 {
             return None;
         }
@@ -157,7 +159,7 @@ fn joint_kernel(m: &Module, node: NodeId) -> Option<Vec<(Option<Symbol>, NodeId)
     if !matches!(m.type_of(resolved), Some(Type::Kernel { .. })) {
         return None;
     }
-    let call = expect_builtin_call(m, resolved, "joint")?;
+    let call = graph::expect_call(m, resolved, BuiltinId::Joint)?;
     let mut components: Vec<_> = call.args.iter().map(|&arg| (None, arg)).collect();
     components.extend(call.named.iter().map(|arg| (Some(arg.name), arg.value)));
     (call.args.is_empty() || call.named.is_empty()).then_some(components)
@@ -191,7 +193,7 @@ fn lower_record_family(
     v: NodeId,
 ) -> Result<NodeId, RefuseError> {
     let value = materialize_record_value(m, v);
-    let point = expect_builtin_call(m, value, "record")
+    let point = graph::expect_call(m, value, BuiltinId::Record)
         .filter(|call| call.args.is_empty())
         .ok_or_else(|| refuse_jc(node, "record-form jointchain point must be a record"))?
         .named
@@ -257,7 +259,7 @@ fn lower_record_family(
 /// The `(label, component)` pairs of a keyword-form `jointchain(name1 = M, name2 = K1, ...)`,
 /// `None` for any other call.
 pub(crate) fn keyword_components(m: &Module, node: NodeId) -> Option<Vec<(Symbol, NodeId)>> {
-    let c = expect_builtin_call(m, node, "jointchain")?;
+    let c = graph::expect_call(m, node, BuiltinId::Jointchain)?;
     if !c.args.is_empty() || c.named.is_empty() {
         return None;
     }
@@ -267,8 +269,8 @@ pub(crate) fn keyword_components(m: &Module, node: NodeId) -> Option<Vec<(Symbol
 /// The chain over the first `k` components of the jointchain `node`: the sub-chain whose
 /// density is the marginal of a dependency-respecting prefix.
 pub(crate) fn prefix_chain(m: &mut Module, node: NodeId, k: usize) -> Option<NodeId> {
-    let call = expect_builtin_call(m, node, "jointchain")?.clone();
-    let sym = m.intern("jointchain");
+    let call = graph::expect_call(m, node, BuiltinId::Jointchain)?.clone();
+    let sym = flatppl_core::BuiltinId::Jointchain;
     Some(m.alloc(Node::Call(Call {
         head: CallHead::Builtin(sym),
         args: call.args.iter().copied().take(k).collect(),
@@ -290,7 +292,7 @@ fn lower_keyword_family(
     v: NodeId,
 ) -> Result<NodeId, RefuseError> {
     let value = materialize_record_value(m, v);
-    let point = expect_builtin_call(m, value, "record")
+    let point = graph::expect_call(m, value, BuiltinId::Record)
         .filter(|call| call.args.is_empty())
         .ok_or_else(|| refuse_jc(node, "keyword-form jointchain point must be a record"))?
         .named
@@ -340,7 +342,7 @@ fn lower_keyword_family(
 /// scalar draw with no record wrapper (scalar family).
 fn resolve_base(m: &Module, base_arg: NodeId) -> Option<Component> {
     let (resolved, _) = resolve_ref(m, base_arg);
-    let inner = match expect_builtin_call(m, resolved, "lawof") {
+    let inner = match graph::expect_call(m, resolved, BuiltinId::Lawof) {
         Some(law) if law.args.len() == 1 => resolve_ref(m, law.args[0]).0,
         Some(_) => return None,
         None => resolved,
@@ -364,7 +366,7 @@ fn resolve_step_output(m: &Module, k_arg: NodeId) -> Option<Component> {
         match m.node(body) {
             Node::Call(call) => match call.head {
                 CallHead::User(callee) => step = callee,
-                CallHead::Builtin(_) => {
+                CallHead::Builtin(_) | CallHead::Member(_) | CallHead::Unresolved(_) => {
                     return resolve_single_draw(m, kernel.body)
                         .map(|(field, dist)| Component { field, dist });
                 }
@@ -390,7 +392,7 @@ fn resolve_step_output(m: &Module, k_arg: NodeId) -> Option<Component> {
 /// of `jointchain`).
 fn resolve_single_draw(m: &Module, expr: NodeId) -> Option<(Option<Symbol>, NodeId)> {
     let (resolved, _) = resolve_ref(m, expr);
-    let (inner, field) = if let Some(rec) = expect_builtin_call(m, resolved, "record") {
+    let (inner, field) = if let Some(rec) = graph::expect_call(m, resolved, BuiltinId::Record) {
         if !rec.args.is_empty() || rec.named.len() != 1 || rec.named[0].kind != NamedKind::Field {
             return None;
         }
@@ -405,8 +407,8 @@ fn resolve_single_draw(m: &Module, expr: NodeId) -> Option<(Option<Symbol>, Node
         Some(d) => resolve_ref(m, d).0,
         None => inner,
     };
-    let name = builtin_name(m, dist)?;
-    if MEASURE_COMBINATOR_OPS.contains(&name) {
+    let op = builtin_op(m, dist)?;
+    if MEASURE_COMBINATOR_OPS.contains(&op) {
         return None;
     }
     Some((field, dist))
@@ -438,7 +440,7 @@ fn lower_scalar_family(
 
     // Base = slice 0.
     let idx0 = m.alloc(Node::Lit(Scalar::Int(0)));
-    let s0 = build_call(m, "get0", &[v, idx0]);
+    let s0 = graph::call(m, BuiltinId::Get0, &[v, idx0]);
     terms.push(build_density_term(m, base.dist, s0)?);
     env.push(s0);
 
@@ -466,7 +468,7 @@ fn lower_scalar_family(
         let cat = if env.len() == 1 {
             env[0]
         } else {
-            build_call(m, "vector", &env)
+            graph::call(m, BuiltinId::Vector, &env)
         };
         let applied = m.alloc(Node::Call(Call {
             head: CallHead::User(k_arg),
@@ -476,7 +478,7 @@ fn lower_scalar_family(
         }));
 
         let idx = m.alloc(Node::Lit(Scalar::Int((i + 1) as i64)));
-        let si = build_call(m, "get0", &[v, idx]);
+        let si = graph::call(m, BuiltinId::Get0, &[v, idx]);
         terms.push(lower_measure_density(m, applied, si)?);
         env.push(si);
     }
@@ -541,7 +543,7 @@ pub(crate) fn lower_jointchain_sample(
         return sample_keyword_family(m, node, &components, rng);
     }
     let args: Vec<NodeId> = {
-        let c = expect_builtin_call(m, node, "jointchain")
+        let c = graph::expect_call(m, node, BuiltinId::Jointchain)
             .ok_or_else(|| refuse_jc(node, "expected jointchain"))?;
         if !c.named.is_empty() {
             return Err(refuse_jc(
@@ -688,7 +690,7 @@ fn sample_record_family(
             }
             let name: Box<str> = m.resolve(field).into();
             let key = m.alloc(Node::Lit(Scalar::Str(name)));
-            env.push((field, build_call(m, "get", &[value, key])));
+            env.push((field, graph::call(m, BuiltinId::Get, &[value, key])));
         }
         cur = next;
     }
@@ -726,7 +728,7 @@ fn sample_scalar_family(
             let prior = if env.len() == 1 {
                 env[0]
             } else {
-                build_call(m, "vector", &env)
+                graph::call(m, BuiltinId::Vector, &env)
             };
             apply_step(m, node, component, prior)?
         };
@@ -734,7 +736,7 @@ fn sample_scalar_family(
         env.push(value);
         cur = next;
     }
-    Ok((build_call(m, "cat", &env), cur))
+    Ok((graph::call(m, BuiltinId::Cat, &env), cur))
 }
 
 /// `iid(jointchain(M, K₁, …), n)`: `n` independent chains, sampled one component at
@@ -762,7 +764,7 @@ pub(crate) fn lower_iid_jointchain_sample(
             true,
         ),
         None => {
-            let c = expect_builtin_call(m, chain, "jointchain")
+            let c = graph::expect_call(m, chain, BuiltinId::Jointchain)
                 .ok_or_else(|| refuse_jc(chain, "expected jointchain"))?;
             if !c.named.is_empty() || c.args.len() < 2 {
                 return Err(refuse_jc(
@@ -781,7 +783,7 @@ pub(crate) fn lower_iid_jointchain_sample(
         if i == 0 {
             for (field, law) in lane_laws(m, chain, label, record, component)? {
                 let size = m.alloc(Node::Lit(Scalar::Int(n as i64)));
-                let iid = build_call(m, "iid", &[law, size]);
+                let iid = graph::call(m, BuiltinId::Iid, &[law, size]);
                 let (value, next) = crate::sample::lower_closed_measure_sample(m, iid, cur)?;
                 columns.push((field, lane_column(m, chain, law, value, n)?));
                 cur = next;
@@ -800,7 +802,7 @@ pub(crate) fn lower_iid_jointchain_sample(
         } else if let [point] = lanes.points[..] {
             point
         } else {
-            build_call(m, "vector", &lanes.points)
+            graph::call(m, BuiltinId::Vector, &lanes.points)
         };
         let measure = apply_step(m, chain, component, prior)?;
         for (field, law) in lane_laws(m, chain, label, record, measure)? {
@@ -828,7 +830,7 @@ pub(crate) fn lower_iid_jointchain_sample(
                 value: column,
             });
         }
-        let head = CallHead::Builtin(m.intern("table"));
+        let head = CallHead::Builtin(flatppl_core::BuiltinId::Table);
         m.alloc(Node::Call(Call {
             head,
             args: Box::default(),
@@ -837,8 +839,8 @@ pub(crate) fn lower_iid_jointchain_sample(
         }))
     } else {
         let cells: Vec<NodeId> = columns.into_iter().map(|(_, column)| column).collect();
-        let vectors = build_call(m, "vector", &cells);
-        build_call(m, "colstack", &[vectors])
+        let vectors = graph::call(m, BuiltinId::Vector, &cells);
+        graph::call(m, BuiltinId::Colstack, &[vectors])
     };
     Ok((value, cur))
 }
@@ -859,7 +861,7 @@ fn lane_laws(
     if label.is_some() || !record {
         return Ok(vec![(label, measure)]);
     }
-    match expect_builtin_call(m, measure, "joint") {
+    match graph::expect_call(m, measure, BuiltinId::Joint) {
         Some(c) if c.args.is_empty() && !c.named.is_empty() => {
             Ok(c.named.iter().map(|f| (Some(f.name), f.value)).collect())
         }

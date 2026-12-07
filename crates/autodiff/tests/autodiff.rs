@@ -269,7 +269,55 @@ outputs = (pair[1] * pair[2][1], pair[2][2])
 }
 
 #[test]
-fn conditional_masks_the_cotangent_before_it_reaches_a_singular_branch() {
+fn mixed_tuple_inputs_keep_zero_slots_in_the_existing_query_abi() {
+    use flatppl_core::{ScalarType, Type};
+
+    let module = lower("p = (2.0, 4)\ninputs = p\noutputs = (2.0 * p[1], p[2])\n");
+    let real = Type::Scalar(ScalarType::Real);
+    let integer = Type::Scalar(ScalarType::Integer);
+    let cases = [
+        (
+            flatppl_autodiff::jvp(&module, &["p"]).unwrap(),
+            Type::Tuple(vec![real.clone(), integer.clone(), real.clone()].into()),
+        ),
+        (
+            flatppl_autodiff::vjp(&module, &["p"]).unwrap(),
+            Type::Tuple(
+                vec![
+                    real.clone(),
+                    integer,
+                    Type::Tuple(vec![real.clone(), real].into()),
+                ]
+                .into(),
+            ),
+        ),
+    ];
+    for (derivative, expected) in cases {
+        let output = derivative
+            .bindings()
+            .find(|(_, binding)| derivative.resolve(binding.name) == "outputs")
+            .unwrap()
+            .1
+            .rhs;
+        assert_eq!(derivative.type_of(output), Some(&expected));
+        lower(&flatppl_syntax::print(&derivative));
+    }
+}
+
+#[test]
+fn tuple_fields_receive_query_directions_and_weights() {
+    let module = lower(
+        "p = (pair = (2.0, 4), meta = true)\ninputs = p\noutputs = (square = p.pair[1] * p.pair[1], pair = p.pair)\n",
+    );
+    for product in [flatppl_autodiff::jvp, flatppl_autodiff::vjp] {
+        let derivative = product(&module, &["p"]).unwrap();
+        let reparsed = lower(&flatppl_syntax::print(&derivative));
+        flatppl_determinizer::is_flatpdl(&reparsed).unwrap();
+    }
+}
+
+#[test]
+fn conditional_gradient_is_the_plain_chain_rule() {
     let module = lower(
         "
 x = elementof(reals)
@@ -279,10 +327,29 @@ outputs = lp
 ",
     );
     let text = flatppl_syntax::print(&gradient(&module, &["x"]).unwrap());
-    assert!(text.contains("iszero(_ad_bar"), "{text}");
+    // As jax.grad: no cotangent test; the branch not taken may give 0 * inf.
+    assert!(!text.contains("iszero("), "{text}");
     let mut reparsed = flatppl_syntax::parse(&text).unwrap();
     assert_inferred(&mut reparsed);
     flatppl_determinizer::is_flatpdl(&reparsed).unwrap();
+}
+
+#[test]
+fn log_density_pullback_reads_an_interior_variate_outside_the_support() {
+    let module = lower(
+        "
+x = elementof(reals)
+a = elementof(posreals)
+lp = logdensityof(Gamma(shape = a, rate = 1.0), x)
+inputs = (x, a)
+outputs = lp
+",
+    );
+    let text = flatppl_syntax::print(&gradient(&module, &["a"]).unwrap());
+    // As jax.scipy.stats.gamma.logpdf: log(x) never sees x < 0, and the slope there is 0.
+    assert!(text.contains("x >= 0.0"), "{text}");
+    let mut reparsed = flatppl_syntax::parse(&text).unwrap();
+    assert_inferred(&mut reparsed);
 }
 
 #[test]
@@ -443,4 +510,36 @@ outputs = sum(picked .* weights)
         assert_inferred(&mut parsed);
         flatppl_determinizer::is_flatpdl(&parsed).unwrap();
     }
+}
+
+#[test]
+fn stacking_all_unstacked_rows_again_reads_the_matrix() {
+    let module = lower(
+        "
+P = elementof(cartpow(reals, [3, 2]))
+rows = ((row, matrix) -> matrix[row, :]).(indicesof(zeros(3)), [P])
+picked = rows[[1, 3, 3]]
+lp = sum(rowstack(picked) * [1.0, 2.0])
+inputs = P
+outputs = lp
+",
+    );
+    let text = flatppl_syntax::print(&gradient(&module, &["P"]).unwrap());
+    // The cotangent of `picked` is a matrix. Its pullback through `rows[...]` gives the rows
+    // of that matrix, and the pullback of the row map stacks them again: the matrix itself.
+    assert!(!text.contains("rowstack(_ad_"), "{text}");
+    // The vector of rows that the fold made redundant is not left behind unread.
+    let tokens: Vec<_> = text
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .collect();
+    for line in text.lines() {
+        if let Some((name, _)) = line.split_once(" = ")
+            && name.starts_with("_ad_bar")
+        {
+            let uses = tokens.iter().filter(|&&token| token == name).count();
+            assert!(uses > 1, "{name} is unread:\n{text}");
+        }
+    }
+    let mut reparsed = flatppl_syntax::parse(&text).unwrap();
+    assert_inferred(&mut reparsed);
 }

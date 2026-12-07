@@ -70,14 +70,23 @@ pub enum Type {
     /// write and validated against `shape.len()` on read. `elem` may itself be an
     /// `Array`: nested arrays (vec-of-vec) stay distinct from higher-dimensional
     /// arrays / matrices (spec §03).
-    Array { shape: Box<[Dim]>, elem: Box<Type> },
+    Array {
+        shape: Box<[Dim]>,
+        elem: Box<Type>,
+    },
     /// `(%tvector len elem)` — a transposed (row) vector; distinct from a
     /// 1-dimensional `Array`.
-    TVector { len: Dim, elem: Box<Type> },
+    TVector {
+        len: Dim,
+        elem: Box<Type>,
+    },
     /// `(%record (name ty) …)` — ordered named fields.
     Record(Box<[(Symbol, Type)]>),
     /// `(%tuple ty …)` — ≥ 2 positional components.
     Tuple(Box<[Type]>),
+    /// Structured derivative components; scalar and array products keep their ordinary types.
+    Tangent(Box<Type>),
+    Cotangent(Box<Type>),
     /// `(%table (%columns …) (%nrows N))` — column element types + row count.
     Table {
         columns: Box<[(Symbol, Type)]>,
@@ -87,13 +96,21 @@ pub enum Type {
     /// with total-mass class `mass`.
     // TODO: the additive sample/batch/event shape triple (engine-concepts §20.10)
     // attaches here when fusion/dispatch needs it.
-    Measure { domain: Box<Type>, mass: Mass },
+    Measure {
+        domain: Box<Type>,
+        mass: Mass,
+    },
     /// `(%kernel (%inputs …) (%mass m))` — a user-defined transition kernel;
     /// `mass` is the total-mass class of the output measure, uniform over all
     /// inputs (`Normalized` ⇔ a Markov kernel).
-    Kernel { inputs: Box<[Symbol]>, mass: Mass },
+    Kernel {
+        inputs: Box<[Symbol]>,
+        mass: Mass,
+    },
     /// `(%function (%inputs …))` — a user-defined function.
-    Function { inputs: Box<[Symbol]> },
+    Function {
+        inputs: Box<[Symbol]>,
+    },
     /// `(%likelihood (%inputs …) (%obstype ty))`.
     Likelihood {
         inputs: Box<[Symbol]>,
@@ -108,10 +125,134 @@ pub enum Type {
 }
 
 impl Type {
+    /// Real derivative coordinates, preserving tuple positions and ordered real fields.
+    pub fn tangent_components(&self) -> Option<Type> {
+        match self {
+            Type::Scalar(ScalarType::Real) => Some(self.clone()),
+            Type::Array { shape, elem } => Some(Type::Array {
+                shape: shape.clone(),
+                elem: Box::new(elem.tangent_components()?),
+            }),
+            Type::TVector { len, elem } => Some(Type::TVector {
+                len: *len,
+                elem: Box::new(elem.tangent_components()?),
+            }),
+            Type::Record(fields) => Some(Type::Record(Self::tangent_fields(fields)?)),
+            Type::Table { columns, nrows } => Some(Type::Table {
+                columns: Self::tangent_fields(columns)?,
+                nrows: *nrows,
+            }),
+            Type::Tuple(parts) => Some(Type::Tuple(
+                parts
+                    .iter()
+                    .map(Type::tuple_tangent_component)
+                    .collect::<Option<Box<[_]>>>()?,
+            )),
+            Type::Tangent(inner) | Type::Cotangent(inner) => inner.tangent_components(),
+            _ => None,
+        }
+    }
+
+    /// Component type at a tuple position, including zeros for discrete coordinates.
+    pub fn tuple_tangent_component(&self) -> Option<Type> {
+        self.tangent_components()
+            .or_else(|| self.discrete_zero_components())
+    }
+
+    fn tangent_fields(fields: &[(Symbol, Type)]) -> Option<Box<[(Symbol, Type)]>> {
+        fields
+            .iter()
+            .filter(|(_, ty)| !ty.is_discrete())
+            .map(|(name, ty)| Some((*name, ty.tangent_components()?)))
+            .collect()
+    }
+
+    fn is_discrete(&self) -> bool {
+        match self {
+            Type::Scalar(ScalarType::Integer | ScalarType::Boolean) => true,
+            Type::Array { elem, .. } | Type::TVector { elem, .. } => elem.is_discrete(),
+            Type::Tuple(parts) => parts.iter().all(Type::is_discrete),
+            Type::Record(fields) => fields.iter().all(|(_, t)| t.is_discrete()),
+            Type::Table { columns, .. } => columns.iter().all(|(_, t)| t.is_discrete()),
+            _ => false,
+        }
+    }
+
+    fn discrete_zero_components(&self) -> Option<Type> {
+        match self {
+            Type::Scalar(ScalarType::Integer | ScalarType::Boolean) => {
+                Some(Type::Scalar(ScalarType::Real))
+            }
+            Type::Array { shape, elem } => Some(Type::Array {
+                shape: shape.clone(),
+                elem: Box::new(elem.discrete_zero_components()?),
+            }),
+            Type::TVector { len, elem } => Some(Type::TVector {
+                len: *len,
+                elem: Box::new(elem.discrete_zero_components()?),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Whether a primal contains at least one real derivative coordinate.
+    pub fn has_real_components(&self) -> bool {
+        match self {
+            Type::Scalar(ScalarType::Real) => true,
+            Type::Array { elem, .. }
+            | Type::TVector { elem, .. }
+            | Type::Tangent(elem)
+            | Type::Cotangent(elem) => elem.has_real_components(),
+            Type::Record(fields) => fields.iter().any(|(_, ty)| ty.has_real_components()),
+            Type::Table { columns, .. } => columns.iter().any(|(_, ty)| ty.has_real_components()),
+            Type::Tuple(parts) => parts.iter().any(Type::has_real_components),
+            _ => false,
+        }
+    }
+
+    /// Representation used by execution and query ABIs.
+    pub fn erase_tangent(&self) -> Type {
+        match self {
+            Type::Tangent(inner) | Type::Cotangent(inner) => inner.erase_tangent(),
+            Type::Array { shape, elem } => Type::Array {
+                shape: shape.clone(),
+                elem: Box::new(elem.erase_tangent()),
+            },
+            Type::TVector { len, elem } => Type::TVector {
+                len: *len,
+                elem: Box::new(elem.erase_tangent()),
+            },
+            Type::Record(fields) => Type::Record(
+                fields
+                    .iter()
+                    .map(|(n, t)| (*n, t.erase_tangent()))
+                    .collect(),
+            ),
+            Type::Tuple(parts) => Type::Tuple(parts.iter().map(Type::erase_tangent).collect()),
+            Type::Table { columns, nrows } => Type::Table {
+                columns: columns
+                    .iter()
+                    .map(|(n, t)| (*n, t.erase_tangent()))
+                    .collect(),
+                nrows: *nrows,
+            },
+            Type::Measure { domain, mass } => Type::Measure {
+                domain: Box::new(domain.erase_tangent()),
+                mass: *mass,
+            },
+            Type::Likelihood { inputs, obstype } => Type::Likelihood {
+                inputs: inputs.clone(),
+                obstype: Box::new(obstype.erase_tangent()),
+            },
+            _ => self.clone(),
+        }
+    }
+
     /// Whether this is an ordinary scalar or an aggregate of ordinary values.
     pub fn is_concrete_value(&self) -> bool {
         match self {
             Type::Scalar(_) => true,
+            Type::Tangent(inner) | Type::Cotangent(inner) => inner.is_concrete_value(),
             Type::Array { elem, .. } | Type::TVector { elem, .. } => elem.is_concrete_value(),
             Type::Record(fields) => fields.iter().all(|(_, t)| t.is_concrete_value()),
             Type::Tuple(parts) => parts.iter().all(Type::is_concrete_value),
@@ -226,6 +367,50 @@ impl ValueSet {
         }
     }
 
+    /// The unrestricted free real coordinate set; dependent supports need a chart first.
+    pub fn free_tangent_set(&self) -> Option<ValueSet> {
+        match self {
+            ValueSet::Reals
+            | ValueSet::PosReals
+            | ValueSet::NonNegReals
+            | ValueSet::UnitInterval
+            | ValueSet::Interval(..) => Some(ValueSet::Reals),
+            ValueSet::Ordered(n) => Some(ValueSet::CartPow(Box::new(ValueSet::Reals), *n)),
+            ValueSet::CartPow(inner, n) => {
+                Some(ValueSet::CartPow(Box::new(inner.free_tangent_set()?), *n))
+            }
+            ValueSet::RecordSet(fields) => {
+                let mut real = Vec::new();
+                for (name, set) in fields {
+                    if !set.is_discrete() {
+                        real.push((*name, set.free_tangent_set()?));
+                    }
+                }
+                Some(ValueSet::RecordSet(real.into()))
+            }
+            ValueSet::CartProd(parts) => Some(ValueSet::CartProd(
+                parts
+                    .iter()
+                    .map(ValueSet::free_tangent_set)
+                    .collect::<Option<Box<[_]>>>()?,
+            )),
+            _ => None,
+        }
+    }
+
+    fn is_discrete(&self) -> bool {
+        match self {
+            ValueSet::Integers
+            | ValueSet::PosIntegers
+            | ValueSet::NonNegIntegers
+            | ValueSet::Booleans => true,
+            ValueSet::CartPow(inner, _) => inner.is_discrete(),
+            ValueSet::RecordSet(fields) => fields.iter().all(|(_, s)| s.is_discrete()),
+            ValueSet::CartProd(parts) => parts.iter().all(ValueSet::is_discrete),
+            _ => false,
+        }
+    }
+
     /// The dimensions this set lacks against its scalar cell count: one per
     /// `stdsimplex(n)`/`zerosum(n)` factor, whose §03 reference measure is the
     /// coordinate Lebesgue measure of its n − 1 free coordinates. `None` for
@@ -253,6 +438,7 @@ impl ValueSet {
     /// value-set slot of a value-typed call is at least this (spec §11).
     pub fn natural_of(ty: &Type) -> ValueSet {
         match ty {
+            Type::Tangent(inner) | Type::Cotangent(inner) => ValueSet::natural_of(inner),
             Type::Scalar(ScalarType::Real) => ValueSet::Reals,
             Type::Scalar(ScalarType::Integer) => ValueSet::Integers,
             Type::Scalar(ScalarType::Boolean) => ValueSet::Booleans,

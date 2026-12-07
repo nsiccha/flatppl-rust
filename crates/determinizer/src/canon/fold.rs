@@ -1,6 +1,8 @@
 //! Pass 1: constant folding, trivial-alias ref resolution, and dead-binding
 //! elimination — the canonicalization foundation.
 
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
 use std::collections::{HashMap, HashSet};
 
 use flatppl_core::{CallHead, Idx, Module, Node, NodeId, Ref, RefNs, Scalar};
@@ -238,7 +240,7 @@ fn alloc_real_result(m: &mut Module, v: f64) -> NodeId {
     let v = if v == 0.0 { 0.0 } else { v };
     if v < 0.0 {
         let pos = m.alloc(Node::Lit(Scalar::Real(-v)));
-        crate::density::build_call(m, "neg", &[pos])
+        graph::call(m, BuiltinId::Neg, &[pos])
     } else {
         m.alloc(Node::Lit(Scalar::Real(v)))
     }
@@ -252,7 +254,7 @@ fn alloc_int_result(m: &mut Module, v: i64) -> Option<NodeId> {
     if v < 0 {
         let mag = v.checked_neg()?;
         let pos = m.alloc(Node::Lit(Scalar::Int(mag)));
-        Some(crate::density::build_call(m, "neg", &[pos]))
+        Some(graph::call(m, BuiltinId::Neg, &[pos]))
     } else {
         Some(m.alloc(Node::Lit(Scalar::Int(v))))
     }
@@ -284,7 +286,7 @@ fn is_canonical_neg_literal(m: &Module, rhs: NodeId) -> bool {
     };
     c.args.len() == 1
         && c.named.is_empty()
-        && m.resolve(sym) == "neg"
+        && sym == BuiltinId::Neg
         && matches!(m.node(c.args[0]), Node::Lit(_))
 }
 

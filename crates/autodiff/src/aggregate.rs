@@ -1,9 +1,11 @@
 //! Local scalar differentiation inside finite indexed reductions.
 
-use flatppl_core::graph::{build_call, expect_builtin_call};
+use flatppl_core::BuiltinId;
+use flatppl_core::ConstRef;
+use flatppl_core::graph;
 use flatppl_core::{Call, CallHead, Dim, Inputs, Ref, RefNs};
 
-use crate::contract::{aggregate, axis_name, checked_axes, cotangent_product, indexed};
+use crate::contract::{aggregate, axis_name, checked_axes, indexed};
 use crate::{
     Emitter, Error, HashMap, HashSet, Key, Module, Node, NodeId, Plan, Step, Symbol,
     forward_values, real, rules::Rules, tensor,
@@ -15,16 +17,13 @@ pub(super) fn row_maximum(module: &Module, args: &[NodeId]) -> Option<NodeId> {
     let [reducer, output, body] = *args else {
         return None;
     };
-    let Node::Const(reducer) = module.node(reducer) else {
-        return None;
-    };
-    if module.resolve(*reducer) != "maximum" {
+    if module.const_ref(reducer) != Some(ConstRef::Builtin(BuiltinId::Maximum)) {
         return None;
     }
-    let [output] = *expect_builtin_call(module, output, "vector")?.args else {
+    let [output] = *graph::expect_call(module, output, BuiltinId::Vector)?.args else {
         return None;
     };
-    let element = expect_builtin_call(module, body, "get")?;
+    let element = graph::expect_call(module, body, BuiltinId::Get)?;
     let [matrix, row, column] = *element.args else {
         return None;
     };
@@ -116,6 +115,8 @@ pub(super) fn visit<'a>(
         );
         outer.steps.push(Step {
             node,
+            operator: None,
+            law: None,
             op: "scoped aggregate",
             args: inputs,
             targets,
@@ -132,7 +133,6 @@ impl<'a> Scope<'a> {
         rules: &Rules<'a>,
         slot: usize,
         bar: NodeId,
-        masked: bool,
     ) -> Result<NodeId, Error> {
         let site = &self.sites[slot];
         let local = self.plan.query.key(self.plan.module, site.local)?;
@@ -144,7 +144,7 @@ impl<'a> Scope<'a> {
         let partial = self.weighted(emitter, partial);
         let m = &mut emitter.module;
         let bar = indexed(m, bar, &self.output_axes);
-        let derivative = cotangent_product(m, bar, partial, masked);
+        let derivative = graph::call(m, BuiltinId::Mul, &[bar, partial]);
         let anchor = self.anchor_axes(emitter, derivative)?;
         let m = &mut emitter.module;
         let sum = m.intern("sum");
@@ -154,7 +154,7 @@ impl<'a> Scope<'a> {
             Ok(numerator)
         } else {
             let count = real(m, self.count as f64);
-            Ok(tensor::broadcast(m, "divide", &[numerator, count]))
+            Ok(tensor::broadcast(m, BuiltinId::Divide, &[numerator, count]))
         }
     }
 
@@ -196,7 +196,7 @@ impl<'a> Scope<'a> {
             return local;
         }
         let weight = product.exclusive_cell(emitter, &self.output_axes);
-        build_call(&mut emitter.module, "mul", &[local, weight])
+        graph::call(&mut emitter.module, BuiltinId::Mul, &[local, weight])
     }
 
     fn differentiate(
@@ -229,7 +229,7 @@ impl<'a> Scope<'a> {
                 })?;
                 let m = &mut emitter.module;
                 let cell = indexed(m, ones, &site.axes);
-                body = build_call(m, "mul", &[body, cell]);
+                body = graph::call(m, BuiltinId::Mul, &[body, cell]);
             }
         }
         Ok(body)
@@ -257,7 +257,9 @@ fn read(module: &Module, args: &[NodeId]) -> Option<Aggregate> {
     if !matches!(reducer, "sum" | "mean" | "prod") {
         return None;
     }
-    let axes = expect_builtin_call(module, axes, "vector")?.args.to_vec();
+    let axes = graph::expect_call(module, axes, BuiltinId::Vector)?
+        .args
+        .to_vec();
     checked_axes(module, &axes)?;
     let mut extents = HashMap::new();
     let mut sites = Vec::new();
@@ -267,8 +269,8 @@ fn read(module: &Module, args: &[NodeId]) -> Option<Aggregate> {
         if !seen.insert(node) {
             continue;
         }
-        let get = expect_builtin_call(module, node, "get")
-            .or_else(|| expect_builtin_call(module, node, "get0"));
+        let get = graph::expect_call(module, node, BuiltinId::Get)
+            .or_else(|| graph::expect_call(module, node, BuiltinId::Get0));
         if let Some(get) = get
             && let [primal, selectors @ ..] = get.args.as_ref()
             && selectors
@@ -300,9 +302,9 @@ fn read(module: &Module, args: &[NodeId]) -> Option<Aggregate> {
                 axes: Vec::new(),
             });
         } else {
-            if ["aggregate", "metricsum"]
+            if [BuiltinId::Aggregate, BuiltinId::Metricsum]
                 .iter()
-                .any(|head| expect_builtin_call(module, node, head).is_some())
+                .any(|&head| graph::expect_call(module, node, head).is_some())
             {
                 return None;
             }
@@ -389,12 +391,12 @@ impl Product {
         let cells = aggregate(m, sum, &axes, self.body);
         let one = real(m, 1.0);
         let extent = tensor::int(m, i64::from(self.extent));
-        let extent_cells = build_call(m, "fill", &[one, extent]);
-        let indices = build_call(m, "indicesof", &[extent_cells]);
+        let extent_cells = graph::call(m, BuiltinId::Fill, &[one, extent]);
+        let indices = graph::call(m, BuiltinId::Indicesof, &[extent_cells]);
         let integer_one = tensor::int(m, 1);
-        let before = tensor::broadcast(m, "sub", &[indices, integer_one]);
-        let reverse = build_call(m, "reverse", &[indices]);
-        let after = tensor::broadcast(m, "add", &[reverse, integer_one]);
+        let before = tensor::broadcast(m, BuiltinId::Sub, &[indices, integer_one]);
+        let reverse = graph::call(m, BuiltinId::Reverse, &[indices]);
+        let after = tensor::broadcast(m, BuiltinId::Add, &[reverse, integer_one]);
         let init = if output_axes.is_empty() {
             one
         } else {
@@ -405,26 +407,26 @@ impl Product {
                         .map(|&size| tensor::int(m, i64::from(size))),
                 )
                 .collect();
-            let dims = build_call(m, "vector", &dims);
-            build_call(m, "fill", &[one, dims])
+            let dims = graph::call(m, BuiltinId::Vector, &dims);
+            graph::call(m, BuiltinId::Fill, &[one, dims])
         };
         let callback = product_step(m, extent, !output_axes.is_empty());
-        let prefix = build_call(m, "scan", &[callback, init, before, cells]);
-        let suffix = build_call(m, "scan", &[callback, init, after, cells]);
-        let suffix = build_call(m, "reverse", &[suffix]);
+        let prefix = graph::call(m, BuiltinId::Scan, &[callback, init, before, cells]);
+        let suffix = graph::call(m, BuiltinId::Scan, &[callback, init, after, cells]);
+        let suffix = graph::call(m, BuiltinId::Reverse, &[suffix]);
         let (prefix, suffix) = if output_axes.is_empty() {
             (prefix, suffix)
         } else {
             let zero = tensor::int(m, 0);
             let rank = tensor::int(m, output_axes.len() as i64);
-            let prefix = build_call(m, "addaxes", &[prefix, zero, rank]);
-            let suffix = build_call(m, "addaxes", &[suffix, zero, rank]);
+            let prefix = graph::call(m, BuiltinId::Addaxes, &[prefix, zero, rank]);
+            let suffix = graph::call(m, BuiltinId::Addaxes, &[suffix, zero, rank]);
             (
-                build_call(m, "joinblocks", &[prefix]),
-                build_call(m, "joinblocks", &[suffix]),
+                graph::call(m, BuiltinId::Joinblocks, &[prefix]),
+                graph::call(m, BuiltinId::Joinblocks, &[suffix]),
             )
         };
-        let weights = tensor::broadcast(m, "mul", &[prefix, suffix]);
+        let weights = tensor::broadcast(m, BuiltinId::Mul, &[prefix, suffix]);
         indexed(m, weights, &axes)
     }
 }
@@ -441,21 +443,21 @@ fn product_step(module: &mut Module, extent: NodeId, block: bool) -> NodeId {
     });
     let [carry, ordinal, cells] = inputs.map(|(_, reference)| module.alloc(Node::Ref(reference)));
     let one = tensor::int(module, 1);
-    let below = build_call(module, "lt", &[ordinal, one]);
-    let above = build_call(module, "gt", &[ordinal, extent]);
-    let skip = build_call(module, "lor", &[below, above]);
-    let index = build_call(module, "ifelse", &[skip, one, ordinal]);
-    let value = build_call(module, "get", &[cells, index]);
+    let below = graph::call(module, BuiltinId::Lt, &[ordinal, one]);
+    let above = graph::call(module, BuiltinId::Gt, &[ordinal, extent]);
+    let skip = graph::call(module, BuiltinId::Lor, &[below, above]);
+    let index = graph::call(module, BuiltinId::Ifelse, &[skip, one, ordinal]);
+    let value = graph::call(module, BuiltinId::Get, &[cells, index]);
     let unit = real(module, 1.0);
-    let value = tensor::broadcast(module, "ifelse", &[skip, unit, value]);
+    let value = tensor::broadcast(module, BuiltinId::Ifelse, &[skip, unit, value]);
     let value = if block {
         let zero = tensor::int(module, 0);
-        build_call(module, "addaxes", &[value, one, zero])
+        graph::call(module, BuiltinId::Addaxes, &[value, one, zero])
     } else {
         value
     };
-    let body = tensor::broadcast(module, "mul", &[carry, value]);
-    let head = module.intern("functionof");
+    let body = tensor::broadcast(module, BuiltinId::Mul, &[carry, value]);
+    let head = flatppl_core::BuiltinId::Functionof;
     module.alloc(Node::Call(Call {
         head: CallHead::Builtin(head),
         args: Box::new([body]),

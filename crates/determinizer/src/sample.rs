@@ -27,15 +27,18 @@
 //! fabricating a draw. A derived field (`d = y1 - y2`) passes through unchanged
 //! (§13 "Output reduction") with the latents it reads sampled once each and
 //! referenced by name.
+use crate::density::builtin_op;
 use crate::density::{
-    build_call, build_callback_call, build_record, builtin_name, draw_argument,
-    expect_builtin_call, iid_static_shape, refuse, resolve_ref, split_kernel_constructor,
+    build_callback_call, build_record, draw_argument, iid_static_shape, refuse, resolve_ref,
+    split_kernel_constructor,
 };
 use crate::refuse::RefuseError;
+use flatppl_core::graph;
 use flatppl_core::{
     Binding, BindingId, CallHead, Module, NamedKind, Node, NodeId, Phase, Ref, RefNs, Scalar,
     ScalarType, Symbol, Type,
 };
+use flatppl_core::{BuiltinId, DistId};
 
 #[path = "sample_broadcast.rs"]
 mod broadcast;
@@ -67,7 +70,7 @@ pub(crate) fn lower_rand(
     preserve_tuple: bool,
 ) -> Result<NodeId, RefuseError> {
     let (measure, rng) = {
-        let c = expect_builtin_call(m, rand_node, "rand")
+        let c = graph::expect_call(m, rand_node, BuiltinId::Rand)
             .ok_or_else(|| refuse(rand_node, m, "expected rand"))?
             .clone();
         let names = [m.intern("m"), m.intern("rstate")];
@@ -75,12 +78,12 @@ pub(crate) fn lower_rand(
             .ok_or_else(|| refuse(rand_node, m, "rand expects 2 args (measure, rng)"))?;
         (args[0], args[1])
     };
-    let measure = instantiate_declared_draws(m, measure, bid);
+    let measure = instantiate_declared_draws(m, measure, bid, None);
     let (value, rng_out) = lower_closed_measure_sample(m, measure, rng)?;
     let result = if preserve_tuple || rand_result_is_destructured(m, bid, rand_node) {
         // Full spec §07 (value, new_rstate) contract: retain both slots for
         // host outputs or the parser's get(_,1)/get(_,2) projections.
-        build_call(m, "tuple", &[value, rng_out])
+        graph::call(m, BuiltinId::Tuple, &[value, rng_out])
     } else {
         // Value-terminal shortcut: `draws = rand(...)` used as a bare value /
         // read by string selector — return the bare value (unchanged).
@@ -94,7 +97,12 @@ pub(crate) fn lower_rand(
 /// Copy an affected draw cone under private names so lowering this query cannot
 /// replace the values read by an earlier sampled output. Unpinned graphs keep
 /// their existing bindings and lowering path.
-fn instantiate_declared_draws(m: &mut Module, measure: NodeId, query: BindingId) -> NodeId {
+fn instantiate_declared_draws(
+    m: &mut Module,
+    measure: NodeId,
+    query: BindingId,
+    protected: Option<&std::collections::HashSet<NodeId>>,
+) -> NodeId {
     let mut pending = vec![measure];
     let mut seen = std::collections::HashSet::new();
     let mut seen_bindings = std::collections::HashSet::new();
@@ -120,7 +128,9 @@ fn instantiate_declared_draws(m: &mut Module, measure: NodeId, query: BindingId)
         }
         m.for_each_child(node, |child| pending.push(child));
     }
-    if !pinned || draws.is_empty() {
+    let shared =
+        protected.is_some_and(|protected| draws.iter().any(|(_, rhs)| protected.contains(rhs)));
+    if (!shared && !pinned) || draws.is_empty() {
         return measure;
     }
 
@@ -177,9 +187,81 @@ fn instantiate_declared_draws(m: &mut Module, measure: NodeId, query: BindingId)
     measure
 }
 
+/// Each density or sampling query consumes its own declared law. Its explicit
+/// point must not replace a realization read by a different source product.
+pub fn isolate_query_draws(m: &mut Module, roots: &[Symbol]) {
+    crate::canon::normalize_call_wrappers(m);
+    let mut pending: Vec<_> = roots
+        .iter()
+        .filter_map(|&name| m.binding_by_name(name).map(|id| m.binding(id).rhs))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut protected = std::collections::HashSet::new();
+    while let Some(node) = pending.pop() {
+        if !seen.insert(node) || is_query(m, node) {
+            continue;
+        }
+        if draw_argument(m, node).is_some() {
+            protected.insert(node);
+        }
+        if let Node::Ref(Ref {
+            ns: RefNs::SelfMod,
+            name,
+        }) = m.node(node)
+            && let Some(binding) = m.binding_by_name(*name)
+        {
+            pending.push(m.binding(binding).rhs);
+        }
+        m.for_each_child(node, |child| pending.push(child));
+    }
+    if protected.is_empty() {
+        return;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut queries = Vec::new();
+    for (binding, value) in m.bindings() {
+        let mut pending = vec![value.rhs];
+        while let Some(node) = pending.pop() {
+            if !seen.insert(node) {
+                continue;
+            }
+            if is_query(m, node) {
+                queries.push((binding, node));
+            }
+            m.for_each_child(node, |child| pending.push(child));
+        }
+    }
+    let mut replacements = std::collections::HashMap::new();
+    for (binding, node) in queries {
+        let Node::Call(mut call) = m.node(node).clone() else {
+            unreachable!()
+        };
+        let Some(&measure) = call.args.first() else {
+            continue;
+        };
+        let isolated = instantiate_declared_draws(m, measure, binding, Some(&protected));
+        if measure != isolated {
+            call.args[0] = isolated;
+            replacements.insert(node, m.alloc(Node::Call(call)));
+        }
+    }
+    if replacements.is_empty() {
+        return;
+    }
+    let bindings: Vec<_> = m.bindings().map(|(id, b)| (id, b.rhs)).collect();
+    for (binding, root) in bindings {
+        let value = crate::driver::map_tree(m, root, &mut |_, id| replacements.get(&id).copied());
+        m.set_binding_rhs(binding, value);
+    }
+}
+
+fn is_query(m: &Module, node: NodeId) -> bool {
+    matches!(m.node(node),Node::Call(call) if matches!(call.head.builtin(),Some(BuiltinId::Logdensityof | BuiltinId::Densityof | BuiltinId::Rand)))
+}
+
 /// An explicit query is a concrete value, before or after its own lowering.
 pub(crate) fn is_rand_boundary(m: &Module, node: NodeId) -> bool {
-    m.is_sample_result(node) || expect_builtin_call(m, node, "rand").is_some()
+    m.is_sample_result(node) || graph::expect_call(m, node, BuiltinId::Rand).is_some()
 }
 
 /// Is `rand_bid`'s value DESTRUCTURED — read via an INTEGER-literal tuple
@@ -262,7 +344,8 @@ fn is_int_projection_of(m: &Module, id: NodeId, name: Symbol) -> bool {
 /// True iff `id` is `get(subject, k)` or `get0(subject, k)` with an integer
 /// literal `k` and a subject that `is_subject` accepts.
 fn is_int_projection(m: &Module, id: NodeId, is_subject: impl Fn(NodeId) -> bool) -> bool {
-    let Some(c) = expect_builtin_call(m, id, "get").or_else(|| expect_builtin_call(m, id, "get0"))
+    let Some(c) = graph::expect_call(m, id, BuiltinId::Get)
+        .or_else(|| graph::expect_call(m, id, BuiltinId::Get0))
     else {
         return false;
     };
@@ -274,7 +357,7 @@ fn is_int_projection(m: &Module, id: NodeId, is_subject: impl Fn(NodeId) -> bool
 /// `lawof(?m)` → `?m`, resolving `(%ref self x)` alias chains first.
 fn strip_lawof(m: &Module, node: NodeId) -> Option<NodeId> {
     let (resolved, _) = resolve_ref(m, node);
-    let c = expect_builtin_call(m, resolved, "lawof")?;
+    let c = graph::expect_call(m, resolved, BuiltinId::Lawof)?;
     (c.args.len() == 1).then(|| c.args[0])
 }
 
@@ -309,8 +392,8 @@ pub(crate) fn lower_closed_measure_sample(
     if let Some((mix, normalized)) = mixture::recognize(m, resolved) {
         return mixture::lower(m, mix, normalized, None, rng, None);
     }
-    match builtin_name(m, resolved) {
-        Some("lawof") => {
+    match builtin_op(m, resolved) {
+        Some(BuiltinId::Lawof) => {
             let inner = strip_lawof(m, resolved)
                 .ok_or_else(|| refuse(resolved, m, "lawof expects 1 arg"))?;
             // Test `?x`'s phase, not `lawof(?x)`'s: §04 "Phase of the reified law"
@@ -340,36 +423,35 @@ pub(crate) fn lower_closed_measure_sample(
                 let record = build_record(m, &[(name, inner)]);
                 let (value, next) = lower_record_of_draws_sample(m, record, rng)?;
                 let key = m.alloc(Node::Lit(Scalar::Str("value".into())));
-                return Ok((build_call(m, "get", &[value, key]), next));
+                return Ok((graph::call(m, BuiltinId::Get, &[value, key]), next));
             }
             lower_closed_measure_sample(m, inner, rng)
         }
-        Some("pushfwd") => lower_pushfwd_sample(m, resolved, rng),
-        Some("joint") => lower_joint_sample(m, resolved, rng),
-        Some("jointchain") => crate::jointchain::lower_jointchain_sample(m, resolved, rng),
-        Some("locscale") => {
+        Some(BuiltinId::Pushfwd) => lower_pushfwd_sample(m, resolved, rng),
+        Some(BuiltinId::Joint) => lower_joint_sample(m, resolved, rng),
+        Some(BuiltinId::Jointchain) => crate::jointchain::lower_jointchain_sample(m, resolved, rng),
+        Some(BuiltinId::Locscale) => {
             let (base, shift, scale) = scalar_locscale(m, resolved)?;
             let (value, next) = lower_closed_measure_sample(m, base, rng)?;
-            let scaled = build_call(m, "mul", &[scale, value]);
-            Ok((build_call(m, "add", &[scaled, shift]), next))
+            let scaled = graph::call(m, BuiltinId::Mul, &[scale, value]);
+            Ok((graph::call(m, BuiltinId::Add, &[scaled, shift]), next))
         }
-        Some("normalize") => lower_normalized_weight_sample(m, resolved, rng, None),
-        Some("broadcast") => broadcast::lower(m, resolved, rng, None),
-        Some("tilt") => lower_tilt_sample(m, resolved, rng, None),
+        Some(BuiltinId::Normalize) => lower_normalized_weight_sample(m, resolved, rng, None),
+        Some(BuiltinId::Broadcast) => broadcast::lower(m, resolved, rng, None),
+        Some(BuiltinId::Tilt) => lower_tilt_sample(m, resolved, rng, None),
         // §07's own worked `rand` example is `rand(iid(Normal(0, 1), 10), rstate)`:
         // a fixed-kernel `iid` is a nullary kernel, hence closed. Routes to the
         // SAME [`lower_iid_sample`] as the `draw(iid(K, n))` spelling, so both emit
         // the identical batched term.
-        Some("iid") => {
+        Some(BuiltinId::Iid) => {
             let (kernel, iid_node) = split_iid(m, resolved)
                 .ok_or_else(|| refuse(resolved, m, "iid expects 2 args (kernel, count)"))?;
             lower_iid_sample(m, kernel, iid_node, rng, None)
         }
-        Some("record") => lower_record_of_draws_sample(m, resolved, rng),
-        Some("draw") => lower_draw(m, resolved, rng, None),
-        Some(op @ ("markovchain" | "kscan")) => {
-            let op = op.to_owned();
-            crate::chain::lower_chain_sample(m, resolved, rng, &op)
+        Some(BuiltinId::Record) => lower_record_of_draws_sample(m, resolved, rng),
+        Some(BuiltinId::Draw) => lower_draw(m, resolved, rng, None),
+        Some(op @ (BuiltinId::Markovchain | BuiltinId::Kscan)) => {
+            crate::chain::lower_chain_sample(m, resolved, rng, op)
         }
         _ => {
             // The intractable/deferred set first — `weighted(w, M)` and friends
@@ -398,7 +480,7 @@ pub(crate) fn lower_closed_measure_sample(
 /// Sampling uses the affine map, not its inverse: signed scales keep their sign
 /// and the base sample supplies the successor RNG without another draw.
 fn scalar_locscale(m: &mut Module, node: NodeId) -> Result<(NodeId, NodeId, NodeId), RefuseError> {
-    let call = expect_builtin_call(m, node, "locscale").unwrap();
+    let call = graph::expect_call(m, node, BuiltinId::Locscale).unwrap();
     let [base, shift, scale] = &*call.args else {
         return Err(refuse(node, m, "locscale expects 3 args (m, shift, scale)"));
     };
@@ -450,7 +532,7 @@ fn lower_normalized_weight_sample(
     }
     let (base, valid) = normalized_sample_base(m, measure)?;
     let (value, next) = if sample_name.is_some() {
-        let draw = build_call(m, "draw", &[base]);
+        let draw = graph::call(m, BuiltinId::Draw, &[base]);
         lower_draw(m, draw, rng, sample_name)?
     } else {
         lower_closed_measure_sample(m, base, rng)?
@@ -471,12 +553,12 @@ fn sample_gaussian_block(
     let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
     let one = m.alloc(Node::Lit(Scalar::Real(1.0)));
     let invalid = m.alloc(Node::Lit(Scalar::Real(-1.0)));
-    let scale = build_call(m, "ifelse", &[block.model_valid(), one, invalid]);
-    let standard = build_call(m, "Normal", &[zero, scale]);
+    let scale = graph::call(m, BuiltinId::Ifelse, &[block.model_valid(), one, invalid]);
+    let standard = graph::call(m, BuiltinId::Dist(DistId::Normal), &[zero, scale]);
     let size = m.alloc(Node::Lit(Scalar::Int(block.fields.len() as i64)));
-    let iid = build_call(m, "iid", &[standard, size]);
+    let iid = graph::call(m, BuiltinId::Iid, &[standard, size]);
     let (value, next) = lower_closed_measure_sample(m, iid, rng)?;
-    if let Some(projection) = expect_builtin_call(m, next, "get0") {
+    if let Some(projection) = graph::expect_call(m, next, BuiltinId::Get0) {
         m.record_sample_origin(projection.args[0], block.update);
     }
     let value = block.draw_from_standard(m, value);
@@ -487,7 +569,7 @@ fn sample_gaussian_block(
         .enumerate()
         .map(|(i, &field)| {
             let index = m.alloc(Node::Lit(Scalar::Int(i as i64)));
-            let coordinate = build_call(m, "get0", &[value, index]);
+            let coordinate = graph::call(m, BuiltinId::Get0, &[value, index]);
             (
                 field,
                 crate::density::exponential_tilt::guard(m, coordinate, valid),
@@ -507,30 +589,30 @@ fn sample_conjugate_posterior(
     for field in posterior.fields {
         let law = field.distribution;
         let measure = match size {
-            Some(size) => build_call(m, "iid", &[law, size]),
+            Some(size) => graph::call(m, BuiltinId::Iid, &[law, size]),
             None => law,
         };
         let (value, next) = lower_closed_measure_sample(m, measure, rng)?;
         // Either projection of a native draw can witness this rewrite.
-        if let Some(projection) = expect_builtin_call(m, next, "get0") {
+        if let Some(projection) = graph::expect_call(m, next, BuiltinId::Get0) {
             m.record_sample_origin(projection.args[0], posterior.update);
         }
         let mut missing = m.alloc(Node::Lit(Scalar::Real(f64::NAN)));
-        if let Some(dirichlet) = expect_builtin_call(m, law, "Dirichlet") {
+        if let Some(dirichlet) = graph::expect_call(m, law, BuiltinId::Dist(DistId::Dirichlet)) {
             let alpha = dirichlet.args[0];
-            let width = build_call(m, "lengthof", &[alpha]);
-            missing = build_call(m, "fill", &[missing, width]);
+            let width = graph::call(m, BuiltinId::Lengthof, &[alpha]);
+            missing = graph::call(m, BuiltinId::Fill, &[missing, width]);
         }
         if let Some(size) = size {
-            missing = build_call(m, "fill", &[missing, size]);
+            missing = graph::call(m, BuiltinId::Fill, &[missing, size]);
         }
-        let value = build_call(m, "ifelse", &[posterior.valid, value, missing]);
+        let value = graph::call(m, BuiltinId::Ifelse, &[posterior.valid, value, missing]);
         values.push((field.field, value));
         rng = next;
     }
     let record = build_record(m, &values);
     let result = if size.is_some() {
-        build_call(m, "table", &[record])
+        graph::call(m, BuiltinId::Table, &[record])
     } else {
         record
     };
@@ -546,18 +628,21 @@ fn lower_normalized_superpose_sample(
     measure: NodeId,
     rng: NodeId,
 ) -> Option<Result<(NodeId, NodeId), RefuseError>> {
-    let [inner] = *expect_builtin_call(m, measure, "normalize")?.args.clone() else {
+    let [inner] = *graph::expect_call(m, measure, BuiltinId::Normalize)?
+        .args
+        .clone()
+    else {
         return None;
     };
     let inner = resolve_ref(m, inner).0;
-    expect_builtin_call(m, inner, "superpose")?;
+    graph::expect_call(m, inner, BuiltinId::Superpose)?;
     let mut components = Vec::new();
     crate::density::collect_superposition_components(m, inner, &mut components);
     let mut weights = Vec::with_capacity(components.len());
     let mut bases = Vec::with_capacity(components.len());
     for component in components {
         let resolved = resolve_ref(m, component).0;
-        let (weight, base) = match expect_builtin_call(m, resolved, "weighted") {
+        let (weight, base) = match graph::expect_call(m, resolved, BuiltinId::Weighted) {
             Some(c) if c.args.len() == 2 => (c.args[0], c.args[1]),
             _ => (m.alloc(Node::Lit(Scalar::Real(1.0))), component),
         };
@@ -578,9 +663,9 @@ fn lower_normalized_superpose_sample(
         weights.push(weight);
         bases.push(base);
     }
-    let weights = build_call(m, "vector", &weights);
-    let total = build_call(m, "sum", &[weights]);
-    let probabilities = crate::density::tilt::elementwise(m, "divide", &[weights, total]);
+    let weights = graph::call(m, BuiltinId::Vector, &weights);
+    let total = graph::call(m, BuiltinId::Sum, &[weights]);
+    let probabilities = crate::density::tilt::elementwise(m, BuiltinId::Divide, &[weights, total]);
     let p = m.intern("p");
     let input = build_record(m, &[(p, probabilities)]);
     let categorical = m.intern("Categorical0");
@@ -606,8 +691,8 @@ fn lower_normalized_superpose_sample(
     let mut selected = values.pop().expect("a superpose has components");
     for (i, value) in values.into_iter().enumerate().rev() {
         let i = m.alloc(Node::Lit(Scalar::Int(i as i64)));
-        let chosen = build_call(m, "equal", &[index, i]);
-        selected = build_call(m, "ifelse", &[chosen, value, selected]);
+        let chosen = graph::call(m, BuiltinId::Equal, &[index, i]);
+        selected = graph::call(m, BuiltinId::Ifelse, &[chosen, value, selected]);
     }
     Some(Ok((selected, cur)))
 }
@@ -674,7 +759,7 @@ fn lower_pushfwd_sample(
     rng: NodeId,
 ) -> Result<(NodeId, NodeId), RefuseError> {
     let (map, base) = {
-        let c = expect_builtin_call(m, pushfwd_node, "pushfwd")
+        let c = graph::expect_call(m, pushfwd_node, BuiltinId::Pushfwd)
             .ok_or_else(|| refuse(pushfwd_node, m, "expected pushfwd"))?;
         if c.args.len() < 2 {
             return Err(refuse(
@@ -686,7 +771,7 @@ fn lower_pushfwd_sample(
         (c.args[0], c.args[1])
     };
     let resolved = crate::density::resolve_ref_chain(m, map).0;
-    let map = expect_builtin_call(m, resolved, "bijection")
+    let map = graph::expect_call(m, resolved, BuiltinId::Bijection)
         .and_then(|c| c.args.first().copied())
         .unwrap_or(map);
     let parameter = crate::extras::bind_extras(m, pushfwd_node, map, 2, 1)?;
@@ -696,7 +781,7 @@ fn lower_pushfwd_sample(
         m.node(crate::density::resolve_ref_chain(m, map).0),
         Node::Const(_)
     ) {
-        if expect_builtin_call(m, value, "record").is_some() {
+        if graph::expect_call(m, value, BuiltinId::Record).is_some() {
             return Err(refuse(
                 pushfwd_node,
                 m,
@@ -728,10 +813,9 @@ fn lower_measure_sample(
     // Resolve a single level of `(%ref self x)` indirection on the measure side,
     // mirroring `density::lower_measure_density`'s dispatch.
     let (resolved, _) = resolve_ref(m, measure);
-    let op = builtin_name(m, resolved);
-    match op {
-        Some("record") => lower_record_of_draws_sample(m, resolved, rng),
-        Some("draw") => lower_draw(m, resolved, rng, None),
+    match builtin_op(m, resolved) {
+        Some(BuiltinId::Record) => lower_record_of_draws_sample(m, resolved, rng),
+        Some(BuiltinId::Draw) => lower_draw(m, resolved, rng, None),
         // Intractable (§07's `rand` exclusion clause + §13 "Refused constructs") /
         // deferred (simply not built in this vertical) — see
         // `classify_intractable_or_deferred`.
@@ -791,12 +875,14 @@ fn lower_measure_sample(
 /// [`lower_closed_measure_sample`]'s fallback, and (via
 /// [`classify_drawn_measure`]) the two places a `draw`'s inner measure is read.
 fn classify_intractable_or_deferred(m: &Module, resolved: NodeId) -> Option<RefuseError> {
-    match builtin_name(m, resolved) {
-        Some("weighted") | Some("logweighted") | Some("bayesupdate") => {
+    match builtin_op(m, resolved) {
+        Some(BuiltinId::Weighted | BuiltinId::Logweighted | BuiltinId::Bayesupdate) => {
             Some(refuse_weighted_family(m, resolved))
         }
-        Some("truncate") => Some(refuse_truncate(m, resolved)),
-        Some("kchain") | Some("superpose") => Some(refuse_deferred_combinator(m, resolved)),
+        Some(BuiltinId::Truncate) => Some(refuse_truncate(m, resolved)),
+        Some(BuiltinId::Kchain | BuiltinId::Superpose) => {
+            Some(refuse_deferred_combinator(m, resolved))
+        }
         _ => None,
     }
 }
@@ -807,7 +893,7 @@ fn classify_intractable_or_deferred(m: &Module, resolved: NodeId) -> Option<Refu
 /// in MEASURE position. Shared by [`lower_draw`] and [`lower_shared_record_sample`]'s
 /// latent loop — the two places a `draw`'s measure is read.
 fn classify_drawn_measure(m: &Module, resolved: NodeId) -> Option<RefuseError> {
-    if matches!(builtin_name(m, resolved), Some("pushfwd")) {
+    if matches!(builtin_op(m, resolved), Some(BuiltinId::Pushfwd)) {
         return Some(refuse_draw_of_pushfwd(m, resolved));
     }
     classify_intractable_or_deferred(m, resolved)
@@ -913,7 +999,7 @@ fn lower_draw(
     sample_name: Option<Symbol>,
 ) -> Result<(NodeId, NodeId), RefuseError> {
     let inner_measure = {
-        let c = expect_builtin_call(m, draw_node, "draw")
+        let c = graph::expect_call(m, draw_node, BuiltinId::Draw)
             .ok_or_else(|| refuse(draw_node, m, "expected draw"))?;
         if c.args.len() != 1 {
             return Err(refuse(draw_node, m, "draw expects 1 arg"));
@@ -922,7 +1008,7 @@ fn lower_draw(
     };
     let (inner_resolved, _) = resolve_ref(m, inner_measure);
     if let Some(body) = crate::kernel::reduce_kernel_application(m, inner_resolved) {
-        let draw = build_call(m, "draw", &[body]);
+        let draw = graph::call(m, BuiltinId::Draw, &[body]);
         return lower_draw(m, draw, rng, sample_name);
     }
     if let Some(law) = crate::density::exponential_tilt::recognize(m, inner_resolved) {
@@ -934,38 +1020,37 @@ fn lower_draw(
     if let Some(err) = classify_drawn_measure(m, inner_resolved) {
         return Err(err);
     }
-    if builtin_name(m, inner_resolved) == Some("locscale") {
+    if builtin_op(m, inner_resolved) == Some(BuiltinId::Locscale) {
         let (base, shift, scale) = scalar_locscale(m, inner_resolved)?;
-        let draw = build_call(m, "draw", &[base]);
+        let draw = graph::call(m, BuiltinId::Draw, &[base]);
         let (value, next) = lower_draw(m, draw, rng, sample_name)?;
-        let scaled = build_call(m, "mul", &[scale, value]);
-        return Ok((build_call(m, "add", &[scaled, shift]), next));
+        let scaled = graph::call(m, BuiltinId::Mul, &[scale, value]);
+        return Ok((graph::call(m, BuiltinId::Add, &[scaled, shift]), next));
     }
     // Fan-out: `draw(iid(K, n))` → ONE batched `builtin_sample`, via the same
     // [`lower_iid_sample`] the measure-position `rand(iid(K, n), s)` spelling uses.
     if let Some((kernel, iid_node)) = split_iid(m, inner_measure) {
         return lower_iid_sample(m, kernel, iid_node, rng, sample_name);
     }
-    if builtin_name(m, inner_resolved) == Some("tilt") {
+    if builtin_op(m, inner_resolved) == Some(BuiltinId::Tilt) {
         return lower_tilt_sample(m, inner_resolved, rng, sample_name);
     }
     // A joint has no single primitive tuple to name: its components are drawn by the
     // record-of-draws fold, and a shared latent's binding is rewritten to the result.
-    if builtin_name(m, inner_resolved) == Some("joint") {
+    if builtin_op(m, inner_resolved) == Some(BuiltinId::Joint) {
         return lower_joint_sample(m, inner_resolved, rng);
     }
-    if builtin_name(m, inner_resolved) == Some("jointchain") {
+    if builtin_op(m, inner_resolved) == Some(BuiltinId::Jointchain) {
         return crate::jointchain::lower_jointchain_sample(m, inner_resolved, rng);
     }
-    if builtin_name(m, inner_resolved) == Some("normalize") {
+    if builtin_op(m, inner_resolved) == Some(BuiltinId::Normalize) {
         return lower_normalized_weight_sample(m, inner_resolved, rng, sample_name);
     }
-    if builtin_name(m, inner_resolved) == Some("broadcast") {
+    if builtin_op(m, inner_resolved) == Some(BuiltinId::Broadcast) {
         return broadcast::lower(m, inner_resolved, rng, sample_name);
     }
-    if let Some(op @ ("markovchain" | "kscan")) = builtin_name(m, inner_resolved) {
-        let op = op.to_owned();
-        return crate::chain::lower_chain_sample(m, inner_resolved, rng, &op);
+    if let Some(op @ (BuiltinId::Markovchain | BuiltinId::Kscan)) = builtin_op(m, inner_resolved) {
+        return crate::chain::lower_chain_sample(m, inner_resolved, rng, op);
     }
     let (ctor, kernel_input) = split_constructor(m, inner_measure).ok_or_else(|| {
         refuse(
@@ -1001,7 +1086,7 @@ fn lower_tilt_sample(
         SetLaw::IidNormal(normal) => Ok(lower_iid_normal_on_set(m, normal, rng, sample_name)),
         SetLaw::OrderedIid { source, kernel, .. } => {
             let (value, rng_out) = lower_iid_sample(m, kernel, source, rng, sample_name)?;
-            Ok((build_call(m, flatppl_core::SORT_VECTOR, &[value]), rng_out))
+            Ok((graph::call(m, BuiltinId::SortVector, &[value]), rng_out))
         }
         SetLaw::ZeroSumNormals(normal) => {
             let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
@@ -1012,13 +1097,13 @@ fn lower_tilt_sample(
             let ctor = m.alloc(Node::Const(ctor));
             let (z, rng_out) = build_iid_sample_term(m, ctor, input, &[normal.n], rng, sample_name);
             if normal.n == 1 {
-                return Ok((build_call(m, "vector", &[zero]), rng_out));
+                return Ok((graph::call(m, BuiltinId::Vector, &[zero]), rng_out));
             }
             let (mu, sigma, variance, total) = normal_parameters(m, &normal);
             let center = project_sum(m, mu, variance, total);
-            let noise = elementwise(m, "mul", &[z, sigma]);
+            let noise = elementwise(m, BuiltinId::Mul, &[z, sigma]);
             let noise = project_sum(m, noise, variance, total);
-            Ok((elementwise(m, "add", &[center, noise]), rng_out))
+            Ok((elementwise(m, BuiltinId::Add, &[center, noise]), rng_out))
         }
     }
 }
@@ -1048,10 +1133,10 @@ fn exponential_tilt_constructor(
         // be representable. This is not a public constructor parameter.
         let name = m.intern("log_beta");
         let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
-        let safe = build_call(m, "ifelse", &[law.valid, log_beta, zero]);
+        let safe = graph::call(m, BuiltinId::Ifelse, &[law.valid, log_beta, zero]);
         parameters.push((name, safe));
     }
-    let ctor = m.alloc(Node::Const(ctor));
+    let ctor = crate::density::constructor_tag(m, ctor);
     Some((ctor, build_record(m, &parameters)))
 }
 
@@ -1078,13 +1163,13 @@ fn lower_iid_normal_on_set(
     let ctor = m.alloc(Node::Const(ctor));
     let (value, rng_out) = build_iid_sample_term(m, ctor, input, &[normal.n], rng, sample_name);
     let value = match normal.kind {
-        NormalSet::Ordered => build_call(m, flatppl_core::SORT_VECTOR, &[value]),
+        NormalSet::Ordered => graph::call(m, BuiltinId::SortVector, &[value]),
         NormalSet::ZeroSum => {
-            let sum = build_call(m, "sum", &[value]);
+            let sum = graph::call(m, BuiltinId::Sum, &[value]);
             let n = m.alloc(Node::Lit(Scalar::Real(normal.n as f64)));
-            let mean = build_call(m, "divide", &[sum, n]);
-            let centered = elementwise(m, "sub", &[value, mean]);
-            elementwise(m, "mul", &[centered, normal.sigma])
+            let mean = graph::call(m, BuiltinId::Divide, &[sum, n]);
+            let centered = elementwise(m, BuiltinId::Sub, &[value, mean]);
+            elementwise(m, BuiltinId::Mul, &[centered, normal.sigma])
         }
     };
     (value, rng_out)
@@ -1118,8 +1203,9 @@ fn lower_iid_sample(
     if let Some(body) = crate::kernel::reduce_kernel_application(m, kernel) {
         return lower_iid_sample(m, body, iid_node, rng, sample_name);
     }
-    if builtin_name(m, kernel) == Some("jointchain") {
-        let size = expect_builtin_call(m, iid_node, "iid").and_then(|c| c.args.get(1).copied());
+    if builtin_op(m, kernel) == Some(BuiltinId::Jointchain) {
+        let size =
+            graph::expect_call(m, iid_node, BuiltinId::Iid).and_then(|c| c.args.get(1).copied());
         let n = size
             .and_then(|size| flatppl_infer::fixed_int_value(m, size))
             .and_then(|n| usize::try_from(n).ok())
@@ -1129,7 +1215,7 @@ fn lower_iid_sample(
     if let Some(posterior) =
         flatppl_model_analysis::posterior::normalized_conjugate_product(m, kernel)
     {
-        let [_, size] = *expect_builtin_call(m, iid_node, "iid")
+        let [_, size] = *graph::expect_call(m, iid_node, BuiltinId::Iid)
             .expect("iid sample")
             .args
         else {
@@ -1174,16 +1260,16 @@ fn lower_iid_sample(
             next,
         ));
     }
-    if builtin_name(m, kernel) == Some("locscale") {
+    if builtin_op(m, kernel) == Some(BuiltinId::Locscale) {
         let (base, shift, scale) = scalar_locscale(m, kernel)?;
         let (value, next) = lower_iid_sample(m, base, iid_node, rng, sample_name)?;
-        let scaled = crate::density::tilt::elementwise(m, "mul", &[scale, value]);
+        let scaled = crate::density::tilt::elementwise(m, BuiltinId::Mul, &[scale, value]);
         return Ok((
-            crate::density::tilt::elementwise(m, "add", &[scaled, shift]),
+            crate::density::tilt::elementwise(m, BuiltinId::Add, &[scaled, shift]),
             next,
         ));
     }
-    if builtin_name(m, kernel) == Some("normalize") {
+    if builtin_op(m, kernel) == Some(BuiltinId::Normalize) {
         if let Some((tag, params)) = restricted::parameters(m, kernel) {
             let ctor = m.alloc(Node::Const(tag));
             let input = build_record(m, &params);
@@ -1231,7 +1317,7 @@ fn lower_iid_sample(
 /// doc); callers pass `iid_node` straight to it.
 fn split_iid(m: &Module, measure: NodeId) -> Option<(NodeId, NodeId)> {
     let (resolved, _) = resolve_ref(m, measure);
-    let c = expect_builtin_call(m, resolved, "iid")?;
+    let c = graph::expect_call(m, resolved, BuiltinId::Iid)?;
     (c.args.len() == 2).then_some((c.args[0], resolved))
 }
 
@@ -1242,7 +1328,7 @@ fn split_iid(m: &Module, measure: NodeId) -> Option<(NodeId, NodeId)> {
 fn split_constructor(m: &mut Module, measure: NodeId) -> Option<(NodeId, NodeId)> {
     let (resolved, _) = resolve_ref(m, measure);
     let (ctor_sym, kwargs) = split_kernel_constructor(m, resolved)?;
-    let ctor = m.alloc(Node::Const(ctor_sym));
+    let ctor = crate::density::constructor_tag(m, ctor_sym);
     let input = build_record(m, &kwargs);
     Some((ctor, input))
 }
@@ -1262,7 +1348,7 @@ fn build_sample_term(
     rng: NodeId,
     sample_name: Option<Symbol>,
 ) -> (NodeId, NodeId) {
-    let sample = build_call(m, "builtin_sample", &[rng, ctor, kernel_input]);
+    let sample = graph::call(m, BuiltinId::BuiltinSample, &[rng, ctor, kernel_input]);
     sample_slots(m, sample, sample_name)
 }
 
@@ -1284,7 +1370,7 @@ fn build_iid_sample_term(
             .iter()
             .map(|&n| m.alloc(Node::Lit(Scalar::Int(n as i64)))),
     );
-    let sample = build_call(m, "builtin_sample", &args);
+    let sample = graph::call(m, BuiltinId::BuiltinSample, &args);
     sample_slots(m, sample, sample_name)
 }
 
@@ -1308,8 +1394,8 @@ fn sample_slots(m: &mut Module, sample: NodeId, name: Option<Symbol>) -> (NodeId
     };
     let zero = m.alloc(Node::Lit(Scalar::Int(0)));
     let one = m.alloc(Node::Lit(Scalar::Int(1)));
-    let value = build_call(m, "get0", &[sample, zero]);
-    let new_rng = build_call(m, "get0", &[sample, one]);
+    let value = graph::call(m, BuiltinId::Get0, &[sample, zero]);
+    let new_rng = graph::call(m, BuiltinId::Get0, &[sample, one]);
     (value, new_rng)
 }
 
@@ -1337,7 +1423,7 @@ fn lower_record_of_draws_sample(
     rng: NodeId,
 ) -> Result<(NodeId, NodeId), RefuseError> {
     let fields: Vec<(Symbol, NodeId)> = {
-        let c = expect_builtin_call(m, record_node, "record")
+        let c = graph::expect_call(m, record_node, BuiltinId::Record)
             .ok_or_else(|| refuse(record_node, m, "expected record"))?;
         if !c.args.is_empty() {
             return Err(refuse(
@@ -1409,7 +1495,7 @@ fn lower_joint_sample(
     joint_node: NodeId,
     rng: NodeId,
 ) -> Result<(NodeId, NodeId), RefuseError> {
-    let call = expect_builtin_call(m, joint_node, "joint")
+    let call = graph::expect_call(m, joint_node, BuiltinId::Joint)
         .ok_or_else(|| refuse(joint_node, m, "expected joint"))?
         .clone();
     if !call.args.is_empty() && !call.named.is_empty() {
@@ -1434,20 +1520,20 @@ fn lower_joint_sample(
     };
     let draws: Vec<(Symbol, NodeId)> = components
         .iter()
-        .map(|&(name, measure)| (name, build_call(m, "draw", &[measure])))
+        .map(|&(name, measure)| (name, graph::call(m, BuiltinId::Draw, &[measure])))
         .collect();
     let record = build_record(m, &draws);
     let (value, next) = lower_record_of_draws_sample(m, record, rng)?;
     if !positional {
         return Ok((value, next));
     }
-    let values: Vec<NodeId> = expect_builtin_call(m, value, "record")
+    let values: Vec<NodeId> = graph::expect_call(m, value, BuiltinId::Record)
         .ok_or_else(|| refuse(joint_node, m, "joint components did not sample to a record"))?
         .named
         .iter()
         .map(|arg| arg.value)
         .collect();
-    Ok((build_call(m, "cat", &values), next))
+    Ok((graph::call(m, BuiltinId::Cat, &values), next))
 }
 
 /// Is this record field a DETERMINISTIC value expression — §13 "Output reduction":
@@ -1467,7 +1553,10 @@ fn lower_joint_sample(
 /// the constructor leaf in measure position must not fabricate a draw here.
 fn is_derived_value_field(m: &mut Module, value: NodeId) -> bool {
     let (resolved, _) = resolve_ref(m, value);
-    if matches!(builtin_name(m, resolved), Some("draw") | Some("record")) {
+    if matches!(
+        builtin_op(m, resolved),
+        Some(BuiltinId::Draw | BuiltinId::Record)
+    ) {
         return false;
     }
     if m.type_of(resolved).is_none() {

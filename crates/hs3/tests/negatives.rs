@@ -42,7 +42,7 @@ fn assert_unimplemented_hs3(label: &str, json: &str, needle: &str) {
 
 /// Assert that `read_pyhf(json)` errors and the message contains `needle`.
 fn assert_err_pyhf(label: &str, json: &str, needle: &str) {
-    match flatppl_hs3::read_pyhf(json) {
+    match flatppl_pyhf::read_pyhf(json) {
         Ok(_) => panic!("{label}: expected Err, got Ok"),
         Err(e) => {
             let msg = e.to_string();
@@ -78,7 +78,7 @@ fn assert_err_read(label: &str, json: &str, needles: &[&str]) {
 fn uniform_without_domain_errs() {
     assert_err_hs3(
         "uniform_no_domain",
-        r#"{"distributions":[{"name":"u","type":"uniform_dist","x":"ux"}],"parameter_points":[]}"#,
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"name":"u","type":"uniform_dist","x":"ux"}],"parameter_points":[]}"#,
         "has no declared domain",
     );
 }
@@ -90,7 +90,7 @@ fn uniform_without_domain_errs() {
 fn duplicate_binding_name_errs() {
     assert_err_hs3(
         "duplicate_name",
-        r#"{"distributions":[
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[
             {"name":"dup","type":"gaussian_dist","mean":"mu","sigma":"s","x":"x1"},
             {"name":"dup","type":"gaussian_dist","mean":"mu2","sigma":"s2","x":"x2"}],
             "parameter_points":[]}"#,
@@ -109,7 +109,7 @@ fn duplicate_binding_name_errs() {
 fn multiaxis_bincounts_errs() {
     assert_err_hs3(
         "multiaxis_bincounts",
-        r#"{"distributions":[
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[
             {"name":"shp","type":"uniform_dist","x":"sx"},
             {"name":"proc","type":"bincounts_extended_dist","rate":"r","distribution":"shp",
              "axes":[{"nbins":2,"min":0.0,"max":1.0},{"nbins":3,"min":0.0,"max":3.0}]}],
@@ -167,7 +167,7 @@ fn histosys_modifier_path_converts() {
            "data":{"hi":{"contents":[11.0,13.0]},"lo":{"contents":[9.0,11.0]}}}]}]}],
         "observations":[{"name":"c","data":[10.0,12.0]}],
         "measurements":[{"name":"m","config":{"poi":""}}]}"#;
-    let m = flatppl_hs3::read_pyhf(json).expect("histosys must convert");
+    let m = flatppl_pyhf::read_pyhf(json).expect("histosys must convert");
     let text = flatppl_syntax::print_with(&m, flatppl_syntax::Syntax::Minimal);
     // histosys adds its interpolation shift to the original nominal
     // (the sample's expected yields), then the channel model is a reified Poisson.
@@ -206,7 +206,7 @@ fn shapefactor_modifier_path_converts() {
           {"name":"sf","type":"shapefactor","data":null}]}]}],
         "observations":[{"name":"c","data":[10.0,12.0]}],
         "measurements":[{"name":"m","config":{"poi":""}}]}"#;
-    let m = flatppl_hs3::read_pyhf(json).expect("shapefactor must convert");
+    let m = flatppl_pyhf::read_pyhf(json).expect("shapefactor must convert");
     let text = flatppl_syntax::print_with(&m, flatppl_syntax::Syntax::Minimal);
     // shapefactor is an unconstrained per-bin multiplicative scale: no aux term.
     assert!(
@@ -251,7 +251,7 @@ fn shapefactor_modifier_path_converts() {
 /// Build a generic_dist whose expression uses `expr`.
 fn generic_dist_with(expr: &str) -> String {
     format!(
-        r#"{{"distributions":[{{"name":"d","type":"generic_dist","expression":"{expr}"}}],"parameter_points":[]}}"#
+        r#"{{"metadata":{{"hs3_version":"0.2"}},"distributions":[{{"name":"d","type":"generic_dist","expression":"{expr}"}}],"parameter_points":[]}}"#
     )
 }
 
@@ -278,6 +278,7 @@ fn equality_operators_err_unimplemented() {
 #[test]
 fn native_histfactory_lumi_modifier_errs() {
     let json = r#"{
+        "metadata":{"hs3_version":"0.2"},
         "distributions": [
             {"name": "ch", "type": "histfactory_dist",
              "axes": [{"name": "obs", "nbins": 1, "min": 0.0, "max": 1.0}],
@@ -302,6 +303,7 @@ fn native_histfactory_counts_must_match_poisson_support() {
     let document = |sample: &str, observed: &str| {
         format!(
             r#"{{
+                "metadata":{{"hs3_version":"0.2"}},
                 "distributions": [{{"name": "ch", "type": "histfactory_dist",
                     "samples": [{{"name": "sig", "data": {{"contents": [{sample}]}},
                         "modifiers": []}}]}}],
@@ -334,6 +336,7 @@ fn native_histfactory_counts_must_match_poisson_support() {
 #[test]
 fn conflicting_domain_bounds_errs() {
     let json = r#"{
+        "metadata":{"hs3_version":"0.2"},
         "distributions": [
             {"name": "u", "type": "uniform_dist", "x": "x_obs"}
         ],
@@ -350,6 +353,7 @@ fn conflicting_domain_bounds_errs() {
 #[test]
 fn agreeing_domain_bounds_ok() {
     let json = r#"{
+        "metadata":{"hs3_version":"0.2"},
         "distributions": [
             {"name": "u", "type": "uniform_dist", "x": "x_obs"}
         ],
@@ -379,6 +383,7 @@ fn agreeing_domain_bounds_ok() {
 #[test]
 fn unresolved_likelihood_data_ref_errs() {
     let json = r#"{
+        "metadata":{"hs3_version":"0.2"},
         "distributions": [
             {"name": "g", "type": "gaussian_dist", "mean": "mu", "sigma": "s", "x": "gx"}
         ],
@@ -401,6 +406,7 @@ fn unresolved_likelihood_data_ref_errs() {
 #[test]
 fn likelihood_data_ref_colliding_with_dist_name_errs() {
     let json = r#"{
+        "metadata":{"hs3_version":"0.2"},
         "distributions": [
             {"name": "g", "type": "gaussian_dist", "mean": "mu", "sigma": "s", "x": "gx"}
         ],
@@ -423,6 +429,7 @@ fn likelihood_data_ref_colliding_with_dist_name_errs() {
 #[test]
 fn likelihood_data_ref_colliding_with_param_name_errs() {
     let json = r#"{
+        "metadata":{"hs3_version":"0.2"},
         "distributions": [
             {"name": "g", "type": "gaussian_dist", "mean": "mu", "sigma": "s", "x": "gx"}
         ],
@@ -447,7 +454,7 @@ fn same_variate_product_with_mixed_measures_errs() {
     // meaning — must fail loud, not emit a wrong measure (§12).
     assert_err_hs3(
         "mixed_measure_product",
-        r#"{"distributions":[
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[
             {"name":"prod","type":"product_dist","factors":["g","p"]},
             {"name":"g","type":"gaussian_dist","mean":"mu","sigma":"s","x":"obs"},
             {"name":"p","type":"poisson_dist","mean":"lam","x":"obs"}
@@ -464,7 +471,7 @@ fn same_variate_three_factor_product_mixed_measures_errs() {
     // g1, and the later poisson differs — the any()-over-non-first path.
     assert_err_hs3(
         "mixed_measure_product_3factor",
-        r#"{"distributions":[
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[
             {"name":"prod","type":"product_dist","factors":["g1","g2","p"]},
             {"name":"g1","type":"gaussian_dist","mean":"m1","sigma":"s1","x":"obs"},
             {"name":"g2","type":"gaussian_dist","mean":"m2","sigma":"s2","x":"obs"},
@@ -486,7 +493,7 @@ fn same_variate_three_factor_product_mixed_measures_errs() {
 fn multi_axis_bincounts_is_unimplemented_prefix() {
     assert_err_hs3(
         "multi_axis_bincounts_prefix",
-        r#"{"distributions":[{"name":"b","type":"bincounts_extended_dist",
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"name":"b","type":"bincounts_extended_dist",
             "rate":"r","distribution":"inner",
             "axes":[{"nbins":2,"min":0.0,"max":1.0},{"nbins":2,"min":0.0,"max":1.0}]},
             {"name":"inner","type":"gaussian_dist","mean":"mu","sigma":"s","x":"x"}],
@@ -499,7 +506,7 @@ fn multi_axis_bincounts_is_unimplemented_prefix() {
 fn invalid_document_keeps_unsupported_prefix() {
     assert_err_hs3(
         "duplicate_name_prefix",
-        r#"{"distributions":[
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[
             {"name":"dup","type":"gaussian_dist","mean":"mu","sigma":"s","x":"x1"},
             {"name":"dup","type":"gaussian_dist","mean":"mu2","sigma":"s2","x":"x2"}],
             "parameter_points":[]}"#,
@@ -516,7 +523,7 @@ fn invalid_document_keeps_unsupported_prefix() {
 fn aux_distributions_errs() {
     assert_unimplemented_hs3(
         "aux_distributions",
-        r#"{"distributions":[{"name":"g","type":"gaussian_dist","mean":"mu","sigma":"s","x":"x"}],
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"name":"g","type":"gaussian_dist","mean":"mu","sigma":"s","x":"x"}],
             "data":[{"name":"d","type":"unbinned","entries":[[1.0]],
                      "axes":[{"name":"x","min":0.0,"max":5.0}]}],
             "likelihoods":[{"name":"L","distributions":["g"],"data":["d"],
@@ -530,7 +537,7 @@ fn aux_distributions_errs() {
 fn weighted_unbinned_data_errs() {
     assert_unimplemented_hs3(
         "weighted_data",
-        r#"{"distributions":[{"name":"g","type":"gaussian_dist","mean":"mu","sigma":"s","x":"x"}],
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"name":"g","type":"gaussian_dist","mean":"mu","sigma":"s","x":"x"}],
             "data":[{"name":"d","type":"unbinned","entries":[[1.0],[2.0]],
                      "weights":[0.5,0.5],"axes":[{"name":"x","min":0.0,"max":5.0}]}],
             "parameter_points":[]}"#,
@@ -542,7 +549,7 @@ fn weighted_unbinned_data_errs() {
 fn entries_uncertainties_errs() {
     assert_unimplemented_hs3(
         "entries_uncertainties",
-        r#"{"distributions":[{"name":"g","type":"gaussian_dist","mean":"mu","sigma":"s","x":"x"}],
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"name":"g","type":"gaussian_dist","mean":"mu","sigma":"s","x":"x"}],
             "data":[{"name":"d","type":"unbinned","entries":[[1.0]],
                      "entries_uncertainties":[[0.1]],
                      "axes":[{"name":"x","min":0.0,"max":5.0}]}],
@@ -555,7 +562,7 @@ fn entries_uncertainties_errs() {
 fn binned_uncertainty_block_errs() {
     assert_unimplemented_hs3(
         "binned_uncertainty",
-        r#"{"distributions":[{"name":"g","type":"gaussian_dist","mean":"mu","sigma":"s","x":"x"}],
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"name":"g","type":"gaussian_dist","mean":"mu","sigma":"s","x":"x"}],
             "data":[{"name":"d","type":"binned","contents":[3.0,4.0],
                      "uncertainty":{"type":"gaussian_uncertainty","sigma":[0.5,0.5]},
                      "axes":[{"name":"x","min":0.0,"max":2.0}]}],
@@ -571,7 +578,7 @@ fn binned_uncertainty_block_errs() {
 fn point_uncertainty_errs() {
     assert_unimplemented_hs3(
         "point_uncertainty",
-        r#"{"distributions":[{"name":"g","type":"gaussian_dist","mean":"mu","sigma":"s","x":"x"}],
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"name":"g","type":"gaussian_dist","mean":"mu","sigma":"s","x":"x"}],
             "data":[{"name":"d","type":"point","value":1.27,
                      "uncertainty":{"type":"gaussian_uncertainty","sigma":0.1}}],
             "likelihoods":[{"name":"L","distributions":["g"],"data":["d"]}],

@@ -62,13 +62,13 @@ impl Emitter<'_> {
     /// .., obs)`).
     pub(crate) fn per_cell_density(&self, args: &[NodeId]) -> Option<PerCellDensity> {
         if let [head, kernel, input, observed] = args
-            && matches!(self.m.node(*head), Node::Const(s) if self.resolve(*s) == "builtin_logdensityof")
+            && self.m.const_ref(*head) == Some(ConstRef::Builtin(BuiltinId::BuiltinLogdensityof))
         {
             let Node::Const(ctor) = self.m.node(*kernel) else {
                 return None;
             };
             let input = self.density_call(*input, "broadcast")?;
-            if !matches!(input.args.as_ref(), [head] if matches!(self.m.node(*head), Node::Const(s) if self.resolve(*s) == "record"))
+            if !matches!(input.args.as_ref(), [head] if self.m.const_ref(*head) == Some(ConstRef::Builtin(BuiltinId::Record)))
             {
                 return None;
             }
@@ -195,8 +195,18 @@ impl Emitter<'_> {
             && let [(name, probability)] = fields.as_slice()
             && name == "p"
         {
-            return Ok(self.reduce_bernoulli_design(*probability, observed));
+            return Ok(self.reduce_bernoulli_design(*probability, observed, false));
         }
+        if ctor == flatppl_core::LinkDensity::BernoulliLogit.tag()
+            && let [(name, eta)] = fields.as_slice()
+            && name == "eta"
+        {
+            return Ok(self.reduce_bernoulli_design(*eta, observed, true));
+        }
+        // A link density reduces as the law it scores.
+        let base = flatppl_core::LinkDensity::from_tag(&ctor)
+            .map_or(ctor.as_str(), |law| law.constructor())
+            .to_owned();
         let names: &[&str] = match ctor.as_str() {
             "Normal" => &["mu", "sigma"],
             "Gamma" => &["shape", "rate"],
@@ -205,6 +215,8 @@ impl Emitter<'_> {
             // the registry keys it. §09 gives it §08 Poisson's log density, continued.
             "Exponential" | "Poisson" | "ContinuedPoisson" => &["rate"],
             "Binomial" => &["n", "p"],
+            "%density_poisson_log" | "%density_continued_poisson_log" => &["eta"],
+            "%density_binomial_logit" => &["n", "eta"],
             _ => return Ok(None),
         };
         if fields.len() != names.len() {
@@ -256,7 +268,7 @@ impl Emitter<'_> {
             let Some(x) = real(x).filter(|x| x.is_finite()) else {
                 return Ok(None);
             };
-            match ctor.as_str() {
+            match base.as_str() {
                 "Gamma" if x <= 0.0 => return Ok(None),
                 "Beta" if !(0.0 < x && x < 1.0) => return Ok(None),
                 "Exponential" if x < 0.0 => return Ok(None),
@@ -274,7 +286,7 @@ impl Emitter<'_> {
             }
             if ctor == "Beta" {
                 other_sum.add((-x).ln_1p());
-            } else if matches!(ctor.as_str(), "Poisson" | "ContinuedPoisson") {
+            } else if matches!(base.as_str(), "Poisson" | "ContinuedPoisson") {
                 other_sum.add(libm::lgamma(x + 1.0));
             }
         }
@@ -410,7 +422,31 @@ impl Emitter<'_> {
                     self.select(&zero_rate, &outside, &score)
                 }
             }
-            "Binomial" => {
+            "%density_poisson_log" | "%density_continued_poisson_log" => {
+                let Some(factorials) = self.summary_scalar(other_sum.total() * repetitions) else {
+                    return Ok(None);
+                };
+                let eta = &params[0];
+                let rate = self.exp(eta);
+                let rate_sum = self.mul(&n, &rate);
+                // The log rate is eta: no log of an overflowed or vanished rate. A zero
+                // count total contributes nothing, also at eta = -inf.
+                let neg_rate_sum = self.neg(&rate_sum);
+                if sum == 0.0 {
+                    self.sub(&neg_rate_sum, &factorials)
+                } else {
+                    let counts_term = self.mul(&total, eta);
+                    let score = self.sub(&counts_term, &rate_sum);
+                    let score = self.sub(&score, &factorials);
+                    // At eta = +inf the log mass is -inf, the limit of -n*exp(eta).
+                    // Test eta, not the rate: an overflowed rate at finite eta keeps
+                    // the score live, so its exp has a nonzero cotangent.
+                    let inf = self.inf_like(eta);
+                    let infinite = self.compare("EQ", eta, &inf);
+                    self.select(&infinite, &neg_rate_sum, &score)
+                }
+            }
+            "Binomial" | "%density_binomial_logit" => {
                 let Some(trials) = self
                     .constants
                     .get(&params[0].ssa)
@@ -444,7 +480,12 @@ impl Emitter<'_> {
                 ) else {
                     return Ok(None);
                 };
-                if let Some(logit) = self.invlogit_operand(&params[1]) {
+                let logit = if ctor == flatppl_core::LinkDensity::BinomialLogit.tag() {
+                    Some(params[1].clone())
+                } else {
+                    self.invlogit_operand(&params[1])
+                };
+                if let Some(logit) = logit {
                     let term =
                         crate::registry::binomial_logit_score(self, &logit, &total, &failures);
                     self.add(&coefficients, &term)
@@ -468,8 +509,8 @@ impl Emitter<'_> {
             }
             _ => unreachable!(),
         };
-        let sets = flatppl_infer::distribution_param_sets(&ctor).unwrap_or_default();
-        let declared = flatppl_infer::distribution_param_names(&ctor).unwrap_or_default();
+        let sets = flatppl_infer::distribution_param_sets(&base).unwrap_or_default();
+        let declared = flatppl_infer::distribution_param_names(&base).unwrap_or_default();
         let checks = names
             .iter()
             .zip(&fields)

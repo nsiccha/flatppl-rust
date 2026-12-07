@@ -411,7 +411,7 @@ fn builtin(
     args: Vec<flatppl_core::NodeId>,
 ) -> flatppl_core::Node {
     flatppl_core::Node::Call(flatppl_core::Call {
-        head: flatppl_core::CallHead::Builtin(module.intern(head)),
+        head: flatppl_core::CallHead::bare(module, head),
         args: args.into_boxed_slice(),
         named: Box::new([]),
         inputs: None,

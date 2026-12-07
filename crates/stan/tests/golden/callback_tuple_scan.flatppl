@@ -1,0 +1,14 @@
+flatppl_compat = "0.1"
+x ~ Normal(0, 1)
+blocks(i) = [i - 0.5, i]
+times = cat([0.0], joinblocks(blocks.([1.0, 2.0])))
+growth(y, p) = p.rate .* y
+advance(f, y, h, p) = y .+ h .* f(y, p)
+step(state, next, args) = record(y = args[2](args[1], state.y, next - state.t, args[3]), t = next)
+solve(f, initial, ts, p) = scan(step, record(y = initial, t = ts[1]), ts, (f, advance, p)).y
+trajectory(initial) = rowstack(solve(growth, initial, times, record(rate = 2.0)))
+states = trajectory([x])
+y ~ Normal.(states[:, 1], 1)
+prior = lawof(record(x = x))
+L = likelihoodof(kernelof(y, x = x), [0.0, 0.0, 0.0, 0.0, 0.0])
+post = bayesupdate(L, prior)

@@ -2,6 +2,7 @@
 
 mod boundary;
 mod categorical_counts;
+mod companion_scan;
 mod concat;
 mod conjugacy;
 mod demand;
@@ -18,6 +19,7 @@ mod selectors;
 mod types;
 
 pub use categorical_counts::{SimplexRowCheck, plan_simplex_rows, plan_simplex_rows_with_rules};
+pub use companion_scan::{companion_scan_operands, companion_scan_step};
 pub use demand::{ScanOutputDemand, scan_output_demand, scan_output_demand_with_rules};
 use flatppl_core::{Module, Symbol};
 pub use matrix_projection::{

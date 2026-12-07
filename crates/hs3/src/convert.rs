@@ -7,18 +7,23 @@
 //! intentionally NOT imported: it is layered on top of the model rather than
 //! part of it. Such a block is silently passed over rather than rejected, since
 //! real HS3 files routinely bundle one alongside the model.
-use crate::builder::{Builder, check_binding_name};
 use crate::dist_spec;
 use crate::distribution::{
     RefMeasure, VariateName, emit_distribution, emit_product, field_node, needs_hepphys,
     product_factors, product_shared_variate, reference_measure, variate_name,
 };
+use crate::error::check_binding_name;
 use crate::error::{Error, Result};
 use crate::expr;
-use crate::model::{Datum, Distribution, Document, Function, HistFactory, Modifier};
+use crate::model::{Datum, Distribution, Document, Function};
 use crate::presets::{emit_domain, emit_parameter_point};
-use flatppl_core::{Module, NodeId};
+use flatppl_convert::Builder;
+use flatppl_core::{Module, NodeId, StdModule};
+use flatppl_pyhf::{HistFactory, Modifier};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[path = "legacy_calculus.rs"]
+mod calculus;
 
 pub fn document_to_module(doc: &Document) -> Result<Module> {
     reject_unsupported(doc)?;
@@ -548,7 +553,7 @@ fn declare_generic_expr_params(
     }
     // generic_function expressions, over their declared bound variable.
     for f in &doc.functions {
-        if f.kind == "generic_function"
+        if matches!(f.kind.as_str(), "generic_function" | "generic")
             && let Some(expr) = f.extra.get("expression").and_then(|v| v.as_str())
         {
             let obs_name = f
@@ -628,7 +633,7 @@ fn expr_uses_specfun(expr: &str) -> bool {
 fn doc_uses_specfun(doc: &Document) -> bool {
     // Scan generic_function expressions.
     for f in &doc.functions {
-        if f.kind == "generic_function"
+        if matches!(f.kind.as_str(), "generic_function" | "generic")
             && let Some(expr) = f.extra.get("expression").and_then(|v| v.as_str())
             && expr_uses_specfun(expr)
         {
@@ -650,18 +655,36 @@ fn doc_uses_specfun(doc: &Document) -> bool {
 }
 
 /// Step 1b: lower each `functions` block entry to a deterministic binding.
-fn emit_functions(m: &mut Module, doc: &Document) -> Result<BTreeMap<String, NodeId>> {
+#[derive(Default)]
+struct FunctionBindings {
+    parameters: BTreeMap<String, NodeId>,
+    calculus_axes: BTreeMap<String, String>,
+}
+
+fn emit_functions(m: &mut Module, doc: &Document) -> Result<FunctionBindings> {
     let observables = observable_names(doc);
-    let mut parameters = BTreeMap::new();
+    let mut bindings = FunctionBindings::default();
     let mut b = Builder::new(m);
     // Bind the special-functions standard module once if any expression uses erf/erfc.
-    if doc_uses_specfun(doc) {
-        crate::pyhf::bind_standard_module(&mut b, "specfun", "special-functions", "0.1");
+    if doc_uses_specfun(doc)
+        || doc.functions.iter().any(|f| {
+            f.kind == "integral"
+                || (f.kind == "derivative" && f.extra.contains_key("normalization"))
+        })
+    {
+        flatppl_pyhf::bind_standard_module(&mut b, "specfun", StdModule::SpecialFunctions);
     }
     for f in &doc.functions {
-        emit_function(&mut b, f, &observables, &mut parameters)?;
+        if matches!(f.kind.as_str(), "derivative" | "integral") {
+            let axes = calculus::emit(&mut b, doc, f, &observables, &mut bindings.parameters)?;
+            if let [axis] = axes.as_slice() {
+                bindings.calculus_axes.insert(f.name.clone(), axis.clone());
+            }
+        } else {
+            emit_function(&mut b, f, &observables, &mut bindings.parameters)?;
+        }
     }
-    Ok(parameters)
+    Ok(bindings)
 }
 
 /// The observable record a conditional distribution over `obs` is normalized
@@ -759,7 +782,7 @@ fn ordered_record_axes(
 fn function_observable<'a>(f: &'a Function, axis_set: &BTreeSet<&'a str>) -> Option<&'a str> {
     let in_axes = |name: &str| axis_set.get(name).copied();
     match f.kind.as_str() {
-        "generic_function" => {
+        "generic_function" | "generic" => {
             let expr = f.extra.get("expression").and_then(|v| v.as_str())?;
             let free = expr::free_identifiers(expr);
             let explicit = f
@@ -792,14 +815,41 @@ fn function_observable<'a>(f: &'a Function, axis_set: &BTreeSet<&'a str>) -> Opt
     }
 }
 
+/// A mixture coefficient weights each component after normalization on the
+/// observable range. A joint summand carries one such range per factor.
+fn mixture_components<'a>(
+    distributions: &BTreeMap<&'a str, &'a Distribution>,
+) -> BTreeSet<&'a str> {
+    let names = |d: &'a Distribution, field: &str| {
+        d.extra
+            .get(field)
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+    };
+    let mut pending: Vec<_> = distributions
+        .values()
+        .filter(|d| d.kind == "mixture_dist")
+        .flat_map(|d| names(d, "summands"))
+        .collect();
+    let mut components = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if components.insert(name)
+            && let Some(d) = distributions.get(name)
+            && d.kind == "product_dist"
+        {
+            pending.extend(names(d, "factors"));
+        }
+    }
+    components
+}
+
 /// Step 2: emit each non-histfactory distribution as a binding, wrapping with a
 /// `relabel` over its variate. Binds the `hepphys` standard module once up front
 /// if any distribution needs it and no histfactory channel path will bind it.
-fn emit_distributions(
-    m: &mut Module,
-    doc: &Document,
-    function_parameters: &BTreeMap<String, NodeId>,
-) -> Result<()> {
+fn emit_distributions(m: &mut Module, doc: &Document, functions: &FunctionBindings) -> Result<()> {
+    let function_parameters = &functions.parameters;
     let domains = domain_bounds(doc)?;
     let observables = observable_names(doc);
     // Conditional detection support. `axis_set` is every dataset observable axis;
@@ -820,7 +870,14 @@ fn emit_distributions(
     let funcs_axis: BTreeMap<&str, &str> = doc
         .functions
         .iter()
-        .filter_map(|f| function_observable(f, &axis_set).map(|ax| (f.name.as_str(), ax)))
+        .filter_map(|f| {
+            let axis = functions
+                .calculus_axes
+                .get(&f.name)
+                .map(String::as_str)
+                .or_else(|| function_observable(f, &axis_set))?;
+            Some((f.name.as_str(), axis))
+        })
         .collect();
     {
         let mut b = Builder::new(m);
@@ -835,12 +892,12 @@ fn emit_distributions(
             .iter()
             .any(|d| d.kind == "histfactory_dist");
         if needs_hp && !has_histfactory {
-            crate::pyhf::emit_standard_module(&mut b);
+            flatppl_pyhf::emit_standard_module(&mut b);
         }
         // Bind the polynomials standard module once if any distribution uses chebychev_dist.
         let needs_poly = doc.distributions.iter().any(|d| d.kind == "chebychev_dist");
         if needs_poly {
-            crate::pyhf::bind_standard_module(&mut b, "poly", "polynomials", "0.1");
+            flatppl_pyhf::bind_standard_module(&mut b, "poly", StdModule::Polynomials);
         }
         // Resolve each distribution's variate once, so product_dist can classify
         // its factors (shared variate → density product, else independent joint).
@@ -849,6 +906,7 @@ fn emit_distributions(
             .iter()
             .map(|d| (d.name.as_str(), d))
             .collect();
+        let mixture_parts = mixture_components(&dist_by_name);
         // Factors of a shared-variate product_dist are emitted as SCALAR measures
         // (no `relabel`): the pointwise density product is over the scalar
         // observable, and the §12 lowering scores it as `iid(prod, N)` over a bare
@@ -886,6 +944,70 @@ fn emit_distributions(
                     .iter()
                     .map(|f| dist_by_name.get(f.as_str()).and_then(|fd| variate_name(fd)))
                     .collect();
+                let context = crate::distribution::CondCtx {
+                    funcs: &funcs_axis,
+                    parameters: function_parameters,
+                };
+                let mut axes = BTreeSet::new();
+                let mut conditional = false;
+                let mut children = Vec::new();
+                for (n, variate) in factors.iter().zip(&factor_variates) {
+                    if let Some(VariateName::Single(x)) = variate
+                        && let Some(&child) = dist_by_name.get(n.as_str())
+                    {
+                        axes.insert(x.as_str());
+                        for v in child.extra.values().filter_map(|v| v.as_str()) {
+                            if let Some(&other) = funcs_axis.get(v)
+                                && other != x
+                            {
+                                axes.insert(other);
+                                conditional = true;
+                            }
+                        }
+                        children.push((child, x));
+                    }
+                }
+                if conditional {
+                    if children.len() != factors.len()
+                        || children
+                            .iter()
+                            .any(|(d, _)| reference_measure(&d.kind) != RefMeasure::Lebesgue)
+                    {
+                        return Err(Error::Unimplemented(format!(
+                            "{}: conditional product requires scalar continuous component PDFs",
+                            d.name
+                        )));
+                    }
+                    let record = ordered_record_axes(doc, &d.name, children[0].1, &axes, &domains);
+                    if axes
+                        .iter()
+                        .any(|n| !record.iter().any(|(axis, _)| axis == n))
+                    {
+                        return Err(Error::Unsupported(format!(
+                            "{}: conditional product needs a declared range for each observable",
+                            d.name
+                        )));
+                    }
+                    let terms = children
+                        .iter()
+                        .map(|(child, x)| {
+                            crate::distribution::conditional_log_density(
+                                &mut b,
+                                child,
+                                x,
+                                domains.get(x.as_str()).copied(),
+                                &context,
+                            )
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let body = terms
+                        .into_iter()
+                        .reduce(|a, v| b.call("add", &[a, v]))
+                        .expect("a conditional factor exists");
+                    let law = crate::distribution::normalized_record(&mut b, body, &record);
+                    b.bind_doc(&d.name,law,&["HS3 product_dist with shared observables → jointly normalized component densities"]);
+                    continue;
+                }
                 let shared = product_shared_variate(&factor_variates);
                 // A shared-observable product is a pointwise density product
                 // (§12), well-defined only when all factors share one reference
@@ -993,7 +1115,14 @@ fn emit_distributions(
                 funcs: &BTreeMap::new(),
                 parameters: function_parameters,
             };
-            let dist = emit_distribution(&mut b, d, domain, generic_obs.as_deref(), Some(&ctx))?;
+            let dist = match (d.kind.as_str(), own_obs.as_deref(), domain) {
+                ("normal_dist" | "gaussian_dist" | "exponential_dist", Some(x), Some(bounds))
+                    if mixture_parts.contains(d.name.as_str()) =>
+                {
+                    crate::distribution::emit_mixture_leaf(&mut b, d, bounds, x, &ctx)?
+                }
+                _ => emit_distribution(&mut b, d, domain, generic_obs.as_deref(), Some(&ctx))?,
+            };
             // A shared-variate product factor stays scalar (see above).
             let bound = if shared_product_factors.contains(d.name.as_str()) {
                 dist
@@ -1038,7 +1167,7 @@ fn emit_distributions(
 fn emit_histfactory_channels(m: &mut Module, doc: &Document) -> Result<()> {
     let mut b = Builder::new(m);
     let mut bound_hepphys = false;
-    let mut terms = crate::pyhf::Terms::default();
+    let mut terms = flatppl_pyhf::Terms::default();
 
     // Every channel's staterror layout first: a name shared across channels is
     // ONE parameter over the union of their bins, and it is declared while the
@@ -1056,7 +1185,7 @@ fn emit_histfactory_channels(m: &mut Module, doc: &Document) -> Result<()> {
             .filter(|mo| mo.kind == "staterror")
             .filter_map(|mo| mo.effective_param())
             .collect();
-        crate::pyhf::register_staterror_layout(&mut terms, &d.name, n_bins, &params);
+        flatppl_pyhf::register_staterror_layout(&mut terms, &d.name, n_bins, &params);
     }
 
     for d in &doc.distributions {
@@ -1070,7 +1199,7 @@ fn emit_histfactory_channels(m: &mut Module, doc: &Document) -> Result<()> {
         // through the likelihood that references it.
         let obs_vals = find_histfactory_observed(doc, &d.name)
             .ok_or_else(|| Error::NoObservation(d.name.clone()))?;
-        crate::pyhf::validate_observed_counts(&d.name, &obs_vals)?;
+        flatppl_pyhf::validate_observed_counts(&d.name, &obs_vals)?;
 
         // A `lumi` modifier needs a luminosity constraint (a Normal aux with a
         // sigma from the measurement's lumi-config). The native HS3 Document
@@ -1092,7 +1221,7 @@ fn emit_histfactory_channels(m: &mut Module, doc: &Document) -> Result<()> {
 
         // Bind hepphys once (the channel assembler emits hepphys.* calls).
         if !bound_hepphys {
-            crate::pyhf::emit_standard_module(&mut b);
+            flatppl_pyhf::emit_standard_module(&mut b);
             bound_hepphys = true;
         }
 
@@ -1100,6 +1229,7 @@ fn emit_histfactory_channels(m: &mut Module, doc: &Document) -> Result<()> {
         // `errors` into its staterror modifier's `data` so the shared assembler
         // (which reads staterror errors from `modifier.data`) sees them. HS3
         // carries errors on the sample, not the modifier.
+        let channel_constraint = channel_staterror_constraint(&hf, &d.name)?;
         let sample_mods: Vec<Vec<Modifier>> = hf
             .samples
             .iter()
@@ -1151,6 +1281,11 @@ fn emit_histfactory_channels(m: &mut Module, doc: &Document) -> Result<()> {
                             if let Some(a) = arr {
                                 mo.data = Some(serde_json::json!(a));
                             }
+                            // A type on the modifier wins over the channel's, as
+                            // in ROOT and in the HS3 standard.
+                            if mo.constraint.is_none() {
+                                mo.constraint = channel_constraint.map(str::to_string);
+                            }
                         }
                         mo
                     })
@@ -1167,18 +1302,42 @@ fn emit_histfactory_channels(m: &mut Module, doc: &Document) -> Result<()> {
 
         // Observed array node.
         let obs_elems: Vec<_> = obs_vals.iter().map(|v| b.lit_real(*v)).collect();
-        let observed = crate::pyhf::Observed {
+        let observed = flatppl_pyhf::Observed {
             node: b.array(&obs_elems),
             n_bins: obs_vals.len(),
         };
 
-        crate::pyhf::assemble_channel(&mut b, &d.name, &samples, observed, None, &mut terms)?;
+        flatppl_pyhf::assemble_channel(&mut b, &d.name, &samples, observed, None, &mut terms)?;
     }
     // Flat top-level `likelihood` over the histfactory channels (the
     // `histfactory_dist` internals can restructure; the generic-distribution HS3
     // path is separate and unaffected).
-    crate::pyhf::bind_likelihood(&mut b, &terms);
+    flatppl_pyhf::bind_likelihood(&mut b, &terms);
     Ok(())
+}
+
+/// The staterror constraint type a channel's `staterror` block gives its
+/// staterror modifiers, refusing the block's settings this importer does not
+/// lower.
+fn channel_staterror_constraint<'a>(hf: &'a HistFactory, channel: &str) -> Result<Option<&'a str>> {
+    let Some(block) = &hf.staterror else {
+        return Ok(None);
+    };
+    let refuse = |what: &str| {
+        Err(Error::Unimplemented(format!(
+            "channel `{channel}`: the channel-level staterror {what}"
+        )))
+    };
+    if block.rel_threshold.is_some_and(|t| t > 0.0) {
+        return refuse("`relThreshold`, which holds the gammas of low-error bins constant");
+    }
+    if block.constraints.is_some() {
+        return refuse("`constraints`, named constraint distributions for the gammas");
+    }
+    if block.implied_poisson_errors == Some(true) {
+        return refuse("`implied_poisson_errors`, Poisson errors for samples without `errors`");
+    }
+    Ok(block.constraint.as_deref())
 }
 
 /// Step 3: emit `domains` and `parameter_points` presets.
@@ -1270,7 +1429,7 @@ fn emit_function(
             observables,
             parameters,
         )?,
-        "generic_function" => {
+        "generic_function" | "generic" => {
             let expression = f
                 .extra
                 .get("expression")
@@ -1437,6 +1596,7 @@ fn fold_function(
 mod tests {
     use flatppl_syntax::{Syntax, print_with};
     const MINIMAL: &str = r#"{
+      "metadata":{"hs3_version":"0.2"},
       "distributions": [
         {"name": "mass", "type": "gaussian_dist",
          "mean": "mu_param", "sigma": "sigma_param", "x": "mass_obs"}
@@ -1485,6 +1645,7 @@ mod tests {
     // rejected — the native HS3 path has no lumi-config (sigma) to build the
     // constraint, so passing lumi:None would emit a silently weaker model.
     const NATIVE_LUMI_JSON: &str = r#"{
+      "metadata":{"hs3_version":"0.2"},
       "distributions": [
         {"name": "ch", "type": "histfactory_dist",
          "axes": [{"name": "obs", "nbins": 1, "min": 0.0, "max": 1.0}],
@@ -1515,6 +1676,7 @@ mod tests {
     // Two domains entries naming the same observable with different bounds are
     // contradictory and must be rejected (not last-wins).
     const CONFLICTING_DOMAIN_JSON: &str = r#"{
+      "metadata":{"hs3_version":"0.2"},
       "distributions": [
         {"name": "u", "type": "uniform_dist", "x": "x_obs"}
       ],
@@ -1537,6 +1699,7 @@ mod tests {
 
     // Identical bounds repeated across domains entries are fine (not a conflict).
     const AGREEING_DOMAIN_JSON: &str = r#"{
+      "metadata":{"hs3_version":"0.2"},
       "distributions": [
         {"name": "u", "type": "uniform_dist", "x": "x_obs"}
       ],
@@ -1559,6 +1722,7 @@ mod tests {
     // A generic_function whose expression references the observable variable must
     // be lowered as a lambda `obs_name -> <expr>`.
     const GENERIC_FN_LAMBDA_JSON: &str = r#"{
+      "metadata":{"hs3_version":"0.2"},
       "functions": [
         {"name": "weight_fn", "type": "generic_function",
          "expression": "x * alpha",
@@ -1590,6 +1754,7 @@ mod tests {
     // must be lowered as a scalar (deterministic), not a lambda.
     // Concrete rf103 case: `mean = sqrt(mean2)` where `mean2` is a parameter.
     const GENERIC_FN_SCALAR_JSON: &str = r#"{
+      "metadata":{"hs3_version":"0.2"},
       "functions": [
         {"name": "mean", "type": "generic_function",
          "expression": "sqrt(mean2)",

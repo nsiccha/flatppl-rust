@@ -1,12 +1,13 @@
 //! Exact fixed-design Gaussian regression in standardized prior coordinates.
 
 use super::{likelihood_factors, map, named_fields, op, operands, positive, real};
+use crate::conjugacy::split_kernel_constructor;
 use flatppl_core::calling::{project_field, reified_inputs, splat_fields};
 use flatppl_core::graph::{
     expect_builtin_call, fold_add, is_input_ref, resolve_ref, resolve_ref_one,
 };
 use flatppl_core::{Module, Node, NodeId, RefNs, Scalar, ScalarType, Symbol, Type};
-use flatppl_infer::constructors::{find_parameter, split_kernel_constructor};
+use flatppl_infer::constructors::find_parameter;
 
 use crate::{measure_stochastic_ancestors, references_latent};
 

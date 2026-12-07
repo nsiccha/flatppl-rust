@@ -83,6 +83,7 @@ pub fn emit_query(
     options: &EmitOptions,
     batch: Option<&BatchSpec>,
     rules: &RulePolicy,
+    chart_density: bool,
 ) -> Result<Export, EmitError> {
     let dtype = options.dtype;
     flatppl_determinizer::is_flatpdl_with_options(&module, &options.lowering_options()).map_err(
@@ -221,11 +222,40 @@ pub fn emit_query(
     let result_nodes = results.iter().map(|leaf| leaf.node).collect::<Vec<_>>();
     let tensorize = emitter.can_tensorize_call(&result_nodes)
         && arguments.iter().all(|leaf| !matches!(leaf.ty, MlirTy::Key));
+    let lower =
+        |emitter: &mut Emitter<'_>, node, values: &HashMap<InputPath, Value>, paths: &mut _| {
+            if !chart_density {
+                return emitter.lower_node(node);
+            }
+            emitter.lower_chart_density(node, |e, valid| {
+                // Select a finite free point before differentiating the chart.
+                // Prepared summaries keep their original values.
+                let mut safe_inputs = values.clone();
+                let zero = e.scalar(0.0);
+                for leaf in &arguments {
+                    let path = input_path(&module, leaf.node, &roots, paths).unwrap();
+                    if module.resolve(path.0) == declared[0].0 {
+                        let value = safe_inputs.get_mut(&path).unwrap();
+                        *value = e.select(valid, value, &zero);
+                    }
+                }
+                bind_inputs(e, &module, &roots, paths, &safe_inputs, &declared, &inputs);
+            })
+        };
+    // A chart density binds its score's inputs to a finite point; the coupled
+    // pass of an ODE output starts again from the declared arguments.
+    let mut pass = 0;
     let returned = emitter.lower_outputs_with_ode_sensitivities(&result_nodes, |emitter| {
+        if chart_density && pass > 0 {
+            bind_inputs(
+                emitter, &module, &roots, &mut paths, &values, &declared, &inputs,
+            );
+        }
+        pass += 1;
         results
             .iter()
             .map(|leaf| {
-                let value = emitter.lower_node(leaf.node)?;
+                let value = lower(emitter, leaf.node, &values, &mut paths)?;
                 if value.ty != leaf.ty || value.elem != leaf.elem {
                     return Err(EmitError::at(
                         leaf.node,
@@ -269,8 +299,16 @@ pub fn emit_query(
             bind_inputs(
                 &mut e, &module, &roots, &mut paths, &bound, &declared, &inputs,
             );
+            let mut pass = 0;
             e.lower_outputs_with_ode_sensitivities(&result_nodes, |e| {
-                results.iter().map(|leaf| e.lower_node(leaf.node)).collect()
+                if chart_density && pass > 0 {
+                    bind_inputs(e, &module, &roots, &mut paths, &bound, &declared, &inputs);
+                }
+                pass += 1;
+                results
+                    .iter()
+                    .map(|leaf| lower(e, leaf.node, &bound, &mut paths))
+                    .collect()
             })
             .and_then(|values| {
                 values
@@ -332,8 +370,9 @@ pub(crate) fn emit_prepared(
     options: &EmitOptions,
     batch: Option<&BatchSpec>,
     rules: &RulePolicy,
+    chart_density: bool,
 ) -> Result<Export, EmitError> {
-    let preparation = emit_query(prepared.preparation, None, options, None, rules)?;
+    let preparation = emit_query(prepared.preparation, None, options, None, rules, false)?;
     let outputs = match &preparation.output {
         Schema::Tuple { items } => items.as_slice(),
         single => std::slice::from_ref(single),
@@ -342,7 +381,14 @@ pub(crate) fn emit_prepared(
     if !preparation.inputs.is_empty() || outputs.len() != summaries.len() {
         return Err(EmitError::whole("invalid fixed-data preparation signature"));
     }
-    let mut score = emit_query(prepared.score, Some(source), options, batch, rules)?;
+    let mut score = emit_query(
+        prepared.score,
+        Some(source),
+        options,
+        batch,
+        rules,
+        chart_density,
+    )?;
     let declared = score
         .inputs
         .len()
@@ -669,7 +715,7 @@ fn project(
         Selector::Field(name) => Scalar::Str(name.into()),
         Selector::Index(index) => Scalar::Int(index as i64 + 1),
     }));
-    let get = module.intern("get");
+    let get = flatppl_core::BuiltinId::Get;
     let child = module.alloc(Node::Call(Call {
         head: CallHead::Builtin(get),
         args: Box::new([node, selector]),

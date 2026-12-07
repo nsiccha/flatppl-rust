@@ -34,11 +34,17 @@ use flatppl_core::{
 use crate::Dtype;
 use crate::mlir::{ElemKind, Lowered, MlirTy, Value};
 use crate::refuse::EmitError;
+use flatppl_core::member::members::{
+    ExtLinearAlgebra as La, PyhfHelpers, SpecialFunctions as Sf, Splines,
+};
+use flatppl_core::{BuiltinId, ConstRef, DistId, MemberId};
 
 #[path = "affine_scan.rs"]
 mod affine_scan;
 #[path = "batching.rs"]
 mod batching;
+#[path = "companion_scan.rs"]
+mod companion_scan;
 #[path = "constants.rs"]
 mod constants;
 #[path = "enzyme.rs"]
@@ -197,6 +203,8 @@ pub struct Emitter<'m> {
     m: &'m Module,
     dtype: Dtype,
     restrict_enzyme_compatible: bool,
+    /// See [`crate::EmitOptions::source_derivative`].
+    source_derivative: bool,
     check_parameters: bool,
     pub(crate) sufficient_statistics: bool,
     /// A tentative fixed-design reduction can materialize small integer histories.
@@ -304,6 +312,7 @@ impl<'m> Emitter<'m> {
             m,
             dtype,
             restrict_enzyme_compatible: crate::EmitOptions::default().restrict_enzyme_compatible,
+            source_derivative: false,
             check_parameters: true,
             sufficient_statistics: true,
             fold_design_scans: false,
@@ -363,6 +372,7 @@ impl<'m> Emitter<'m> {
     ) -> Self {
         let mut emitter = Self::new(m, opts.dtype);
         emitter.restrict_enzyme_compatible = opts.restrict_enzyme_compatible;
+        emitter.source_derivative = opts.source_derivative;
         emitter.check_parameters = opts.check_parameters;
         emitter.sufficient_statistics = opts.sufficient_statistics;
         emitter.integration = opts.integration;
@@ -401,6 +411,7 @@ impl<'m> Emitter<'m> {
     pub(super) fn scratch_emitter(&self) -> Self {
         let mut emitter = Self::new(self.m, self.dtype);
         emitter.restrict_enzyme_compatible = self.restrict_enzyme_compatible;
+        emitter.source_derivative = self.source_derivative;
         emitter.check_parameters = self.check_parameters;
         emitter.sufficient_statistics = self.sufficient_statistics;
         emitter.integration = self.integration;
@@ -421,6 +432,12 @@ impl<'m> Emitter<'m> {
 
     pub(crate) fn restrict_enzyme_compatible(&self) -> bool {
         self.restrict_enzyme_compatible
+    }
+
+    /// Whether a refusal that exists only because Enzyme cannot differentiate a
+    /// lowering applies: never to a source derivative, which no Enzyme pass sees.
+    pub(crate) fn refuse_for_enzyme(&self) -> bool {
+        self.restrict_enzyme_compatible && !self.source_derivative
     }
 
     pub(crate) fn require_static_shape(&self, id: NodeId, ty: &MlirTy) -> Result<(), EmitError> {
@@ -1084,23 +1101,98 @@ impl<'m> Emitter<'m> {
         self.log(&ratio)
     }
 
-    /// `probit(p) = Φ⁻¹(p) = √2 · erf_inv(2p − 1)` (spec §07's standard-normal
-    /// quantile). The identity is exact, and carries §07's endpoints through:
-    /// `erf_inv(∓1) = ∓inf` gives `-inf` at `p = 0` and `inf` at `p = 1`
-    /// (both confirmed by execution).
+    /// `probit(p) = Φ⁻¹(p)` (spec §07's standard-normal quantile), as the rational
+    /// approximation of the Cephes `ndtri`:
     ///
-    /// √2 goes in at full `f64` precision, unlike [`Emitter::
-    /// uniform_to_normal`]'s pinned 8-digit sampling literal, so an f64
-    /// module is not silently held to f32 accuracy. See [`Emitter::erf_inv`]
-    /// for the gradient limitation this inherits.
-    pub(crate) fn probit(&mut self, a: &Value) -> Value {
-        let two = self.constant_like(2.0, a);
-        let one = self.constant_like(1.0, a);
-        let scaled = self.mul(a, &two);
-        let centred = self.sub(&scaled, &one);
-        let e = self.erf_inv(&centred);
-        let sqrt2 = self.constant_like(std::f64::consts::SQRT_2, a);
-        self.mul(&e, &sqrt2)
+    /// - for `exp(-2) < p ≤ 1 − exp(-2)`, with `w = p − ½`:
+    ///   `Φ⁻¹(p) = √(2π) · (w + w³ R(w²)/S(w²))`;
+    /// - in either tail, with `y = min(p, 1 − p)` and `z = √(−2 ln y)`:
+    ///   `Φ⁻¹(p) = ±(z − ln z / z − P(1/z) / (z Q(1/z)))`, one rational pair for
+    ///   `z < 8` and one beyond.
+    ///
+    /// The tail never forms `2p − 1`, so `p = 1e-20` keeps its full precision
+    /// (`√2 · erf_inv(2p − 1)` gave `-inf` there). `p = 0` and `p = 1` give
+    /// `∓inf`, and `p` outside `[0, 1]` or NaN gives NaN. Every step is an
+    /// elementary operation, so the lowering has a derivative under any
+    /// transform.
+    #[allow(clippy::excessive_precision)] // the digits as published
+    pub(crate) fn probit(&mut self, p: &Value) -> Value {
+        let p = &self.convert(p, ElemKind::Real);
+        let expm2 = 0.135_335_283_236_612_69; // exp(-2)
+        let low = self.constant_like(expm2, p);
+        let high = self.constant_like(1.0 - expm2, p);
+        let one = self.constant_like(1.0, p);
+        let half = self.constant_like(0.5, p);
+        let zero = self.constant_like(0.0, p);
+        let in_low = self.compare("LE", p, &low);
+        let in_high = self.compare("GT", p, &high);
+        let tail = self.or(&in_low, &in_high);
+
+        // Centre: each lane reads w at the centre or at 0.
+        let w_all = self.sub(p, &half);
+        let w = self.select(&tail, &zero, &w_all);
+        let w2 = self.mul(&w, &w);
+        let r = self.polynomial(&w2, &NDTRI_P0, false);
+        let s = self.polynomial(&w2, &NDTRI_Q0, true);
+        let ratio = self.div(&r, &s);
+        let cubic = self.mul(&w2, &ratio);
+        let correction = self.mul(&w, &cubic);
+        let centre = self.add(&w, &correction);
+        let s2pi = self.constant_like(2.506_628_274_631_000_502_42, p);
+        let centre = self.mul(&centre, &s2pi);
+
+        // Tails: each lane reads y in the tail or at ½.
+        let upper = self.sub(&one, p);
+        let y_all = self.select(&in_high, &upper, p);
+        let y = self.select(&tail, &y_all, &half);
+        let log_y = self.log(&y);
+        let minus_two = self.constant_like(-2.0, p);
+        let z2 = self.mul(&minus_two, &log_y);
+        let z = self.sqrt(&z2);
+        let log_z = self.log(&z);
+        let lead = self.div(&log_z, &z);
+        let x0 = self.sub(&z, &lead);
+        let inv = self.div(&one, &z);
+        let near = self.polynomial(&inv, &NDTRI_P1, false);
+        let near_q = self.polynomial(&inv, &NDTRI_Q1, true);
+        let near = self.div(&near, &near_q);
+        let far = self.polynomial(&inv, &NDTRI_P2, false);
+        let far_q = self.polynomial(&inv, &NDTRI_Q2, true);
+        let far = self.div(&far, &far_q);
+        let eight = self.constant_like(8.0, p);
+        let is_near = self.compare("LT", &z, &eight);
+        let rational = self.select(&is_near, &near, &far);
+        let x1 = self.mul(&inv, &rational);
+        let magnitude = self.sub(&x0, &x1);
+        let negative = self.neg(&magnitude);
+        let tail_value = self.select(&in_high, &magnitude, &negative);
+
+        let value = self.select(&tail, &tail_value, &centre);
+        // The endpoints are exact: ln 0 would give inf − inf in the tail.
+        let at_zero = self.compare("EQ", p, &zero);
+        let at_one = self.compare("EQ", p, &one);
+        let minus_inf = self.constant_like(f64::NEG_INFINITY, p);
+        let plus_inf = self.constant_like(f64::INFINITY, p);
+        let value = self.select(&at_zero, &minus_inf, &value);
+        self.select(&at_one, &plus_inf, &value)
+    }
+
+    /// `Σ cᵢ xⁿ⁻ⁱ` for `coeffs = [c₀, …, cₙ₋₁]` (highest power first), with a leading
+    /// `xⁿ` term when `monic`: the Cephes `polevl` and `p1evl` forms.
+    fn polynomial(&mut self, x: &Value, coeffs: &[f64], monic: bool) -> Value {
+        let mut coeffs = coeffs.iter();
+        let mut acc = if monic {
+            let c = self.constant_like(*coeffs.next().expect("a non-empty table"), x);
+            self.add(x, &c)
+        } else {
+            self.constant_like(*coeffs.next().expect("a non-empty table"), x)
+        };
+        for &c in coeffs {
+            let scaled = self.mul(&acc, x);
+            let c = self.constant_like(c, x);
+            acc = self.add(&scaled, &c);
+        }
+        acc
     }
 
     /// `invprobit(x) = Φ(x) = ½·erfc(-x / √2)` (spec §07's standard-normal
@@ -1119,6 +1211,78 @@ impl<'m> Emitter<'m> {
     /// `stablehlo.exponential_minus_one`.
     pub(crate) fn expm1(&mut self, a: &Value) -> Value {
         self.unary_real("stablehlo.exponential_minus_one", a)
+    }
+
+    /// `log1mexp(x) = ln(1 − eˣ)` (spec §07, domain `interval(-inf, 0)`). Above
+    /// −ln 2, `log(−expm1(x))` keeps the accuracy of `1 − eˣ` near 0; at or below
+    /// it, `log1p(−eˣ)` does. Each branch reads `x` held at an interior point of
+    /// its own range (−½ and −1), so the branch a target may also evaluate stays
+    /// finite. The held point is not the cut: `select(x > c, x, c)` folds to
+    /// `max(x, c)`, whose derivative at the tie x = c is not the branch's.
+    /// `log1mexp(0) = −inf`; above 0 the value is nan, outside the domain.
+    pub(crate) fn log1mexp(&mut self, a: &Value) -> Value {
+        let a = self.convert(a, ElemKind::Real);
+        let cut = self.constant_like(-std::f64::consts::LN_2, &a);
+        let near = self.compare("GT", &a, &cut);
+        let near_hold = self.constant_like(-0.5, &a);
+        let far_hold = self.constant_like(-1.0, &a);
+        let near_x = self.select(&near, &a, &near_hold);
+        let far_x = self.select(&near, &far_hold, &a);
+        let small = self.expm1(&near_x);
+        let small = self.neg(&small);
+        let near_v = self.log(&small);
+        let large = self.exp(&far_x);
+        let large = self.neg(&large);
+        let far_v = self.log1p(&large);
+        self.select(&near, &near_v, &far_v)
+    }
+
+    /// `softplus(x) = ln(1 + eˣ)` (spec §07). Positive `x` reads
+    /// `x + log1p(e⁻ˣ)`, the rest `log1p(eˣ)`, so no lane exponentiates a large
+    /// positive number. Each branch reads `x` held at an interior point of its
+    /// range (1 and −1), not at the cut 0, so the derivative at 0 is ½.
+    pub(crate) fn softplus(&mut self, a: &Value) -> Value {
+        let a = self.convert(a, ElemKind::Real);
+        let zero = self.constant_like(0.0, &a);
+        let positive = self.compare("GT", &a, &zero);
+        let high_hold = self.constant_like(1.0, &a);
+        let low_hold = self.constant_like(-1.0, &a);
+        let high = self.select(&positive, &a, &high_hold);
+        let low = self.select(&positive, &low_hold, &a);
+        let decay = self.neg(&high);
+        let decay = self.exp(&decay);
+        let high_v = self.log1p(&decay);
+        let high_v = self.add(&high, &high_v);
+        let growth = self.exp(&low);
+        let low_v = self.log1p(&growth);
+        self.select(&positive, &high_v, &low_v)
+    }
+
+    /// `logaddexp(a, b) = ln(eᵃ + eᵇ)` (spec §07): the larger argument plus
+    /// `log1p(e^{smaller − larger})`, which never overflows. Ordering by `a ≥ b`
+    /// rather than by `max` gives each argument a derivative of ½ at a tie. Two
+    /// equal infinite arguments give that infinity; their difference would be nan,
+    /// so both read 0 in the other branch.
+    pub(crate) fn logaddexp(&mut self, a: &Value, b: &Value) -> Value {
+        let (a, b) = self.broadcast_pair(a, b);
+        let a = self.convert(&a, ElemKind::Real);
+        let b = self.convert(&b, ElemKind::Real);
+        let inf = self.constant_like(f64::INFINITY, &a);
+        let zero = self.constant_like(0.0, &a);
+        let same = self.compare("EQ", &a, &b);
+        let magnitude = self.abs(&a);
+        let infinite = self.compare("EQ", &magnitude, &inf);
+        let both_infinite = self.and(&same, &infinite);
+        let a_first = self.compare("GE", &a, &b);
+        let high = self.select(&a_first, &a, &b);
+        let low = self.select(&a_first, &b, &a);
+        let high_safe = self.select(&both_infinite, &zero, &high);
+        let low_safe = self.select(&both_infinite, &zero, &low);
+        let gap = self.sub(&low_safe, &high_safe);
+        let gap = self.exp(&gap);
+        let tail = self.log1p(&gap);
+        let finite_v = self.add(&high_safe, &tail);
+        self.select(&both_infinite, &a, &finite_v)
     }
 
     /// `tan(x) = sin(x) / cos(x)` (spec §07) — the composition
@@ -3161,6 +3325,36 @@ impl<'m> Emitter<'m> {
         self.dot_contract(a, b, 0, 0, MlirTy::Scalar)
     }
 
+    /// Valid cross-correlation of two unbatched real vectors. The batch and
+    /// feature axes are singletons in the StableHLO convolution.
+    pub(crate) fn valid_correlation(
+        &mut self,
+        signal: &Value,
+        kernel: &Value,
+        n: u64,
+        k: u64,
+    ) -> Value {
+        let shape = |width| MlirTy::Ranked(vec![Some(1), Some(1), Some(width)]);
+        let width = n - k + 1;
+        let signal = self.reshape(signal, shape(n));
+        let kernel = self.reshape(kernel, shape(k));
+        let ty = shape(width);
+        let ssa = self.pure(format!(
+            "stablehlo.convolution({}, {}) dim_numbers = [b, f, 0]x[o, i, 0]->[b, f, 0], \
+             window = {{stride = [1], pad = [[0, 0]], lhs_dilate = [1], rhs_dilate = [1], reverse = [false]}} \
+             {{batch_group_count = 1 : i64, feature_group_count = 1 : i64, \
+             precision_config = [#stablehlo<precision HIGHEST>, #stablehlo<precision HIGHEST>]}} : ({}, {}) -> {}",
+            signal.ssa, kernel.ssa, signal.ty.render(self.dtype, ElemKind::Real),
+            kernel.ty.render(self.dtype, ElemKind::Real), ty.render(self.dtype, ElemKind::Real),
+        ));
+        let output = Value {
+            ssa,
+            ty,
+            elem: ElemKind::Real,
+        };
+        self.reshape(&output, MlirTy::Ranked(vec![Some(width)]))
+    }
+
     /// Row-vector–matrix product: a TRANSPOSED vector against a matrix,
     /// `row[k] · [k, n] → row[n]`, contracting the lhs's only axis against the
     /// matrix's LEADING one. `result[j] = Σ_k a[k] · b[k, j]`.
@@ -3719,9 +3913,7 @@ impl<'m> Emitter<'m> {
     /// `stablehlo.atan2(a, 1)` — `atan2(y, x)` is `atan(y/x)` in the correct
     /// quadrant, so `atan2(a, 1) = atan(a)`. Preferred over a unary `chlo.atan`
     /// because `stablehlo.atan2` is a core StableHLO op (guaranteed parse +
-    /// Enzyme-differentiable). The Cauchy CDF's core (spec §07
-    /// `builtin_touniform`, see [`crate::registry::cauchy_cdf`]); `atan(±inf) =
-    /// ±π/2` gives the correct `F(±inf) = {1, 0}` limits.
+    /// Enzyme-differentiable). `atan(±inf) = ±π/2`.
     pub(crate) fn atan(&mut self, a: &Value) -> Value {
         let one = self.constant_like(1.0, a);
         self.binary("stablehlo.atan2", a, &one)
@@ -4813,6 +5005,13 @@ impl<'m> Emitter<'m> {
         }
     }
 
+    /// Read the source expression only when neither it nor its reference already
+    /// has a value, including a promoted input or a mapped callback argument.
+    pub(crate) fn unbound_node(&self, id: NodeId) -> Option<&'m Node> {
+        let rhs = self.resolve_ref_one(id);
+        (!self.memo.contains_key(&id) && !self.memo.contains_key(&rhs)).then(|| self.m.node(rhs))
+    }
+
     /// The key [`Emitter::bind_column`] and [`Emitter::column_arg`] share: the
     /// end of `id`'s ref chain. A promoted input keeps its references, so an
     /// aliased one (`inputs = (D)`, `D = data`) still reads through `D`.
@@ -4862,9 +5061,25 @@ impl<'m> Emitter<'m> {
         self.m.node(id)
     }
 
+    /// What the bare value name at `id` denotes (see [`Module::const_ref`]).
+    pub(crate) fn const_ref(&self, id: NodeId) -> Option<flatppl_core::ConstRef> {
+        self.m.const_ref(id)
+    }
+
+    /// The compiled-in standard-module member a callee names (see
+    /// [`flatppl_core::graph::callee_member`]).
+    pub(crate) fn member(&self, callee: NodeId) -> Option<MemberId> {
+        flatppl_core::graph::callee_member(self.m, callee)
+    }
+
+    /// The spelling of a bare call head. `None` for a user call.
+    pub(crate) fn head_name(&self, head: CallHead) -> Option<&str> {
+        head.bare_name(self.m)
+    }
+
     /// Resolve an interned name. A narrow accessor mirroring [`Emitter::node`].
-    pub(crate) fn resolve(&self, sym: Symbol) -> &str {
-        self.m.resolve(sym)
+    pub(crate) fn resolve(&self, name: impl flatppl_core::Spelled) -> &str {
+        self.m.resolve(name)
     }
 
     /// A node's inferred FlatPDL `Type`. A narrow accessor mirroring
@@ -4949,6 +5164,41 @@ impl<'m> Emitter<'m> {
         };
         self.memo.insert(id, value.clone());
         Ok(value)
+    }
+
+    /// Evaluate a transformed density at safe coordinates and retain its
+    /// runtime diagnostics only where the physical chart image is valid.
+    pub fn lower_chart_density(
+        &mut self,
+        id: NodeId,
+        bind_score_inputs: impl FnOnce(&mut Self, &Value),
+    ) -> Result<Value, EmitError> {
+        let id = self.resolve_ref_one(id);
+        let Some(call) = flatppl_core::graph::expect_call(self.m, id, BuiltinId::Ifelse) else {
+            return self.lower_node(id);
+        };
+        let &[predicate, score, outside] = call.args.as_ref() else {
+            return self.lower_node(id);
+        };
+        // The score must not reuse an overflowing chart operation from the
+        // predicate. Its reverse pass uses the re-bound, finite coordinates.
+        let outer = self.memo.clone();
+        let valid = self.lower_node(predicate)?;
+        let rejected = self.lower_node(outside)?;
+        let clear = self.int_value_const(0);
+        let prior = self.runtime_status.take();
+        self.memo = outer;
+        bind_score_inputs(self, &valid);
+        let value = self.lower_node(score)?;
+        let status = self
+            .runtime_status
+            .take()
+            .map(|s| self.select(&valid, &s, &clear));
+        self.runtime_status = match (prior, status) {
+            (Some(a), Some(b)) => Some(self.merge_runtime_status(&a, &b)),
+            (a, b) => a.or(b),
+        };
+        Ok(self.select(&valid, &value, &rejected))
     }
 
     /// Lower a guarded compact likelihood without evaluating its inactive arm.
@@ -5056,6 +5306,9 @@ impl<'m> Emitter<'m> {
         id: NodeId,
         args: &[NodeId],
     ) -> Result<Value, EmitError> {
+        if let Some(value) = self.lower_companion_history(args) {
+            return value;
+        }
         if let Some(value) = self.lower_scan_history_map(id, args) {
             return value;
         }
@@ -5171,9 +5424,16 @@ impl<'m> Emitter<'m> {
         if matches!(fname.as_str(), "get" | "get0") && rest.len() >= 2 {
             // Index each collection cell, including a vector held in a singleton
             // wrapper. `all` and `only` are multi-axis selector markers.
-            let operands: Vec<_> = rest.iter().copied().filter(|&node| {
-                !matches!(self.m.node(node), Node::Const(s) if matches!(self.m.resolve(*s), "all" | "only"))
-            }).collect();
+            let operands: Vec<_> = rest
+                .iter()
+                .copied()
+                .filter(|&node| {
+                    !matches!(
+                        self.m.const_ref(node),
+                        Some(ConstRef::Builtin(BuiltinId::All | BuiltinId::Only))
+                    )
+                })
+                .collect();
             self.lower_broadcast_cells(id, &operands, |e, _| {
                 crate::ops::lower_builtin(e, id, &fname, rest)
             })
@@ -5445,8 +5705,8 @@ impl<'m> Emitter<'m> {
             Node::Axis(_) => Err(EmitError::at(id, "axis label has no tensor form")),
             Node::Packed(p) => crate::ops::lower_packed(self, id, p),
             Node::Call(call) => match call.head {
-                CallHead::Builtin(sym) => {
-                    let name = m.resolve(sym).to_string();
+                head @ (CallHead::Builtin(_) | CallHead::Member(_) | CallHead::Unresolved(_)) => {
+                    let name = head.bare_name(m).unwrap_or_default().to_string();
                     // The registry gate: `builtin_logdensityof`/`builtin_sample`
                     // dispatch to the distribution registry (`crate::registry`),
                     // never to `ops::lower_builtin`'s deterministic
@@ -5586,10 +5846,9 @@ impl<'m> Emitter<'m> {
                         .unwrap_or_else(|| {
                             Err(EmitError::at(
                                 id,
-                                match flatppl_determinizer::standard_function(self.m, callee) {
-                                    Some((module, member)) => {
-                                        format!("{module}.{member} has no StableHLO lowering")
-                                    }
+                                match flatppl_core::graph::standard_member_spelling(self.m, callee)
+                                {
+                                    Some(member) => format!("{member} has no StableHLO lowering"),
                                     None => {
                                         "user-callable application has no lowering (expected to \
                                      be inlined by determinize)"
@@ -5871,6 +6130,76 @@ fn wide_integer(id: NodeId, i: i64) -> EmitError {
         ),
     )
 }
+
+// Rational coefficients of the standard-normal quantile, highest power first (the
+// `Q` tables omit their leading 1). Source: the Cephes Math Library `ndtri`
+// (S. L. Moshier, 1984–1989), as distributed in SciPy under BSD-3-Clause and in
+// JAX under Apache-2.0.
+#[allow(clippy::excessive_precision)] // the digits as published
+const NDTRI_P0: [f64; 5] = [
+    -5.996_335_010_141_078_952_67e1,
+    9.800_107_541_859_996_615_36e1,
+    -5.667_628_574_690_702_934_39e1,
+    1.393_126_093_872_796_795_03e1,
+    -1.239_165_838_673_812_580_16e0,
+];
+#[allow(clippy::excessive_precision)] // the digits as published
+const NDTRI_Q0: [f64; 8] = [
+    1.954_488_583_381_417_598_34e0,
+    4.676_279_128_988_815_384_53e0,
+    8.636_024_213_908_905_905_75e1,
+    -2.254_626_878_541_193_705_27e2,
+    2.002_602_123_800_606_603_59e2,
+    -8.203_722_561_683_333_399_12e1,
+    1.590_562_251_262_116_955_15e1,
+    -1.183_316_211_213_300_031_42e0,
+];
+#[allow(clippy::excessive_precision)] // the digits as published
+const NDTRI_P1: [f64; 9] = [
+    4.055_448_923_059_624_199_23e0,
+    3.152_510_945_998_938_661_54e1,
+    5.716_281_922_464_212_881_62e1,
+    4.408_050_738_932_008_347_00e1,
+    1.468_495_619_288_580_240_14e1,
+    2.186_633_068_507_902_675_39e0,
+    -1.402_560_791_713_544_958_75e-1,
+    -3.504_246_268_278_482_034_18e-2,
+    -8.574_567_851_546_854_136_11e-4,
+];
+#[allow(clippy::excessive_precision)] // the digits as published
+const NDTRI_Q1: [f64; 8] = [
+    1.577_998_832_564_667_497_31e1,
+    4.539_076_351_288_792_105_84e1,
+    4.131_720_382_546_720_304_40e1,
+    1.504_253_856_929_075_034_08e1,
+    2.504_649_462_083_094_159_79e0,
+    -1.421_829_228_547_877_885_74e-1,
+    -3.808_064_076_915_782_771_94e-2,
+    -9.332_594_808_954_574_273_72e-4,
+];
+#[allow(clippy::excessive_precision)] // the digits as published
+const NDTRI_P2: [f64; 9] = [
+    3.237_748_917_769_460_359_70e0,
+    6.915_228_890_689_842_116_95e0,
+    3.938_810_252_924_744_434_15e0,
+    1.333_034_608_158_075_423_89e0,
+    2.014_853_895_491_790_815_38e-1,
+    1.237_166_348_178_200_213_58e-2,
+    3.015_815_535_082_354_160_07e-4,
+    2.658_069_746_867_375_508_32e-6,
+    6.239_745_391_849_832_937_30e-9,
+];
+#[allow(clippy::excessive_precision)] // the digits as published
+const NDTRI_Q2: [f64; 8] = [
+    6.024_270_393_647_420_142_55e0,
+    3.679_835_638_561_608_594_03e0,
+    1.377_020_994_890_813_302_71e0,
+    2.162_369_935_944_966_358_90e-1,
+    1.342_040_060_885_431_890_37e-2,
+    3.280_144_646_821_277_391_04e-4,
+    2.892_478_647_453_806_839_36e-6,
+    6.790_194_080_099_812_744_25e-9,
+];
 
 #[cfg(test)]
 mod tests {

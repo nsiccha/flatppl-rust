@@ -9,9 +9,11 @@
 //! rewrites the shared binding, so a later check could not tell a draw from the
 //! point another output scored it at.
 
+use crate::density::builtin_op;
+use flatppl_core::BuiltinId;
 use std::collections::HashSet;
 
-use crate::density::{builtin_name, draw_argument, refuse};
+use crate::density::{draw_argument, refuse};
 use crate::refuse::RefuseError;
 use flatppl_core::{BindingId, Module, Node, NodeId, Ref, RefNs, Symbol, Type};
 
@@ -89,9 +91,16 @@ pub(crate) fn refuse_free_draws(m: &Module, roots: Option<&[Symbol]>) -> Result<
                     }
                 }
                 Node::Call(c) => {
-                    match builtin_name(m, node) {
-                        Some("lawof" | "functionof" | "kernelof" | "fn") => continue,
-                        Some("logdensityof" | "densityof") if !c.args.is_empty() => {
+                    match builtin_op(m, node) {
+                        Some(
+                            BuiltinId::Lawof
+                            | BuiltinId::Functionof
+                            | BuiltinId::Kernelof
+                            | BuiltinId::Fn,
+                        ) => continue,
+                        Some(BuiltinId::Logdensityof | BuiltinId::Densityof)
+                            if !c.args.is_empty() =>
+                        {
                             if let Some((site, name)) = free_draw(m, c.args[0], &mut clean) {
                                 return Err(refusal(m, site, name, output));
                             }
@@ -156,8 +165,13 @@ fn free_draw(
                     return Some((node, None));
                 }
                 if matches!(
-                    builtin_name(m, node),
-                    Some("lawof" | "functionof" | "kernelof" | "fn")
+                    builtin_op(m, node),
+                    Some(
+                        BuiltinId::Lawof
+                            | BuiltinId::Functionof
+                            | BuiltinId::Kernelof
+                            | BuiltinId::Fn
+                    )
                 ) {
                     continue;
                 }

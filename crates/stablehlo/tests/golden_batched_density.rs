@@ -191,6 +191,16 @@ outputs = (lp)
     );
 }
 
+#[test]
+fn zero_negative_binomial_counts_have_a_unit_coefficient() {
+    for distribution in ["NegativeBinomial(r, 1.0)", "NegativeBinomial2(1.0, r)"] {
+        let out = emit(&format!(
+            "r = elementof(posreals)\ninputs = r\noutputs = logdensityof({distribution}, 0)"
+        ));
+        assert!(!out.contains("chlo.lgamma"), "{distribution}\n{out}");
+    }
+}
+
 /// A multivariate density scores one vector cell per element: `Dirichlet.(A)` pairs
 /// each row of `A` with the matching observation, in one vectorized program with no
 /// `while`. Values are checked against scipy in the testsuite.

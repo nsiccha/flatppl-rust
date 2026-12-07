@@ -96,7 +96,7 @@ fn emit_rows(
     let row_logits = logits(b, row_eta, &row_cuts);
     let probabilities = b.call("softmax", &[row_logits]);
     let result = finish(b, probabilities);
-    let head = CallHead::Builtin(b.sym("functionof"));
+    let head = CallHead::Builtin(flatppl_core::BuiltinId::Functionof);
     let kernel = b.m.alloc(Node::Call(Call {
         head,
         args: Box::new([result]),

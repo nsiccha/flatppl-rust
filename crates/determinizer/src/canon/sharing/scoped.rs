@@ -5,6 +5,7 @@
 //! empty axes. This handles one collection input. General multi-input maps
 //! need a shape join before a computation can move outside their cell scope.
 
+use flatppl_core::BuiltinId;
 use std::collections::{HashMap, HashSet};
 
 use flatppl_core::{Call, CallHead, Inputs, Module, Node, NodeId, Ref, RefNs, Symbol, Type};
@@ -21,7 +22,7 @@ pub(super) fn lift_broadcast(m: &mut Module, id: NodeId) -> Option<NodeId> {
     let Node::Call(call) = m.node(id) else {
         return None;
     };
-    if !matches!(call.head, CallHead::Builtin(op) if m.resolve(op) == "broadcast")
+    if !matches!(call.head, CallHead::Builtin(BuiltinId::Broadcast))
         || call.args.len() != 2
         || !call.named.is_empty()
     {
@@ -88,7 +89,7 @@ pub(super) fn lift_broadcast(m: &mut Module, id: NodeId) -> Option<NodeId> {
 
 fn cell_children(m: &Module, id: NodeId) -> Vec<NodeId> {
     match m.node(id) {
-        Node::Call(c) if c.inputs.is_some() => Vec::new(),
+        Node::Call(c) if c.is_reification() => Vec::new(),
         node => node.children(),
     }
 }
@@ -130,7 +131,7 @@ fn map_cell(m: &mut Module, body: NodeId, inputs: &[Input]) -> Option<NodeId> {
     if used.is_empty() {
         return None;
     }
-    let head = CallHead::Builtin(m.intern("functionof"));
+    let head = CallHead::Builtin(flatppl_core::BuiltinId::Functionof);
     let function = m.alloc(Node::Call(Call {
         head,
         args: vec![body].into(),
@@ -142,7 +143,7 @@ fn map_cell(m: &mut Module, body: NodeId, inputs: &[Input]) -> Option<NodeId> {
     if kernel::has_free_local(m, function) {
         return None;
     }
-    let head = CallHead::Builtin(m.intern("broadcast"));
+    let head = CallHead::Builtin(flatppl_core::BuiltinId::Broadcast);
     let args = std::iter::once(function)
         .chain(used.iter().map(|i| i.values))
         .collect();

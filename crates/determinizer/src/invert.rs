@@ -144,10 +144,10 @@
 //! (`pushfwd(exp, M)`) is byte-equality-pinned against the explicit
 //! `bijection(exp, log, x -> x)`.
 
-use crate::density::{
-    build_call, expect_builtin_call, fold_add, name_construct, refuse, resolve_ref, static_real,
-};
+use crate::density::{fold_add, name_construct, refuse, resolve_ref, static_real};
 use crate::refuse::RefuseError;
+use flatppl_core::graph;
+use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{
     Call, CallHead, Dim, Inputs, Module, NamedArg, Node, NodeId, Ref, RefNs, Scalar, Symbol, Type,
     ValueSet,
@@ -259,7 +259,7 @@ enum ChainOp {
     /// A registry unary: inverse and local log-volume both come from the shared
     /// [`REGISTRY`] entry.
     Registry {
-        op: &'static str,
+        op: BuiltinId,
         entry: &'static UnaryEntry,
     },
     /// `c·z`: inverse `divide(acc, c)`; local logvol `log(abs(c))`.
@@ -281,7 +281,7 @@ enum ChainOp {
 /// The recognised surface shape of a `pushfwd`'s forward argument.
 enum Recognized {
     /// A bare builtin value used as a function (`pushfwd(exp, M)`).
-    BareConst(String),
+    BareConst { op: Option<BuiltinId>, name: String },
     /// A one-input `functionof` lambda `x -> body` (chain / affine / single op).
     Lambda { body: NodeId, ph: Symbol },
     /// Anything else — not a recognised forward function.
@@ -348,7 +348,7 @@ pub(crate) fn derive_bijection(
     }
     match recognise(m, f_resolved) {
         // Bare builtin value: Task-1 single-op form (byte-equality-pinned).
-        Recognized::BareConst(name) => bare_bijection(m, &name, f, support),
+        Recognized::BareConst { op, .. } => bare_bijection(m, op, f, support),
         Recognized::Lambda { body, ph } => {
             // Single-op `pow(x, k)` keeps its Task-1 domain-restricted derivation,
             // except at an odd positive integer `k`, which the chain walk takes as
@@ -394,13 +394,15 @@ fn derive_vector_bijection(
     let elem_domain = vector_elem_domain(domain);
     let elem_sup = elem_support(support);
     match recognise(m, f_resolved) {
-        Recognized::BareConst(name) if flatppl_infer::scalar_domain_function(&name) => {
+        Recognized::BareConst { op: Some(op), name }
+            if flatppl_infer::scalar_domain_function_of(op) =>
+        {
             Err(refuse_scalar_name_over_array(f, m, &name))
         }
         // An array-domain name (`neg`, §07) acts on the whole variate, and the only
         // one in the registry acts cell by cell too, so its per-cell entry is checked
         // against the ELEMENT support.
-        Recognized::BareConst(name) => match bare_bijection(m, &name, f, &elem_sup)? {
+        Recognized::BareConst { op, .. } => match bare_bijection(m, op, f, &elem_sup)? {
             Some(per_cell) => Ok(Some(wrap_elementwise(m, &per_cell))),
             None => Ok(None),
         },
@@ -455,14 +457,19 @@ fn derive_uniform_affine(
     deficit: u64,
 ) -> Result<Option<Bijection>, RefuseError> {
     let (body, ph) = match recognise(m, f_resolved) {
-        Recognized::BareConst(name) if flatppl_infer::scalar_domain_function(&name) => {
+        Recognized::BareConst { op: Some(op), name }
+            if flatppl_infer::scalar_domain_function_of(op) =>
+        {
             return Err(refuse_scalar_name_over_array(f, m, &name));
         }
         // The uniform scale −1: a volume term of 0 at any deficit.
-        Recognized::BareConst(name) if name == "neg" => {
+        Recognized::BareConst {
+            op: Some(BuiltinId::Neg),
+            ..
+        } => {
             return derive_bijection(m, f, domain, support, Carrier::Full);
         }
-        Recognized::BareConst(_) => return Err(refuse_lower_dimensional(f, m)),
+        Recognized::BareConst { .. } => return Err(refuse_lower_dimensional(f, m)),
         Recognized::Lambda { body, ph } => (body, ph),
         Recognized::Unrecognized => return Ok(None),
     };
@@ -529,7 +536,7 @@ fn uniform_affine_bijection(
             };
             let op = bare_const(m, op);
             let args: Vec<NodeId> = std::iter::once(op).chain(args).collect();
-            build_call(m, "broadcast", &args)
+            graph::call(m, BuiltinId::Broadcast, &args)
         })
     });
     // Each of the cells − deficit free coordinates scales by the product of the scales.
@@ -544,10 +551,10 @@ fn uniform_affine_bijection(
             .collect::<Vec<_>>()
             .into_iter()
             .map(|(c, inverse)| {
-                let abs = build_call(m, "abs", &[c]);
-                let log = build_call(m, "log", &[abs]);
+                let abs = graph::call(m, BuiltinId::Abs, &[c]);
+                let log = graph::call(m, BuiltinId::Log, &[abs]);
                 if inverse {
-                    build_call(m, "neg", &[log])
+                    graph::call(m, BuiltinId::Neg, &[log])
                 } else {
                     log
                 }
@@ -559,7 +566,7 @@ fn uniform_affine_bijection(
         Some(n) => lambda(m, |m, _y| match log_scale(m) {
             Some(term) => {
                 let free = real_lit(m, (n as u64).saturating_sub(deficit) as f64);
-                build_call(m, "mul", &[free, term])
+                graph::call(m, BuiltinId::Mul, &[free, term])
             }
             None => real_lit(m, 0.0),
         }),
@@ -567,11 +574,11 @@ fn uniform_affine_bijection(
         None => lambda(m, |m, y| match log_scale(m) {
             Some(term) => {
                 let per_cell = lambda(m, |_m, _c| term);
-                let cells = build_call(m, "broadcast", &[per_cell, y]);
-                let total = build_call(m, "sum", &[cells]);
+                let cells = graph::call(m, BuiltinId::Broadcast, &[per_cell, y]);
+                let total = graph::call(m, BuiltinId::Sum, &[cells]);
                 let lost = real_lit(m, deficit as f64);
-                let lost = build_call(m, "mul", &[lost, term]);
-                build_call(m, "sub", &[total, lost])
+                let lost = graph::call(m, BuiltinId::Mul, &[lost, term]);
+                graph::call(m, BuiltinId::Sub, &[total, lost])
             }
             None => real_lit(m, 0.0),
         }),
@@ -627,7 +634,7 @@ fn derive_broadcast_affine(
         for (op, c) in [("sub", shift), ("divide", scale)] {
             if let Some(c) = c {
                 let op = bare_const(m, op);
-                x = build_call(m, "broadcast", &[op, x, c]);
+                x = graph::call(m, BuiltinId::Broadcast, &[op, x, c]);
             }
         }
         x
@@ -636,19 +643,19 @@ fn derive_broadcast_affine(
         None => lambda(m, |m, _y| real_lit(m, 0.0)),
         Some(a) if vector_scale => lambda(m, |m, _y| {
             let abs = bare_const(m, "abs");
-            let abs_a = build_call(m, "broadcast", &[abs, a]);
+            let abs_a = graph::call(m, BuiltinId::Broadcast, &[abs, a]);
             let log = bare_const(m, "log");
-            let log_abs_a = build_call(m, "broadcast", &[log, abs_a]);
-            build_call(m, "sum", &[log_abs_a])
+            let log_abs_a = graph::call(m, BuiltinId::Broadcast, &[log, abs_a]);
+            graph::call(m, BuiltinId::Sum, &[log_abs_a])
         }),
         Some(a) => {
             let per_cell = lambda(m, |m, _y| {
-                let abs_a = build_call(m, "abs", &[a]);
-                build_call(m, "log", &[abs_a])
+                let abs_a = graph::call(m, BuiltinId::Abs, &[a]);
+                graph::call(m, BuiltinId::Log, &[abs_a])
             });
             lambda(m, |m, y| {
-                let cells = build_call(m, "broadcast", &[per_cell, y]);
-                build_call(m, "sum", &[cells])
+                let cells = graph::call(m, BuiltinId::Broadcast, &[per_cell, y]);
+                graph::call(m, BuiltinId::Sum, &[cells])
             })
         }
     };
@@ -689,7 +696,9 @@ fn derive_array_affine(
                 (*c, false)
             }
             // §07 defines `neg` on arrays, and its log-volume is 0.
-            ChainOp::Registry { op: "neg", .. } => continue,
+            ChainOp::Registry {
+                op: BuiltinId::Neg, ..
+            } => continue,
             ChainOp::Registry { .. } | ChainOp::OddPow(_) => return Ok(None),
         };
         match m.type_of(c) {
@@ -721,7 +730,7 @@ fn derive_array_affine(
         }
         let per_cell = fold_add(m, &terms);
         let count = real_lit(m, cells as f64);
-        build_call(m, "mul", &[count, per_cell])
+        graph::call(m, BuiltinId::Mul, &[count, per_cell])
     });
     Ok(Some(Bijection { f_inv, logvol }))
 }
@@ -742,7 +751,7 @@ fn same_shape_broadcast_as_plain(
     let Node::Call(c) = m.node(node) else {
         return node;
     };
-    if c.inputs.is_some() {
+    if c.is_reification() {
         return node;
     }
     let children = m.node(node).children();
@@ -755,7 +764,7 @@ fn same_shape_broadcast_as_plain(
     } else {
         crate::driver::rebuild_with_children(m, node, &rewritten)
     };
-    let Some(call) = expect_builtin_call(m, node, "broadcast") else {
+    let Some(call) = graph::expect_call(m, node, BuiltinId::Broadcast) else {
         return node;
     };
     let [head, a, b] = *call.args else {
@@ -764,9 +773,9 @@ fn same_shape_broadcast_as_plain(
     if !call.named.is_empty() {
         return node;
     }
-    let op = ["add", "sub"]
+    let op = [BuiltinId::Add, BuiltinId::Sub]
         .into_iter()
-        .find(|op| is_const_named(m, head, op));
+        .find(|&op| is_const_named(m, head, op));
     let shift = match (refs_placeholder(m, a, ph), refs_placeholder(m, b, ph)) {
         (true, false) => b,
         (false, true) => a,
@@ -774,7 +783,7 @@ fn same_shape_broadcast_as_plain(
     };
     match (op, m.type_of(shift)) {
         (Some(op), Some(Type::Array { shape: s, .. })) if s.as_ref() == shape => {
-            build_call(m, op, &[a, b])
+            graph::call(m, op, &[a, b])
         }
         _ => node,
     }
@@ -787,8 +796,8 @@ fn broadcast_affine_operands(
     body: NodeId,
     ph: Symbol,
 ) -> Option<(Option<NodeId>, Option<NodeId>)> {
-    fn operands(m: &Module, node: NodeId, op: &str) -> Option<(NodeId, NodeId)> {
-        let call = expect_builtin_call(m, node, "broadcast")?;
+    fn operands(m: &Module, node: NodeId, op: BuiltinId) -> Option<(NodeId, NodeId)> {
+        let call = graph::expect_call(m, node, BuiltinId::Broadcast)?;
         let [head, a, b] = *call.args else {
             return None;
         };
@@ -802,7 +811,7 @@ fn broadcast_affine_operands(
         if is_placeholder_ref(m, node, ph) {
             return Some(None);
         }
-        let (a, b) = operands(m, node, "mul")?;
+        let (a, b) = operands(m, node, BuiltinId::Mul)?;
         [(a, b), (b, a)]
             .into_iter()
             .find(|&(input, scale)| {
@@ -810,7 +819,7 @@ fn broadcast_affine_operands(
             })
             .map(|(_, scale)| Some(scale))
     };
-    let terms = match operands(m, body, "add") {
+    let terms = match operands(m, body, BuiltinId::Add) {
         Some((a, b)) => vec![(a, Some(b)), (b, Some(a))],
         None => vec![(body, None)],
     };
@@ -876,7 +885,7 @@ fn has_static_zero(m: &Module, a: NodeId) -> bool {
             .iter()
             .any(|e| matches!(e, Scalar::Real(x) if x == 0.0) || e == Scalar::Int(0));
     }
-    match expect_builtin_call(m, node, "vector") {
+    match graph::expect_call(m, node, BuiltinId::Vector) {
         Some(c) => c.args.iter().any(|&e| static_real(m, e) == Some(0.0)),
         None => static_real(m, node) == Some(0.0),
     }
@@ -899,10 +908,10 @@ fn has_static_zero(m: &Module, a: NodeId) -> bool {
 /// a scalar log-det belongs.
 fn wrap_elementwise(m: &mut Module, per_cell: &Bijection) -> Bijection {
     let (g_inv, g_logvol) = (per_cell.f_inv, per_cell.logvol);
-    let f_inv = lambda(m, |m, y| build_call(m, "broadcast", &[g_inv, y]));
+    let f_inv = lambda(m, |m, y| graph::call(m, BuiltinId::Broadcast, &[g_inv, y]));
     let logvol = lambda(m, |m, x| {
-        let per_cell = build_call(m, "broadcast", &[g_logvol, x]);
-        build_call(m, "sum", &[per_cell])
+        let per_cell = graph::call(m, BuiltinId::Broadcast, &[g_logvol, x]);
+        graph::call(m, BuiltinId::Sum, &[per_cell])
     });
     Bijection { f_inv, logvol }
 }
@@ -963,7 +972,7 @@ pub(crate) fn forward_image(
         // elementwise map is the per-cell image in every cell.
         let witness = per_cell.map(|w| {
             let n_node = m.alloc(Node::Lit(Scalar::Int(n)));
-            build_call(m, "fill", &[w, n_node])
+            graph::call(m, BuiltinId::Fill, &[w, n_node])
         });
         return Some(ImageGate { cond, witness });
     }
@@ -987,8 +996,8 @@ fn scalar_image(m: &mut Module, f: NodeId, support: &ValueSet) -> Option<(Extent
 /// recognise (no gate then).
 fn image_ops(m: &mut Module, f: NodeId) -> Option<Vec<ImageOp>> {
     match recognise(m, f) {
-        Recognized::BareConst(name) => {
-            let (op, entry) = unary_entry(&name)?;
+        Recognized::BareConst { op, .. } => {
+            let (op, entry) = unary_entry(op?)?;
             Some(vec![ImageOp::unary(op, entry)])
         }
         Recognized::Lambda { body, ph, .. } => {
@@ -1072,11 +1081,11 @@ struct ImageOp {
 /// How the witness leg APPLIES an [`ImageOp`] to a node.
 enum Build {
     /// `op(x)` — a [`REGISTRY`] unary.
-    Unary(&'static str),
+    Unary(BuiltinId),
     /// `op(x, c)` with the literal operand `c` (`pow(x, k)`, `mul(x, c)`), or
     /// `op(c, x)` where `literal_first` (`sub(c, x)`).
     WithLit {
-        op: &'static str,
+        op: BuiltinId,
         c: NodeId,
         literal_first: bool,
     },
@@ -1085,24 +1094,24 @@ enum Build {
 impl Build {
     fn at(&self, m: &mut Module, x: NodeId) -> NodeId {
         match self {
-            Build::Unary(op) => build_call(m, op, &[x]),
+            Build::Unary(op) => graph::call(m, *op, &[x]),
             Build::WithLit {
                 op,
                 c,
                 literal_first: false,
-            } => build_call(m, op, &[x, *c]),
+            } => graph::call(m, *op, &[x, *c]),
             Build::WithLit {
                 op,
                 c,
                 literal_first: true,
-            } => build_call(m, op, &[*c, x]),
+            } => graph::call(m, *op, &[*c, x]),
         }
     }
 }
 
 impl ImageOp {
     /// A [`REGISTRY`] unary, applied by name.
-    fn unary(op: &'static str, entry: &UnaryEntry) -> ImageOp {
+    fn unary(op: BuiltinId, entry: &UnaryEntry) -> ImageOp {
         ImageOp {
             domain: entry.domain,
             map: entry.map,
@@ -1114,7 +1123,7 @@ impl ImageOp {
     /// not a numeric literal. Such coefficients are admitted for purely affine maps;
     /// the base density then supplies their support check through the inverse.
     fn of_chain_op(m: &Module, op: &ChainOp) -> Option<ImageOp> {
-        let affine = |c: NodeId, map: EndpointMap, op: &'static str, literal_first: bool| {
+        let affine = |c: NodeId, map: EndpointMap, op: BuiltinId, literal_first: bool| {
             Some(ImageOp {
                 domain: None,
                 map,
@@ -1126,28 +1135,42 @@ impl ImageOp {
             })
         };
         match op {
-            ChainOp::Registry { op, entry, .. } => Some(ImageOp::unary(op, entry)),
-            ChainOp::MulBy(c) => affine(*c, EndpointMap::Scale(literal_real(m, *c)?), "mul", false),
+            ChainOp::Registry { op, entry, .. } => Some(ImageOp::unary(*op, entry)),
+            ChainOp::MulBy(c) => affine(
+                *c,
+                EndpointMap::Scale(literal_real(m, *c)?),
+                BuiltinId::Mul,
+                false,
+            ),
             ChainOp::DivBy(c) => affine(
                 *c,
                 EndpointMap::Divide(literal_real(m, *c)?),
-                "divide",
+                BuiltinId::Divide,
                 false,
             ),
-            ChainOp::AddConstant(c) => {
-                affine(*c, EndpointMap::Shift(literal_real(m, *c)?), "add", false)
-            }
-            ChainOp::SubConstant(c) => {
-                affine(*c, EndpointMap::Shift(-literal_real(m, *c)?), "sub", false)
-            }
-            ChainOp::RSubConstant(c) => {
-                affine(*c, EndpointMap::Reflect(literal_real(m, *c)?), "sub", true)
-            }
+            ChainOp::AddConstant(c) => affine(
+                *c,
+                EndpointMap::Shift(literal_real(m, *c)?),
+                BuiltinId::Add,
+                false,
+            ),
+            ChainOp::SubConstant(c) => affine(
+                *c,
+                EndpointMap::Shift(-literal_real(m, *c)?),
+                BuiltinId::Sub,
+                false,
+            ),
+            ChainOp::RSubConstant(c) => affine(
+                *c,
+                EndpointMap::Reflect(literal_real(m, *c)?),
+                BuiltinId::Sub,
+                true,
+            ),
             ChainOp::OddPow(k) => Some(ImageOp {
                 domain: None,
                 map: EndpointMap::Pow(odd_power(m, *k)? as f64),
                 build: Build::WithLit {
-                    op: "pow",
+                    op: BuiltinId::Pow,
                     c: *k,
                     literal_first: false,
                 },
@@ -1173,7 +1196,7 @@ fn pow_op(m: &Module, k_node: NodeId) -> Option<ImageOp> {
         domain: Some(domain),
         map: EndpointMap::Pow(k),
         build: Build::WithLit {
-            op: "pow",
+            op: BuiltinId::Pow,
             c: k_node,
             literal_first: false,
         },
@@ -1307,7 +1330,7 @@ fn interval_witness(lo: f64, hi: f64) -> Option<f64> {
 /// (both refused or onto, neither gated).
 fn elementwise_operator(m: &mut Module, f: NodeId) -> Option<NodeId> {
     match recognise(m, f) {
-        Recognized::BareConst(_) => Some(f),
+        Recognized::BareConst { .. } => Some(f),
         Recognized::Lambda { body, ph, .. } => elementwise_cell(m, body, ph),
         Recognized::Unrecognized => None,
     }
@@ -1361,7 +1384,7 @@ enum Inverse {
     /// VALUE — [`derive_elementwise`] passes the per-cell inverse to `broadcast`,
     /// where the bare operator (`broadcast(log, y)`) is the canonical spelling and
     /// a lambda would nest a second `_x_` placeholder inside the outer one.
-    Builtin(&'static str),
+    Builtin(BuiltinId),
     /// The inverse needs a compound expression (`log10⁻¹(y) = pow(10, y)`).
     Build(fn(&mut Module, NodeId) -> NodeId),
 }
@@ -1370,7 +1393,7 @@ impl Inverse {
     /// The inverse APPLIED at `point` — what a chain accumulates.
     fn at(&self, m: &mut Module, point: NodeId) -> NodeId {
         match self {
-            Inverse::Builtin(name) => build_call(m, name, &[point]),
+            Inverse::Builtin(name) => graph::call(m, *name, &[point]),
             Inverse::Build(build) => build(m, point),
         }
     }
@@ -1381,7 +1404,7 @@ impl Inverse {
     fn callable(&self, m: &mut Module) -> NodeId {
         match self {
             Inverse::Builtin(name) => {
-                let sym = m.intern(name);
+                let sym = m.intern(name.name());
                 m.alloc(Node::Const(sym))
             }
             Inverse::Build(build) => lambda(m, *build),
@@ -1568,7 +1591,7 @@ impl Bound {
         self,
         m: &mut Module,
         point: NodeId,
-        [strict, inclusive]: [&str; 2],
+        [strict, inclusive]: [BuiltinId; 2],
         spell: Spelling,
     ) -> Option<NodeId> {
         let (op, x) = match self {
@@ -1577,7 +1600,7 @@ impl Bound {
             Bound::Closed(x) => (inclusive, x),
         };
         let bound = bound_node(m, x, spell);
-        Some(build_call(m, op, &[point, bound]))
+        Some(graph::call(m, op, &[point, bound]))
     }
 }
 
@@ -1715,7 +1738,7 @@ impl Extent {
     /// extent — an onto map, which needs no gate.
     fn condition(&self, m: &mut Module, y: NodeId) -> Option<NodeId> {
         if let Some(set) = self.named_set(m) {
-            return Some(build_call(m, "in", &[y, set]));
+            return Some(graph::call(m, BuiltinId::In, &[y, set]));
         }
         self.comparisons(m, y, y)
     }
@@ -1727,11 +1750,11 @@ impl Extent {
     fn vector_condition(&self, m: &mut Module, y: NodeId, n: i64) -> Option<NodeId> {
         if let Some(elem) = self.named_set(m) {
             let n_node = m.alloc(Node::Lit(Scalar::Int(n)));
-            let set = build_call(m, "cartpow", &[elem, n_node]);
-            return Some(build_call(m, "in", &[y, set]));
+            let set = graph::call(m, BuiltinId::Cartpow, &[elem, n_node]);
+            return Some(graph::call(m, BuiltinId::In, &[y, set]));
         }
-        let min = build_call(m, "minimum", &[y]);
-        let max = build_call(m, "maximum", &[y]);
+        let min = graph::call(m, BuiltinId::Minimum, &[y]);
+        let max = graph::call(m, BuiltinId::Maximum, &[y]);
         self.comparisons(m, min, max)
     }
 
@@ -1751,7 +1774,7 @@ impl Extent {
             (Bound::Closed(lo), Bound::Closed(hi)) => {
                 let lo = bound_node(m, lo, self.spell);
                 let hi = bound_node(m, hi, self.spell);
-                Some(build_call(m, "interval", &[lo, hi]))
+                Some(graph::call(m, BuiltinId::Interval, &[lo, hi]))
             }
             _ => None,
         }
@@ -1761,10 +1784,14 @@ impl Extent {
     /// endpoint), conjoined, with an unbounded side dropped. `None` when neither side
     /// is bounded.
     fn comparisons(&self, m: &mut Module, lo_point: NodeId, hi_point: NodeId) -> Option<NodeId> {
-        let above = self.lo.compare(m, lo_point, ["gt", "ge"], self.spell);
-        let below = self.hi.compare(m, hi_point, ["lt", "le"], self.spell);
+        let above = self
+            .lo
+            .compare(m, lo_point, [BuiltinId::Gt, BuiltinId::Ge], self.spell);
+        let below = self
+            .hi
+            .compare(m, hi_point, [BuiltinId::Lt, BuiltinId::Le], self.spell);
         match (above, below) {
-            (Some(a), Some(b)) => Some(build_call(m, "land", &[a, b])),
+            (Some(a), Some(b)) => Some(graph::call(m, BuiltinId::Land, &[a, b])),
             (Some(c), None) | (None, Some(c)) => Some(c),
             (None, None) => None,
         }
@@ -1820,7 +1847,7 @@ fn bound_node(m: &mut Module, x: f64, spell: Spelling) -> NodeId {
     if spell == Spelling::HalfPi && x.abs() == std::f64::consts::FRAC_PI_2 {
         let h = half_pi(m);
         return if x < 0.0 {
-            build_call(m, "neg", &[h])
+            graph::call(m, BuiltinId::Neg, &[h])
         } else {
             h
         };
@@ -1843,7 +1870,7 @@ fn real_lit(m: &mut Module, x: f64) -> NodeId {
 fn half_pi(m: &mut Module) -> NodeId {
     let pi = bare_const(m, "pi");
     let two = real_lit(m, 2.0);
-    build_call(m, "divide", &[pi, two])
+    graph::call(m, BuiltinId::Divide, &[pi, two])
 }
 
 /// The §06 case-1 known-bijection registry: the built-in unary forwards every
@@ -1879,13 +1906,13 @@ fn half_pi(m: &mut Module) -> NodeId {
 /// that could not see the base's support. Mapping an entry's own DOMAIN through its
 /// map reproduces that static image exactly, which is what an unproven support still
 /// gates on.
-static REGISTRY: &[(&str, UnaryEntry)] = &[
+static REGISTRY: &[(BuiltinId, UnaryEntry)] = &[
     // d/dx eˣ = eˣ ⇒ log|g'(x)| = x; at x = ln u that is ln u.
     (
-        "exp",
+        BuiltinId::Exp,
         UnaryEntry {
-            inverse: Inverse::Builtin("log"),
-            logvol_out: LogVol::At(|m, u| build_call(m, "log", &[u])),
+            inverse: Inverse::Builtin(BuiltinId::Log),
+            logvol_out: LogVol::At(|m, u| graph::call(m, BuiltinId::Log, &[u])),
             domain: None,
             map: EndpointMap::Unary(f64::exp),
         },
@@ -1897,10 +1924,10 @@ static REGISTRY: &[(&str, UnaryEntry)] = &[
     // density is valid only on the positive part of the support — a silently
     // SUB-probability measure.
     (
-        "log",
+        BuiltinId::Log,
         UnaryEntry {
-            inverse: Inverse::Builtin("exp"),
-            logvol_out: LogVol::At(|m, u| build_call(m, "neg", &[u])),
+            inverse: Inverse::Builtin(BuiltinId::Exp),
+            logvol_out: LogVol::At(|m, u| graph::call(m, BuiltinId::Neg, &[u])),
             domain: Some(Domain::PosReals),
             map: EndpointMap::Unary(f64::ln),
         },
@@ -1908,9 +1935,9 @@ static REGISTRY: &[(&str, UnaryEntry)] = &[
     // f'(x) = −1 ⇒ log|f'| = 0. The one DECREASING entry, spelled as its affine
     // scale so the endpoint map needs no direction column.
     (
-        "neg",
+        BuiltinId::Neg,
         UnaryEntry {
-            inverse: Inverse::Builtin("neg"),
+            inverse: Inverse::Builtin(BuiltinId::Neg),
             logvol_out: LogVol::Zero,
             domain: None,
             map: EndpointMap::Scale(-1.0),
@@ -1921,7 +1948,7 @@ static REGISTRY: &[(&str, UnaryEntry)] = &[
     // `pow` builders at k = 0.5. Domain nonnegreals, §06's own set for `sqrt`
     // (`pow` at a positive exponent takes the same one, see `derive_pow`).
     (
-        "sqrt",
+        BuiltinId::Sqrt,
         UnaryEntry {
             inverse: Inverse::Build(|m, y| pow_inverse(m, SQRT_EXPONENT, y)),
             logvol_out: LogVol::At(|m, u| {
@@ -1937,19 +1964,19 @@ static REGISTRY: &[(&str, UnaryEntry)] = &[
     // round trip formed (overflowing at f32 `u ≳ 38.5`) is gone. Domain posreals
     // (same guard as `log`).
     (
-        "log10",
+        BuiltinId::Log10,
         UnaryEntry {
             inverse: Inverse::Build(|m, y| {
                 let ten = m.alloc(Node::Lit(Scalar::Real(10.0)));
-                build_call(m, "pow", &[ten, y])
+                graph::call(m, BuiltinId::Pow, &[ten, y])
             }),
             logvol_out: LogVol::At(|m, u| {
                 let ten = m.alloc(Node::Lit(Scalar::Real(10.0)));
-                let ln10 = build_call(m, "log", &[ten]);
-                let scaled = build_call(m, "mul", &[ln10, u]);
-                let ln_ln10 = build_call(m, "log", &[ln10]);
-                let s = build_call(m, "add", &[scaled, ln_ln10]);
-                build_call(m, "neg", &[s])
+                let ln10 = graph::call(m, BuiltinId::Log, &[ten]);
+                let scaled = graph::call(m, BuiltinId::Mul, &[ln10, u]);
+                let ln_ln10 = graph::call(m, BuiltinId::Log, &[ln10]);
+                let s = graph::call(m, BuiltinId::Add, &[scaled, ln_ln10]);
+                graph::call(m, BuiltinId::Neg, &[s])
             }),
             domain: Some(Domain::PosReals),
             map: EndpointMap::Unary(f64::log10),
@@ -1958,10 +1985,10 @@ static REGISTRY: &[(&str, UnaryEntry)] = &[
     // log1p(x) = ln(1 + x) ⇒ log|g'(x)| = −log1p(x); at x = expm1(u) that is −u,
     // where the round trip `−log1p(expm1(u))` overflowed (f32 `u ≳ 88.7`).
     (
-        "log1p",
+        BuiltinId::Log1p,
         UnaryEntry {
-            inverse: Inverse::Builtin("expm1"),
-            logvol_out: LogVol::At(|m, u| build_call(m, "neg", &[u])),
+            inverse: Inverse::Builtin(BuiltinId::Expm1),
+            logvol_out: LogVol::At(|m, u| graph::call(m, BuiltinId::Neg, &[u])),
             domain: Some(Domain::AboveMinusOne),
             map: EndpointMap::Unary(f64::ln_1p),
         },
@@ -1970,10 +1997,10 @@ static REGISTRY: &[(&str, UnaryEntry)] = &[
     // Domain ℝ, range (−1, ∞) open at −1 — `exp_m1(−inf) = −1` is a limit, and
     // `log1p(−1) = −∞` with the volume term diverging there too.
     (
-        "expm1",
+        BuiltinId::Expm1,
         UnaryEntry {
-            inverse: Inverse::Builtin("log1p"),
-            logvol_out: LogVol::At(|m, u| build_call(m, "log1p", &[u])),
+            inverse: Inverse::Builtin(BuiltinId::Log1p),
+            logvol_out: LogVol::At(|m, u| graph::call(m, BuiltinId::Log1p, &[u])),
             domain: None,
             map: EndpointMap::Unary(f64::exp_m1),
         },
@@ -1984,17 +2011,17 @@ static REGISTRY: &[(&str, UnaryEntry)] = &[
     // `|u| + 2·log1p(exp(−|u|))`. The `σ(u)` spelling saturated to exactly 1.0 at
     // f32 `u ≳ 16.6`, where `ln(1 − σ)` is `−inf`.
     (
-        "logit",
+        BuiltinId::Logit,
         UnaryEntry {
-            inverse: Inverse::Builtin("invlogit"),
+            inverse: Inverse::Builtin(BuiltinId::Invlogit),
             logvol_out: LogVol::At(|m, u| {
-                let a = build_call(m, "abs", &[u]);
-                let neg_a = build_call(m, "neg", &[a]);
-                let e = build_call(m, "exp", &[neg_a]);
-                let l = build_call(m, "log1p", &[e]);
+                let a = graph::call(m, BuiltinId::Abs, &[u]);
+                let neg_a = graph::call(m, BuiltinId::Neg, &[a]);
+                let e = graph::call(m, BuiltinId::Exp, &[neg_a]);
+                let l = graph::call(m, BuiltinId::Log1p, &[e]);
                 let two = m.alloc(Node::Lit(Scalar::Real(2.0)));
-                let doubled = build_call(m, "mul", &[two, l]);
-                build_call(m, "add", &[a, doubled])
+                let doubled = graph::call(m, BuiltinId::Mul, &[two, l]);
+                graph::call(m, BuiltinId::Add, &[a, doubled])
             }),
             domain: Some(Domain::Unit),
             map: EndpointMap::Unary(logit_at),
@@ -2005,14 +2032,14 @@ static REGISTRY: &[(&str, UnaryEntry)] = &[
     // returned exactly 1.0 from `σ(logit u)` at f32 `u = 1 − 6e-8`, making
     // `ln(1 − σ)` `−inf` and the whole density `+inf`. Domain ℝ.
     (
-        "invlogit",
+        BuiltinId::Invlogit,
         UnaryEntry {
-            inverse: Inverse::Builtin("logit"),
+            inverse: Inverse::Builtin(BuiltinId::Logit),
             logvol_out: LogVol::At(|m, u| {
-                let log_u = build_call(m, "log", &[u]);
-                let neg_u = build_call(m, "neg", &[u]);
-                let log1m = build_call(m, "log1p", &[neg_u]);
-                build_call(m, "add", &[log_u, log1m])
+                let log_u = graph::call(m, BuiltinId::Log, &[u]);
+                let neg_u = graph::call(m, BuiltinId::Neg, &[u]);
+                let log1m = graph::call(m, BuiltinId::Log1p, &[neg_u]);
+                graph::call(m, BuiltinId::Add, &[log_u, log1m])
             }),
             domain: None,
             // Range (0, 1), open at BOTH endpoints (both are limits): the inverse is
@@ -2025,16 +2052,16 @@ static REGISTRY: &[(&str, UnaryEntry)] = &[
     // `probit(invprobit(u))` returned ±inf once `Φ(u)` saturated to 0 or 1
     // (f32 `|u| ≳ 5.2`).
     (
-        "probit",
+        BuiltinId::Probit,
         UnaryEntry {
-            inverse: Inverse::Builtin("invprobit"),
+            inverse: Inverse::Builtin(BuiltinId::Invprobit),
             logvol_out: LogVol::At(|m, u| {
                 let half_ln2pi = half_ln_two_pi(m);
                 let two = m.alloc(Node::Lit(Scalar::Real(2.0)));
-                let sq = build_call(m, "pow", &[u, two]);
+                let sq = graph::call(m, BuiltinId::Pow, &[u, two]);
                 let half = m.alloc(Node::Lit(Scalar::Real(0.5)));
-                let half_sq = build_call(m, "mul", &[half, sq]);
-                build_call(m, "add", &[half_ln2pi, half_sq])
+                let half_sq = graph::call(m, BuiltinId::Mul, &[half, sq]);
+                graph::call(m, BuiltinId::Add, &[half_ln2pi, half_sq])
             }),
             domain: Some(Domain::Unit),
             map: EndpointMap::Unary(probit_at),
@@ -2049,18 +2076,18 @@ static REGISTRY: &[(&str, UnaryEntry)] = &[
     // `√2·erf_inv(2u − 1)` losing `u` entirely once `2u − 1` rounds to `−1`, which
     // no spelling here can undo. Domain ℝ.
     (
-        "invprobit",
+        BuiltinId::Invprobit,
         UnaryEntry {
-            inverse: Inverse::Builtin("probit"),
+            inverse: Inverse::Builtin(BuiltinId::Probit),
             logvol_out: LogVol::At(|m, u| {
                 let half_ln2pi = half_ln_two_pi(m);
-                let pr = build_call(m, "probit", &[u]);
+                let pr = graph::call(m, BuiltinId::Probit, &[u]);
                 let two = m.alloc(Node::Lit(Scalar::Real(2.0)));
-                let sq = build_call(m, "pow", &[pr, two]);
+                let sq = graph::call(m, BuiltinId::Pow, &[pr, two]);
                 let half = m.alloc(Node::Lit(Scalar::Real(0.5)));
-                let half_sq = build_call(m, "mul", &[half, sq]);
-                let s = build_call(m, "add", &[half_ln2pi, half_sq]);
-                build_call(m, "neg", &[s])
+                let half_sq = graph::call(m, BuiltinId::Mul, &[half, sq]);
+                let s = graph::call(m, BuiltinId::Add, &[half_ln2pi, half_sq]);
+                graph::call(m, BuiltinId::Neg, &[s])
             }),
             domain: None,
             // Range (0, 1), open at BOTH endpoints (both are limits): the inverse is
@@ -2075,17 +2102,17 @@ static REGISTRY: &[(&str, UnaryEntry)] = &[
     // valid on atan's range (−π/2, π/2), where it is the single-valued inverse.
     // Domain ℝ.
     (
-        "atan",
+        BuiltinId::Atan,
         UnaryEntry {
-            inverse: Inverse::Builtin("tan"),
+            inverse: Inverse::Builtin(BuiltinId::Tan),
             logvol_out: LogVol::At(|m, u| {
-                let t = build_call(m, "tan", &[u]);
+                let t = graph::call(m, BuiltinId::Tan, &[u]);
                 let two = m.alloc(Node::Lit(Scalar::Real(2.0)));
-                let sq = build_call(m, "pow", &[t, two]);
+                let sq = graph::call(m, BuiltinId::Pow, &[t, two]);
                 let one = m.alloc(Node::Lit(Scalar::Real(1.0)));
-                let onepx2 = build_call(m, "add", &[one, sq]);
-                let l = build_call(m, "log", &[onepx2]);
-                build_call(m, "neg", &[l])
+                let onepx2 = graph::call(m, BuiltinId::Add, &[one, sq]);
+                let l = graph::call(m, BuiltinId::Log, &[onepx2]);
+                graph::call(m, BuiltinId::Neg, &[l])
             }),
             domain: None,
             // `tan` is the single-valued inverse only on `atan`'s range (−π/2, π/2) —
@@ -2101,13 +2128,13 @@ static REGISTRY: &[(&str, UnaryEntry)] = &[
     // two: `cosh∘asinh` computes `√(1+u²)` without forming `u²`, so it survives to
     // f32 `u ≈ 8e37` where `log1p(u²)` overflows at `1.8e19`. Domain ℝ.
     (
-        "sinh",
+        BuiltinId::Sinh,
         UnaryEntry {
-            inverse: Inverse::Builtin("asinh"),
+            inverse: Inverse::Builtin(BuiltinId::Asinh),
             logvol_out: LogVol::At(|m, u| {
-                let a = build_call(m, "asinh", &[u]);
-                let ch = build_call(m, "cosh", &[a]);
-                build_call(m, "log", &[ch])
+                let a = graph::call(m, BuiltinId::Asinh, &[u]);
+                let ch = graph::call(m, BuiltinId::Cosh, &[a]);
+                graph::call(m, BuiltinId::Log, &[ch])
             }),
             domain: None,
             map: EndpointMap::Unary(f64::sinh),
@@ -2119,23 +2146,23 @@ static REGISTRY: &[(&str, UnaryEntry)] = &[
     // `sinh(u)²` overflowed f32 at `|u| ≳ 45.5` and `−ln(cosh u)` alone would only
     // move that to `≈ 88.7`.
     (
-        "asinh",
+        BuiltinId::Asinh,
         UnaryEntry {
-            inverse: Inverse::Builtin("sinh"),
+            inverse: Inverse::Builtin(BuiltinId::Sinh),
             logvol_out: LogVol::At(|m, u| {
-                let a = build_call(m, "abs", &[u]);
+                let a = graph::call(m, BuiltinId::Abs, &[u]);
                 // §11 "Literal values": a scalar literal carries no leading sign, so
                 // -2.0 is built as `neg(2.0)`, not a negative `Lit` atom.
                 let two_pos = m.alloc(Node::Lit(Scalar::Real(2.0)));
-                let mtwo = build_call(m, "neg", &[two_pos]);
-                let scaled = build_call(m, "mul", &[mtwo, a]);
-                let e = build_call(m, "exp", &[scaled]);
-                let l = build_call(m, "log1p", &[e]);
-                let s = build_call(m, "add", &[a, l]);
+                let mtwo = graph::call(m, BuiltinId::Neg, &[two_pos]);
+                let scaled = graph::call(m, BuiltinId::Mul, &[mtwo, a]);
+                let e = graph::call(m, BuiltinId::Exp, &[scaled]);
+                let l = graph::call(m, BuiltinId::Log1p, &[e]);
+                let s = graph::call(m, BuiltinId::Add, &[a, l]);
                 let two = m.alloc(Node::Lit(Scalar::Real(2.0)));
-                let ln2 = build_call(m, "log", &[two]);
-                let ln_cosh = build_call(m, "sub", &[s, ln2]);
-                build_call(m, "neg", &[ln_cosh])
+                let ln2 = graph::call(m, BuiltinId::Log, &[two]);
+                let ln_cosh = graph::call(m, BuiltinId::Sub, &[s, ln2]);
+                graph::call(m, BuiltinId::Neg, &[ln_cosh])
             }),
             domain: None,
             map: EndpointMap::Unary(f64::asinh),
@@ -2146,14 +2173,14 @@ static REGISTRY: &[(&str, UnaryEntry)] = &[
     // `tanh(atanh u)` at f32 `u = 1 − 1.2e-7`, making the term `−inf` and the whole
     // density `+inf`. Inverse atanh. Domain ℝ.
     (
-        "tanh",
+        BuiltinId::Tanh,
         UnaryEntry {
-            inverse: Inverse::Builtin("atanh"),
+            inverse: Inverse::Builtin(BuiltinId::Atanh),
             logvol_out: LogVol::At(|m, u| {
                 let two = m.alloc(Node::Lit(Scalar::Real(2.0)));
-                let sq = build_call(m, "pow", &[u, two]);
-                let neg_sq = build_call(m, "neg", &[sq]);
-                build_call(m, "log1p", &[neg_sq])
+                let sq = graph::call(m, BuiltinId::Pow, &[u, two]);
+                let neg_sq = graph::call(m, BuiltinId::Neg, &[sq]);
+                graph::call(m, BuiltinId::Log1p, &[neg_sq])
             }),
             domain: None,
             // Range (−1, 1), open at both (limits): `atanh(±1) = ±∞` and
@@ -2206,10 +2233,10 @@ const SQRT_EXPONENT: f64 = 0.5;
 /// Look `name` up in the shared [`REGISTRY`]. The ONE lookup both `pushfwd`
 /// entry points use — [`bare_bijection`] for the bare-builtin spelling and
 /// [`classify`] for the lambda/chain spelling — so their coverage cannot drift.
-fn unary_entry(name: &str) -> Option<(&'static str, &'static UnaryEntry)> {
+fn unary_entry(op: BuiltinId) -> Option<(BuiltinId, &'static UnaryEntry)> {
     REGISTRY
         .iter()
-        .find(|(n, _)| *n == name)
+        .find(|(n, _)| *n == op)
         .map(|(n, e)| (*n, e))
 }
 
@@ -2224,11 +2251,11 @@ fn unary_entry(name: &str) -> Option<(&'static str, &'static UnaryEntry)> {
 /// silently sub-probability measure.
 fn bare_bijection(
     m: &mut Module,
-    name: &str,
+    op: Option<BuiltinId>,
     f: NodeId,
     support: &ValueSet,
 ) -> Result<Option<Bijection>, RefuseError> {
-    let Some((op, entry)) = unary_entry(name) else {
+    let Some((op, entry)) = op.and_then(unary_entry) else {
         return Ok(None);
     };
     if let Some(domain) = entry.domain
@@ -2402,9 +2429,10 @@ fn flatten_chain(
 /// the placeholder), `Err` for a recognised builtin with no analytic inverse
 /// here (refuse-don't-mislower).
 fn classify(m: &Module, cur: NodeId, ph: Symbol) -> Result<Option<(ChainOp, NodeId)>, RefuseError> {
-    let (name, args) = match m.node(cur) {
+    let (op, args) = match m.node(cur) {
         Node::Call(c) => match c.head {
-            CallHead::Builtin(sym) => (m.resolve(sym).to_string(), c.args.to_vec()),
+            CallHead::Builtin(id) => (Some(id), c.args.to_vec()),
+            CallHead::Member(_) | CallHead::Unresolved(_) => (None, c.args.to_vec()),
             // A user-function application is not a recognised builtin forward op.
             CallHead::User(_) => return Ok(None),
         },
@@ -2417,16 +2445,16 @@ fn classify(m: &Module, cur: NodeId, ph: Symbol) -> Result<Option<(ChainOp, Node
     // log-volume are built later, at the op's OUTPUT in the inverse walk; `args[0]`
     // is returned only as the subterm to descend into.
     if args.len() == 1
-        && let Some((op, entry)) = unary_entry(&name)
+        && let Some((op, entry)) = op.and_then(unary_entry)
     {
         return Ok(Some((ChainOp::Registry { op, entry }, args[0])));
     }
-    match name.as_str() {
+    match op {
         // Affine multiply: exactly one independent coefficient (the scale `c`),
         // proven nonzero — `0.0 * u` collapses the forward map to the
         // constant 0, which is not injective (refuse rather than synthesize a
         // degenerate `f_inv = divide(acc, 0.0)`).
-        "mul" if args.len() == 2 => {
+        Some(BuiltinId::Mul) if args.len() == 2 => {
             match (
                 is_nonzero_coefficient(m, args[0], ph),
                 is_nonzero_coefficient(m, args[1], ph),
@@ -2444,7 +2472,7 @@ fn classify(m: &Module, cur: NodeId, ph: Symbol) -> Result<Option<(ChainOp, Node
         // (reciprocal) is out of the grammar. The denominator must also
         // be nonzero — `u / 0.0` is undefined everywhere (refuse rather than
         // synthesize a degenerate `f_inv = mul(acc, 0.0)`).
-        "divide" if args.len() == 2 => match (
+        Some(BuiltinId::Divide) if args.len() == 2 => match (
             !refs_placeholder(m, args[0], ph),
             is_nonzero_coefficient(m, args[1], ph),
         ) {
@@ -2456,7 +2484,7 @@ fn classify(m: &Module, cur: NodeId, ph: Symbol) -> Result<Option<(ChainOp, Node
             )),
         },
         // Affine add: exactly one independent operand (the shift `c`).
-        "add" if args.len() == 2 => match (
+        Some(BuiltinId::Add) if args.len() == 2 => match (
             !refs_placeholder(m, args[0], ph),
             !refs_placeholder(m, args[1], ph),
         ) {
@@ -2469,7 +2497,7 @@ fn classify(m: &Module, cur: NodeId, ph: Symbol) -> Result<Option<(ChainOp, Node
             )),
         },
         // Affine subtract: `u − c` (shift) or `c − u` (reflect+shift).
-        "sub" if args.len() == 2 => match (
+        Some(BuiltinId::Sub) if args.len() == 2 => match (
             !refs_placeholder(m, args[0], ph),
             !refs_placeholder(m, args[1], ph),
         ) {
@@ -2483,7 +2511,7 @@ fn classify(m: &Module, cur: NodeId, ph: Symbol) -> Result<Option<(ChainOp, Node
         },
         // An odd positive integer power is a bijection of the reals (§06), so it
         // composes like any other op.
-        "pow"
+        Some(BuiltinId::Pow)
             if args.len() == 2
                 && odd_power(m, args[1]).is_some_and(|k| k > 0)
                 && refs_placeholder(m, args[0], ph) =>
@@ -2494,7 +2522,7 @@ fn classify(m: &Module, cur: NodeId, ph: Symbol) -> Result<Option<(ChainOp, Node
         // exponents, on `nonnegreals`"), invertible only as the single top-level op
         // ([`derive_pow`], handled before the chain walk). Inside a composition its
         // input is an intermediate value this pass cannot bound.
-        "pow" => Err(refuse(
+        Some(BuiltinId::Pow) => Err(refuse(
             cur,
             m,
             "pow inside a composition is invertible here only with an odd positive integer \
@@ -2516,11 +2544,11 @@ fn classify(m: &Module, cur: NodeId, ph: Symbol) -> Result<Option<(ChainOp, Node
 fn apply_inverse(m: &mut Module, op: &ChainOp, acc: NodeId) -> NodeId {
     match op {
         ChainOp::Registry { entry, .. } => entry.inverse.at(m, acc),
-        ChainOp::MulBy(c) => build_call(m, "divide", &[acc, *c]),
-        ChainOp::DivBy(c) => build_call(m, "mul", &[acc, *c]),
-        ChainOp::AddConstant(c) => build_call(m, "sub", &[acc, *c]),
-        ChainOp::SubConstant(c) => build_call(m, "add", &[acc, *c]),
-        ChainOp::RSubConstant(c) => build_call(m, "sub", &[*c, acc]),
+        ChainOp::MulBy(c) => graph::call(m, BuiltinId::Divide, &[acc, *c]),
+        ChainOp::DivBy(c) => graph::call(m, BuiltinId::Mul, &[acc, *c]),
+        ChainOp::AddConstant(c) => graph::call(m, BuiltinId::Sub, &[acc, *c]),
+        ChainOp::SubConstant(c) => graph::call(m, BuiltinId::Add, &[acc, *c]),
+        ChainOp::RSubConstant(c) => graph::call(m, BuiltinId::Sub, &[*c, acc]),
         ChainOp::OddPow(k) => odd_pow_inverse(m, *k, acc),
     }
 }
@@ -2538,14 +2566,14 @@ fn local_logvol(m: &mut Module, op: &ChainOp, out: NodeId) -> Option<NodeId> {
         },
         // log|d/dz (c·z)| = log|c|.
         ChainOp::MulBy(c) => {
-            let absc = build_call(m, "abs", &[*c]);
-            Some(build_call(m, "log", &[absc]))
+            let absc = graph::call(m, BuiltinId::Abs, &[*c]);
+            Some(graph::call(m, BuiltinId::Log, &[absc]))
         }
         // log|d/dz (z/c)| = −log|c|.
         ChainOp::DivBy(c) => {
-            let absc = build_call(m, "abs", &[*c]);
-            let logabs = build_call(m, "log", &[absc]);
-            Some(build_call(m, "neg", &[logabs]))
+            let absc = graph::call(m, BuiltinId::Abs, &[*c]);
+            let logabs = graph::call(m, BuiltinId::Log, &[absc]);
+            Some(graph::call(m, BuiltinId::Neg, &[logabs]))
         }
         // Derivative ±1 ⇒ log|g'| = 0: contributes nothing to the sum.
         ChainOp::AddConstant(_) | ChainOp::SubConstant(_) | ChainOp::RSubConstant(_) => None,
@@ -2562,13 +2590,13 @@ fn odd_pow_inverse(m: &mut Module, k_node: NodeId, out: NodeId) -> NodeId {
         return out;
     }
     let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
-    let negative = build_call(m, "lt", &[out, zero]);
+    let negative = graph::call(m, BuiltinId::Lt, &[out, zero]);
     let minus_one = m.alloc(Node::Lit(Scalar::Real(-1.0)));
     let one = m.alloc(Node::Lit(Scalar::Real(1.0)));
-    let sign = build_call(m, "ifelse", &[negative, minus_one, one]);
-    let magnitude = build_call(m, "abs", &[out]);
+    let sign = graph::call(m, BuiltinId::Ifelse, &[negative, minus_one, one]);
+    let magnitude = graph::call(m, BuiltinId::Abs, &[out]);
     let root = pow_inverse(m, k as f64, magnitude);
-    build_call(m, "mul", &[sign, root])
+    graph::call(m, BuiltinId::Mul, &[sign, root])
 }
 
 /// `zᵏ`'s log-volume at its output `out` for an odd integer `k`:
@@ -2581,7 +2609,7 @@ fn odd_pow_logvol(m: &mut Module, k_node: NodeId, out: NodeId) -> Option<NodeId>
     if k == 1 {
         return None;
     }
-    let magnitude = build_call(m, "abs", &[out]);
+    let magnitude = graph::call(m, BuiltinId::Abs, &[out]);
     Some(pow_logvol_out(m, k_node, k as f64, magnitude))
 }
 
@@ -2664,7 +2692,7 @@ fn derive_pow(
 /// §06's "`sqrt` = `pow(_, 1/2)`" is one derivation, not two.
 fn pow_inverse(m: &mut Module, k: f64, point: NodeId) -> NodeId {
     let inv_exp = m.alloc(Node::Lit(Scalar::Real(1.0 / k)));
-    build_call(m, "pow", &[point, inv_exp])
+    graph::call(m, BuiltinId::Pow, &[point, inv_exp])
 }
 
 /// `pow(_, k)`'s log-volume at its OUTPUT `point`: `log|k| + ((k−1)/k)·log point`.
@@ -2675,12 +2703,12 @@ fn pow_inverse(m: &mut Module, k: f64, point: NodeId) -> NodeId {
 /// inside `abs`, `k` its value. Shared by [`derive_pow`] and the registry's `sqrt`
 /// entry.
 fn pow_logvol_out(m: &mut Module, k_node: NodeId, k: f64, point: NodeId) -> NodeId {
-    let abs_k = build_call(m, "abs", &[k_node]);
-    let log_abs_k = build_call(m, "log", &[abs_k]);
+    let abs_k = graph::call(m, BuiltinId::Abs, &[k_node]);
+    let log_abs_k = graph::call(m, BuiltinId::Log, &[abs_k]);
     let coeff = m.alloc(Node::Lit(Scalar::Real((k - 1.0) / k)));
-    let logx = build_call(m, "log", &[point]);
-    let term = build_call(m, "mul", &[coeff, logx]);
-    build_call(m, "add", &[log_abs_k, term])
+    let logx = graph::call(m, BuiltinId::Log, &[point]);
+    let term = graph::call(m, BuiltinId::Mul, &[coeff, logx]);
+    graph::call(m, BuiltinId::Add, &[log_abs_k, term])
 }
 
 /// Derive `(f_inv, logvol)` for a matrix-vector affine forward body
@@ -2765,11 +2793,11 @@ fn derive_matrix_affine(
     }
     // f_inv(y) = linsolve(L, sub(y, mu)) — solve L x = y − mu.
     let f_inv = lambda(m, |m, y| {
-        let diff = build_call(m, "sub", &[y, mu]);
-        build_call(m, "linsolve", &[l, diff])
+        let diff = graph::call(m, BuiltinId::Sub, &[y, mu]);
+        graph::call(m, BuiltinId::Linsolve, &[l, diff])
     });
     // logvol(_) = logabsdet(L) — constant; the argument is ignored.
-    let logvol = lambda(m, |m, _y| build_call(m, "logabsdet", &[l]));
+    let logvol = lambda(m, |m, _y| graph::call(m, BuiltinId::Logabsdet, &[l]));
     Ok(Some(Bijection { f_inv, logvol }))
 }
 
@@ -2878,10 +2906,10 @@ pub(crate) fn derive_locscale(
         }
         // f_inv(y) = linsolve(scale, y − shift); logvol(_) = logabsdet(scale).
         let f_inv = lambda(m, |m, y| {
-            let diff = build_call(m, "sub", &[y, shift]);
-            build_call(m, "linsolve", &[scale, diff])
+            let diff = graph::call(m, BuiltinId::Sub, &[y, shift]);
+            graph::call(m, BuiltinId::Linsolve, &[scale, diff])
         });
-        let logvol = lambda(m, |m, _y| build_call(m, "logabsdet", &[scale]));
+        let logvol = lambda(m, |m, _y| graph::call(m, BuiltinId::Logabsdet, &[scale]));
         return Ok(Bijection { f_inv, logvol });
     }
     if matches!(domain, Type::Scalar(_)) {
@@ -2924,12 +2952,12 @@ pub(crate) fn derive_locscale(
         }
         // f_inv(y) = (y − shift) / scale; logvol(_) = log|scale|.
         let f_inv = lambda(m, |m, y| {
-            let diff = build_call(m, "sub", &[y, shift]);
-            build_call(m, "divide", &[diff, scale])
+            let diff = graph::call(m, BuiltinId::Sub, &[y, shift]);
+            graph::call(m, BuiltinId::Divide, &[diff, scale])
         });
         let logvol = lambda(m, |m, _y| {
-            let abss = build_call(m, "abs", &[scale]);
-            build_call(m, "log", &[abss])
+            let abss = graph::call(m, BuiltinId::Abs, &[scale]);
+            graph::call(m, BuiltinId::Log, &[abss])
         });
         return Ok(Bijection { f_inv, logvol });
     }
@@ -3005,7 +3033,7 @@ fn derive_elementwise(
     // pure positional `broadcast(g, operand…)` form is this arm; a keyword data-arg
     // or a headless broadcast is not the recognised elementwise shape.
     let operands: Vec<NodeId> = {
-        let Some(c) = expect_builtin_call(m, body, "broadcast") else {
+        let Some(c) = graph::expect_call(m, body, BuiltinId::Broadcast) else {
             return Ok(None); // not a broadcast — this arm does not apply
         };
         if !c.named.is_empty() || c.args.is_empty() {
@@ -3037,7 +3065,7 @@ fn derive_elementwise(
     // `x .^ [1, 3]` is a per-cell exponent: a different power in each cell, which
     // no single cell map describes.
     if let [g, data, k] = operands[..]
-        && is_const_named(m, g, "pow")
+        && is_const_named(m, g, BuiltinId::Pow)
         && is_placeholder_ref(m, data, ph)
         && matches!(m.type_of(k), Some(Type::Array { .. }))
     {
@@ -3076,7 +3104,7 @@ fn derive_elementwise(
 /// derivation and the image gate both read the cell map here, so they agree.
 fn elementwise_cell(m: &mut Module, body: NodeId, ph: Symbol) -> Option<NodeId> {
     let args = {
-        let c = expect_builtin_call(m, body, "broadcast")?;
+        let c = graph::expect_call(m, body, BuiltinId::Broadcast)?;
         if !c.named.is_empty() {
             return None;
         }
@@ -3085,11 +3113,11 @@ fn elementwise_cell(m: &mut Module, body: NodeId, ph: Symbol) -> Option<NodeId> 
     match args[..] {
         [g, data] => is_placeholder_ref(m, data, ph).then_some(g),
         [g, data, k]
-            if is_const_named(m, g, "pow")
+            if is_const_named(m, g, BuiltinId::Pow)
                 && is_placeholder_ref(m, data, ph)
                 && !refs_placeholder(m, k, ph) =>
         {
-            Some(lambda(m, |m, y| build_call(m, "pow", &[y, k])))
+            Some(lambda(m, |m, y| graph::call(m, BuiltinId::Pow, &[y, k])))
         }
         _ => None,
     }
@@ -3130,7 +3158,7 @@ fn affine_add_operands(m: &Module, body: NodeId) -> Option<(NodeId, NodeId)> {
     };
     match m.resolve(sym) {
         "add" if c.args.len() == 2 => Some((c.args[0], c.args[1])),
-        "broadcast" if c.args.len() == 3 && is_const_named(m, c.args[0], "add") => {
+        "broadcast" if c.args.len() == 3 && is_const_named(m, c.args[0], BuiltinId::Add) => {
             Some((c.args[1], c.args[2]))
         }
         _ => None,
@@ -3147,7 +3175,7 @@ fn matrix_times_ph(m: &Module, id: NodeId, ph: Symbol) -> Option<NodeId> {
     let CallHead::Builtin(sym) = c.head else {
         return None;
     };
-    if m.resolve(sym) != "mul" || c.args.len() != 2 {
+    if sym != BuiltinId::Mul || c.args.len() != 2 {
         return None;
     }
     is_placeholder_ref(m, c.args[1], ph).then_some(c.args[0])
@@ -3155,8 +3183,8 @@ fn matrix_times_ph(m: &Module, id: NodeId, ph: Symbol) -> Option<NodeId> {
 
 /// Is `id` the bare builtin-operator constant `(%const <name>)` (e.g. the `add`
 /// operator passed as `broadcast`'s first argument)?
-fn is_const_named(m: &Module, id: NodeId, name: &str) -> bool {
-    matches!(m.node(id), Node::Const(sym) if m.resolve(*sym) == name)
+fn is_const_named(m: &Module, id: NodeId, op: BuiltinId) -> bool {
+    m.const_ref(id) == Some(ConstRef::Builtin(op))
 }
 
 /// Does the subtree at `id` reference the input placeholder `(%ref %local ph)`
@@ -3300,10 +3328,16 @@ fn domain_is_matrix(domain: &Type) -> bool {
 fn recognise(m: &Module, f: NodeId) -> Recognized {
     let f = crate::kernel::resolve_closed_reification(m, f).unwrap_or(f);
     match m.node(f) {
-        Node::Const(sym) => Recognized::BareConst(m.resolve(*sym).to_string()),
+        Node::Const(sym) => Recognized::BareConst {
+            op: match m.const_ref(f) {
+                Some(ConstRef::Builtin(op)) => Some(op),
+                _ => None,
+            },
+            name: m.resolve(*sym).to_string(),
+        },
         Node::Call(c) => {
             if let CallHead::Builtin(sym) = c.head
-                && m.resolve(sym) == "functionof"
+                && sym == BuiltinId::Functionof
                 && c.args.len() == 1
                 && let Some(Inputs::Spec(entries)) = &c.inputs
                 && entries.len() == 1
@@ -3329,7 +3363,7 @@ fn single_pow(m: &Module, body: NodeId, ph: Symbol) -> Option<NodeId> {
     let CallHead::Builtin(sym) = c.head else {
         return None;
     };
-    if m.resolve(sym) != "pow" || c.args.len() != 2 {
+    if sym != BuiltinId::Pow || c.args.len() != 2 {
         return None;
     }
     if !is_placeholder_ref(m, c.args[0], ph) {
@@ -3379,7 +3413,7 @@ pub(crate) fn wrap_functionof(
     ph: Symbol,
     body: NodeId,
 ) -> NodeId {
-    let functionof = m.intern("functionof");
+    let functionof = flatppl_core::BuiltinId::Functionof;
     m.alloc(Node::Call(Call {
         head: CallHead::Builtin(functionof),
         args: vec![body].into(),
@@ -3418,16 +3452,14 @@ fn literal_exponent(m: &Module, id: NodeId) -> Option<Scalar> {
     match m.node(id) {
         Node::Lit(lit @ (Scalar::Int(_) | Scalar::Real(_))) => Some(lit.clone()),
         Node::Call(c)
-            if matches!(c.head, CallHead::Builtin(sym) if m.resolve(sym) == "divide")
-                && c.args.len() == 2 =>
+            if matches!(c.head, CallHead::Builtin(BuiltinId::Divide)) && c.args.len() == 2 =>
         {
             let num = signed_literal(m, c.args[0])?;
             let den = signed_literal(m, c.args[1])?;
             Some(Scalar::Real(num / den))
         }
         Node::Call(c)
-            if matches!(c.head, CallHead::Builtin(sym) if m.resolve(sym) == "neg")
-                && c.args.len() == 1 =>
+            if matches!(c.head, CallHead::Builtin(BuiltinId::Neg)) && c.args.len() == 1 =>
         {
             match literal_exponent(m, c.args[0])? {
                 Scalar::Int(i) => Some(Scalar::Int(-i)),
@@ -3444,8 +3476,7 @@ fn signed_literal(m: &Module, id: NodeId) -> Option<f64> {
     match m.node(id) {
         Node::Lit(_) => literal_real(m, id),
         Node::Call(c)
-            if matches!(c.head, CallHead::Builtin(sym) if m.resolve(sym) == "neg")
-                && c.args.len() == 1 =>
+            if matches!(c.head, CallHead::Builtin(BuiltinId::Neg)) && c.args.len() == 1 =>
         {
             literal_real(m, c.args[0]).map(|x| -x)
         }
@@ -3461,7 +3492,7 @@ fn folded_exponent(m: &mut Module, k_node: NodeId) -> NodeId {
         Some(k) if is_quotient(m, k_node) => {
             let magnitude = m.alloc(Node::Lit(Scalar::Real(k.abs())));
             if k < 0.0 {
-                build_call(m, "neg", &[magnitude])
+                graph::call(m, BuiltinId::Neg, &[magnitude])
             } else {
                 magnitude
             }
@@ -3518,8 +3549,8 @@ fn half_ln_two_pi(m: &mut Module) -> NodeId {
     let two = m.alloc(Node::Lit(Scalar::Real(2.0)));
     let pi_sym = m.intern("pi");
     let pi = m.alloc(Node::Const(pi_sym));
-    let two_pi = build_call(m, "mul", &[two, pi]);
-    let ln_2pi = build_call(m, "log", &[two_pi]);
+    let two_pi = graph::call(m, BuiltinId::Mul, &[two, pi]);
+    let ln_2pi = graph::call(m, BuiltinId::Log, &[two_pi]);
     let half = m.alloc(Node::Lit(Scalar::Real(0.5)));
-    build_call(m, "mul", &[half, ln_2pi])
+    graph::call(m, BuiltinId::Mul, &[half, ln_2pi])
 }

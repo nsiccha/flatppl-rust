@@ -6,6 +6,7 @@ use flatppl_core::graph;
 use flatppl_core::{
     Binding, CallHead, Idx, Inputs, Module, Node, NodeId, Ref, RefNs, Scalar, Symbol,
 };
+use flatppl_core::{BuiltinId, ConstRef, DistId};
 
 use crate::{AnalysisError, CoordinatePrecision, InputPath, analyze_lowered_query};
 use flatppl_core::Type;
@@ -644,7 +645,7 @@ pub fn prepare_normal_coordinate_at_path(
             continue;
         };
         if let [family, _, point] = args.as_slice()
-            && matches!(m.node(*family),Node::Const(name) if m.resolve(*name)=="Normal")
+            && m.const_ref(*family) == Some(ConstRef::Builtin(BuiltinId::Dist(DistId::Normal)))
             && matches_point(m, *point, selected_ref.name, &path.fields, &all_boundary)
         {
             factors += term.multiplicity;
@@ -828,7 +829,8 @@ pub fn prepare_normal_coordinates(
                 let args = call(m, term.node, "builtin_logdensityof")?;
                 match args.as_slice() {
                     [family, _, point]
-                        if matches!(m.node(*family),Node::Const(name) if m.resolve(*name)=="Normal")
+                        if m.const_ref(*family)
+                            == Some(ConstRef::Builtin(BuiltinId::Dist(DistId::Normal)))
                             && matches_point(m, *point, selected, &path.fields, &all_boundary) =>
                     {
                         Some(term.multiplicity)

@@ -48,11 +48,12 @@
 
 use crate::density::broadcast::{Lift, cell_input, closed_function, map_body, placeholder};
 use crate::density::{
-    build_call, build_record, known_type, lower_measure_density_at_point, refuse,
-    trajectory_static_len,
+    build_record, known_type, lower_measure_density_at_point, refuse, trajectory_static_len,
 };
 use crate::kernel::resolve_reified;
 use crate::refuse::RefuseError;
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
 use flatppl_core::{Binding, Dim, Module, Node, NodeId, Ref, RefNs, Scalar, ScalarType, Type};
 
 /// Lower `logdensityof(markovchain(K, init, n), v)`.
@@ -61,12 +62,12 @@ pub(crate) fn lower_markovchain(
     node: NodeId,
     v: NodeId,
 ) -> Result<NodeId, RefuseError> {
-    lower_chain(m, node, v, "markovchain")
+    lower_chain(m, node, v, BuiltinId::Markovchain)
 }
 
 /// Lower `logdensityof(kscan(K, init, xs), v)`.
 pub(crate) fn lower_kscan(m: &mut Module, node: NodeId, v: NodeId) -> Result<NodeId, RefuseError> {
-    lower_chain(m, node, v, "kscan")
+    lower_chain(m, node, v, BuiltinId::Kscan)
 }
 
 /// A chain call's checked arguments: `op` is `"markovchain"` (kernel, init, `n`,
@@ -83,8 +84,8 @@ struct ChainParts {
     state: Type,
 }
 
-fn chain_parts(m: &mut Module, node: NodeId, op: &str) -> Result<ChainParts, RefuseError> {
-    let per_step_input = op == "kscan";
+fn chain_parts(m: &mut Module, node: NodeId, op: BuiltinId) -> Result<ChainParts, RefuseError> {
+    let per_step_input = op == BuiltinId::Kscan;
     // `kscan`'s `xs` is a leading argument like `markovchain`'s `n`; only `p` binds
     // through the callback-parameter rule.
     let lead = 3;
@@ -205,7 +206,12 @@ fn chain_parts(m: &mut Module, node: NodeId, op: &str) -> Result<ChainParts, Ref
 }
 
 /// The shared trajectory density.
-fn lower_chain(m: &mut Module, node: NodeId, v: NodeId, op: &str) -> Result<NodeId, RefuseError> {
+fn lower_chain(
+    m: &mut Module,
+    node: NodeId,
+    v: NodeId,
+    op: BuiltinId,
+) -> Result<NodeId, RefuseError> {
     let ChainParts {
         k_arg,
         init,
@@ -228,15 +234,15 @@ fn lower_chain(m: &mut Module, node: NodeId, v: NodeId, op: &str) -> Result<Node
     let mut inputs = vec![(prev_label, prev_ref), (cur_label, cur_ref)];
     // Inside an enclosing map `v` is a bare cell, whose kind a static `cat`
     // check cannot see. A selection from it is visibly a vector.
-    let head = build_call(m, "vector", &[init]);
+    let head = graph::call(m, BuiltinId::Vector, &[init]);
     let shifted = if n == 1 {
         head
     } else {
         let count = m.alloc(Node::Lit(Scalar::Int(n as i64 - 1)));
-        let zeros = build_call(m, "zeros", &[count]);
-        let indices = build_call(m, "indicesof0", &[zeros]);
-        let leading = build_call(m, "get0", &[v, indices]);
-        build_call(m, "cat", &[head, leading])
+        let zeros = graph::call(m, BuiltinId::Zeros, &[count]);
+        let indices = graph::call(m, BuiltinId::Indicesof0, &[zeros]);
+        let leading = graph::call(m, BuiltinId::Get0, &[v, indices]);
+        graph::call(m, BuiltinId::Cat, &[head, leading])
     };
     let mut args = vec![shifted, v];
     let mut step_extras = Vec::with_capacity(extras.len());
@@ -244,7 +250,7 @@ fn lower_chain(m: &mut Module, node: NodeId, v: NodeId, op: &str) -> Result<Node
         step_extras.push(match position {
             Some(1) => {
                 let idx = m.alloc(Node::Lit(Scalar::Int(0)));
-                build_call(m, "get0", &[extra, idx])
+                graph::call(m, BuiltinId::Get0, &[extra, idx])
             }
             Some(_) => cell_input(m, extra, &mut inputs, &mut args)?,
             None => extra,
@@ -254,7 +260,7 @@ fn lower_chain(m: &mut Module, node: NodeId, v: NodeId, op: &str) -> Result<Node
     // The cell IS this step measure's own variate, supplied by the point.
     let body = lower_measure_density_at_point(m, step, cur)?;
     let terms = map_body(m, body, inputs, args, 1);
-    Ok(build_call(m, "sum", &[terms]))
+    Ok(graph::call(m, BuiltinId::Sum, &[terms]))
 }
 
 /// The static length of `kscan`'s sequence `xs`: `Some(Some(len))` for a
@@ -299,7 +305,7 @@ pub(crate) fn lower_chain_sample(
     m: &mut Module,
     node: NodeId,
     rng: NodeId,
-    op: &str,
+    op: BuiltinId,
 ) -> Result<(NodeId, NodeId), RefuseError> {
     let ChainParts {
         k_arg,
@@ -328,7 +334,7 @@ pub(crate) fn lower_chain_sample(
         step_extras.push(match position {
             Some(1) => {
                 let idx = m.alloc(Node::Lit(Scalar::Int(0)));
-                build_call(m, "get0", &[extra, idx])
+                graph::call(m, BuiltinId::Get0, &[extra, idx])
             }
             Some(_) => {
                 if let Some(Type::Table { columns, .. }) = known_type(m, extra) {
@@ -357,7 +363,7 @@ pub(crate) fn lower_chain_sample(
         let (label, reference, _) = placeholder(m, Type::Scalar(ScalarType::Real));
         inputs.push((label, reference));
         let count = m.alloc(Node::Lit(Scalar::Int(n as i64)));
-        args.push(build_call(m, "zeros", &[count]));
+        args.push(graph::call(m, BuiltinId::Zeros, &[count]));
     }
     let prev = field(m, carry, "state");
     m.set_type(prev, state);
@@ -370,17 +376,17 @@ pub(crate) fn lower_chain_sample(
     let start = build_record(m, &[(state_name, init), (rng_name, rng)]);
     let mut scan_args = vec![function, start];
     scan_args.extend(sequences);
-    let scan = build_call(m, "scan", &scan_args);
+    let scan = graph::call(m, BuiltinId::Scan, &scan_args);
     let traj = bind_fresh(m, scan, "chain_sample");
     let value = field(m, traj, "state");
     let states = field(m, traj, "rng");
     let last = m.alloc(Node::Lit(Scalar::Int(n as i64 - 1)));
-    Ok((value, build_call(m, "get0", &[states, last])))
+    Ok((value, graph::call(m, BuiltinId::Get0, &[states, last])))
 }
 
 fn field(m: &mut Module, record: NodeId, name: &str) -> NodeId {
     let key = m.alloc(Node::Lit(Scalar::Str(name.into())));
-    build_call(m, "get", &[record, key])
+    graph::call(m, BuiltinId::Get, &[record, key])
 }
 
 /// Bind `rhs` to a fresh synthetic name, so each reader shares one evaluation.

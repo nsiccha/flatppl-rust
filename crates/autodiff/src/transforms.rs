@@ -1,13 +1,15 @@
-use flatppl_core::graph::expect_builtin_call;
-use flatppl_core::{Call, Module, Node, NodeId};
+use flatppl_core::BuiltinId;
+use flatppl_core::DistId;
+use flatppl_core::graph;
+use flatppl_core::{Call, ConstRef, Module, NodeId};
 
-use crate::{Key, Query};
+use crate::{Boundary, Key};
 
 pub(super) fn args(
     module: &Module,
-    query: &Query<'_>,
+    query: &Boundary,
     call: &Call,
-    op: &str,
+    op: Option<BuiltinId>,
 ) -> Option<(&'static str, Vec<NodeId>)> {
     let &[kernel, parameters, value] = call.args.as_ref() else {
         return None;
@@ -15,30 +17,50 @@ pub(super) fn args(
     if !call.named.is_empty() {
         return None;
     }
-    let Node::Const(kernel) = module.node(kernel) else {
+    let Some(ConstRef::Builtin(kernel)) = module.const_ref(kernel) else {
         return None;
     };
     let normal = &["mu", "sigma"][..];
     let cauchy = &["location", "scale"][..];
-    let (rule, fields): (&str, &[&str]) = match (op, module.resolve(*kernel)) {
-        ("builtin_touniform", "Normal") => ("Normal CDF", normal),
-        ("builtin_touniform", "Cauchy") => ("Cauchy CDF", cauchy),
-        ("builtin_touniform", "Exponential") => ("Exponential CDF", &["rate"]),
-        ("builtin_touniform", "Logistic") => ("Logistic CDF", &["mu", "s"]),
-        ("builtin_touniform", "LogNormal") => ("LogNormal CDF", normal),
-        ("builtin_tonormal", "LogNormal") => ("LogNormal to normal", normal),
-        ("builtin_fromnormal", "LogNormal") => ("LogNormal from normal", normal),
-        ("builtin_tonormal", "Normal") => ("Normal to normal", normal),
-        ("builtin_fromnormal", "Normal") => ("Normal from normal", normal),
-        ("builtin_fromuniform", "Cauchy") => ("Cauchy quantile", cauchy),
-        ("builtin_fromuniform", "Exponential") => ("Exponential quantile", &["rate"]),
-        ("builtin_fromuniform", "Logistic") => ("Logistic quantile", &["mu", "s"]),
+    let (rule, fields): (&str, &[&str]) = match (op?, kernel) {
+        (BuiltinId::BuiltinTouniform, BuiltinId::Dist(DistId::Normal)) => ("Normal CDF", normal),
+        (BuiltinId::BuiltinTouniform, BuiltinId::Dist(DistId::Cauchy)) => ("Cauchy CDF", cauchy),
+        (BuiltinId::BuiltinTouniform, BuiltinId::Dist(DistId::Exponential)) => {
+            ("Exponential CDF", &["rate"])
+        }
+        (BuiltinId::BuiltinTouniform, BuiltinId::Dist(DistId::Logistic)) => {
+            ("Logistic CDF", &["mu", "s"])
+        }
+        (BuiltinId::BuiltinTouniform, BuiltinId::Dist(DistId::LogNormal)) => {
+            ("LogNormal CDF", normal)
+        }
+        (BuiltinId::BuiltinTonormal, BuiltinId::Dist(DistId::LogNormal)) => {
+            ("LogNormal to normal", normal)
+        }
+        (BuiltinId::BuiltinFromnormal, BuiltinId::Dist(DistId::LogNormal)) => {
+            ("LogNormal from normal", normal)
+        }
+        (BuiltinId::BuiltinTonormal, BuiltinId::Dist(DistId::Normal)) => {
+            ("Normal to normal", normal)
+        }
+        (BuiltinId::BuiltinFromnormal, BuiltinId::Dist(DistId::Normal)) => {
+            ("Normal from normal", normal)
+        }
+        (BuiltinId::BuiltinFromuniform, BuiltinId::Dist(DistId::Cauchy)) => {
+            ("Cauchy quantile", cauchy)
+        }
+        (BuiltinId::BuiltinFromuniform, BuiltinId::Dist(DistId::Exponential)) => {
+            ("Exponential quantile", &["rate"])
+        }
+        (BuiltinId::BuiltinFromuniform, BuiltinId::Dist(DistId::Logistic)) => {
+            ("Logistic quantile", &["mu", "s"])
+        }
         _ => return None,
     };
     let Key::Node(parameters) = query.key(module, parameters).ok()? else {
         return None;
     };
-    let record = expect_builtin_call(module, parameters, "record")?;
+    let record = graph::expect_call(module, parameters, BuiltinId::Record)?;
     let mut args = fields
         .iter()
         .map(|name| {

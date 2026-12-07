@@ -137,7 +137,7 @@ fn builtin_callee_head(m: &Module, id: NodeId) -> Option<CallHead> {
         return None;
     };
     match m.node(crate::density::resolve_ref_chain(m, callee).0) {
-        Node::Const(sym) => Some(CallHead::Builtin(*sym)),
+        Node::Const(sym) => Some(CallHead::of_symbol(m, *sym)),
         _ => None,
     }
 }
@@ -189,7 +189,7 @@ pub(crate) fn expand_composed_call(m: &mut Module, id: NodeId) -> Option<NodeId>
             Some(m.alloc(Node::Call(call)))
         }
         "broadcasted" => {
-            call.head = CallHead::Builtin(m.intern("broadcast"));
+            call.head = CallHead::Builtin(flatppl_core::BuiltinId::Broadcast);
             call.args = std::iter::once(first)
                 .chain(call.args.iter().copied())
                 .collect();

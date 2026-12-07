@@ -1,6 +1,8 @@
 //! §09 distances expressed through broadcasts, reductions, and scalar math.
 
 use super::*;
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
 
 pub(super) fn lower_function(m: &mut Module, args: &[NodeId], member: &str) -> Option<NodeId> {
     match (member, args) {
@@ -9,16 +11,16 @@ pub(super) fn lower_function(m: &mut Module, args: &[NodeId], member: &str) -> O
         ("minkowski", [u, v, p]) => {
             let delta = broadcast(m, "sub", &[*u, *v]);
             let delta = broadcast(m, "abs", &[delta]);
-            let scale = build_call(m, "maximum", &[delta]);
+            let scale = graph::call(m, BuiltinId::Maximum, &[delta]);
             let zero = lit(m, 0.0);
             let one = lit(m, 1.0);
-            let positive = build_call(m, "gt", &[scale, zero]);
-            let safe = build_call(m, "ifelse", &[positive, scale, one]);
+            let positive = graph::call(m, BuiltinId::Gt, &[scale, zero]);
+            let safe = graph::call(m, BuiltinId::Ifelse, &[positive, scale, one]);
             let normalized = broadcast(m, "divide", &[delta, safe]);
             let powers = broadcast(m, "pow", &[normalized, *p]);
-            let total = build_call(m, "sum", &[powers]);
+            let total = graph::call(m, BuiltinId::Sum, &[powers]);
             let inverse = divide(m, one, *p);
-            let norm = build_call(m, "pow", &[total, inverse]);
+            let norm = graph::call(m, BuiltinId::Pow, &[total, inverse]);
             Some(mul(m, safe, norm))
         }
         ("jensenshannon", [u, v]) => Some(jensen_shannon(m, *u, *v)),
@@ -64,16 +66,16 @@ fn jensen_shannon(m: &mut Module, u: NodeId, v: NodeId) -> NodeId {
     let four = mul(m, two, two);
     let weighted = broadcast(m, "mul", &[sum, value]);
     let weighted = broadcast(m, "divide", &[weighted, four]);
-    let total = build_call(m, "sum", &[weighted]);
-    build_call(m, "sqrt", &[total])
+    let total = graph::call(m, BuiltinId::Sum, &[weighted]);
+    graph::call(m, BuiltinId::Sqrt, &[total])
 }
 
 fn cross(m: &mut Module, distance: NodeId, x: NodeId, y: NodeId) -> NodeId {
     let zero = m.alloc(Node::Lit(Scalar::Int(0)));
     let one = m.alloc(Node::Lit(Scalar::Int(1)));
-    let rows = build_call(m, "addaxes", &[x, zero, one]);
-    let columns = build_call(m, "addaxes", &[y, one, zero]);
-    build_call(m, "broadcast", &[distance, rows, columns])
+    let rows = graph::call(m, BuiltinId::Addaxes, &[x, zero, one]);
+    let columns = graph::call(m, BuiltinId::Addaxes, &[y, one, zero]);
+    graph::call(m, BuiltinId::Broadcast, &[distance, rows, columns])
 }
 
 fn broadcast(m: &mut Module, name: &str, args: &[NodeId]) -> NodeId {
@@ -81,5 +83,5 @@ fn broadcast(m: &mut Module, name: &str, args: &[NodeId]) -> NodeId {
     let head = m.alloc(Node::Const(name));
     let mut args = args.to_vec();
     args.insert(0, head);
-    build_call(m, "broadcast", &args)
+    graph::call(m, BuiltinId::Broadcast, &args)
 }

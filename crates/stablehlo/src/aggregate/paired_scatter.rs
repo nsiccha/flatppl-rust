@@ -1,4 +1,5 @@
 //! Fuse a word-masked quotient followed by an additive row scatter.
+use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{Dim, Inputs, Node, NodeId, Scalar, ScalarType, Type};
 
 use crate::emitter::Emitter;
@@ -174,7 +175,7 @@ fn full_rows_matrix(e: &Emitter, node: NodeId) -> Option<NodeId> {
     };
     if !matches!(e.node(m), Node::Ref(r) if r == matrix_parameter)
         || !matches!(e.node(r), Node::Ref(r) if r == row_parameter)
-        || !matches!(e.node(all), Node::Const(s) if e.resolve(*s) == "all")
+        || e.const_ref(all) != Some(ConstRef::Builtin(BuiltinId::All))
     {
         return None;
     }

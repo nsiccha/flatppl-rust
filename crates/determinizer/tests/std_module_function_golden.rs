@@ -224,7 +224,7 @@ fn a_member_call_nested_in_a_member_argument_lowers() {
 }
 
 // A member reached through a binding hop (`f = hep.kallen; f(...)`) is the same
-// callee shape `density::std_module_ctor_sym` follows for a distribution member.
+// callee shape `graph::constructor_id` follows for a distribution member.
 // The now-dead `f` binding still holds the ref (nothing calls it), so the check is
 // that the CALL is gone — `lower`'s `is_flatpdl` assertion is what proves that.
 #[test]

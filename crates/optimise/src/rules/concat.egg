@@ -56,3 +56,8 @@
       ((union r (T "addaxes" v (Integer 1) (Integer 0)))) :ruleset concat :name "concat.singleton-rowstack-axis")
 (rule ((fixed-singleton-stack r "colstack" v) (real-vector v n) (real-matrix r n 1))
       ((union r (T "addaxes" v (Integer 0) (Integer 1)))) :ruleset concat :name "concat.singleton-colstack-axis")
+
+; Stacking every row (column) of a matrix again, in order, is the matrix.
+(relation restacked-matrix (Expr Expr))
+(rule ((restacked-matrix r x) (type-id r ty) (type-id x ty))
+      ((union r x)) :ruleset concat :name "concat.restack-every-row")

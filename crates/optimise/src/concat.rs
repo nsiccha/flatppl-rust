@@ -1,7 +1,11 @@
-//! Identify written scalar reads and singleton stacks of real arrays.
+//! Identify written scalar reads, singleton stacks of real arrays, and stacks of every row
+//! or column of a matrix.
 
-use flatppl_core::graph::expect_builtin_call;
-use flatppl_core::{Dim, Module, NamedKind, Node, NodeId, Phase, Scalar, ScalarType, Type};
+use flatppl_core::graph::{expect_builtin_call, expect_call};
+use flatppl_core::{
+    BuiltinId, ConstRef, Dim, Module, NamedKind, Node, NodeId, Phase, RefNs, Scalar, ScalarType,
+    Type,
+};
 
 use crate::engine::{Fact, FactArg};
 use crate::types::fact;
@@ -220,4 +224,70 @@ fn literal_part(m: &Module, node: NodeId, resolve: impl Fn(NodeId) -> Option<Nod
                 && call.inputs.is_none()
                 && call.args.iter().copied().all(is_literal)
         })
+}
+
+/// `M` when `id` is `rowstack([M[1, :], ..., M[n, :]])` with `n` the row count of `M`
+/// (`colstack` of every column). Stacking every row again, in order, is the matrix.
+pub(super) fn restacked_matrix(
+    m: &Module,
+    id: NodeId,
+    resolve: impl Fn(NodeId) -> Option<NodeId>,
+) -> Option<NodeId> {
+    let (columns, stack) = if let Some(stack) = expect_call(m, id, BuiltinId::Rowstack) {
+        (false, stack)
+    } else {
+        (true, expect_call(m, id, BuiltinId::Colstack)?)
+    };
+    let [wrapper] = *stack.args else {
+        return None;
+    };
+    if !stack.named.is_empty() || stack.inputs.is_some() {
+        return None;
+    }
+    let container = expect_call(m, resolve(wrapper)?, BuiltinId::Vector)?;
+    if !container.named.is_empty() || container.inputs.is_some() {
+        return None;
+    }
+    let mut matrix = None;
+    for (index, &part) in (1..).zip(container.args.iter()) {
+        let read = expect_call(m, resolve(part)?, BuiltinId::Get)?;
+        let [source, row, column] = *read.args else {
+            return None;
+        };
+        if !read.named.is_empty() || read.inputs.is_some() {
+            return None;
+        }
+        let (picked, kept) = if columns {
+            (column, row)
+        } else {
+            (row, column)
+        };
+        if *m.node(resolve(picked)?) != Node::Lit(Scalar::Int(index))
+            || m.const_ref(kept) != Some(ConstRef::Builtin(BuiltinId::All))
+        {
+            return None;
+        }
+        // An input is a cut, so `resolve` gives none: name the matrix by its reference then.
+        let resolved = match resolve(source) {
+            Some(id) => Ok(id),
+            None => match m.node(source) {
+                Node::Ref(reference) if reference.ns == RefNs::SelfMod => Err(reference.name),
+                _ => return None,
+            },
+        };
+        match matrix {
+            None => matrix = Some((source, resolved)),
+            Some((_, seen)) if seen == resolved => {}
+            Some(_) => return None,
+        }
+    }
+    let (source, _) = matrix?;
+    let Type::Array { shape, .. } = m.type_of(source)? else {
+        return None;
+    };
+    let [Dim::Static(rows), Dim::Static(cols)] = **shape else {
+        return None;
+    };
+    let count = if columns { cols } else { rows };
+    (usize::try_from(count).ok()? == container.args.len()).then_some(source)
 }

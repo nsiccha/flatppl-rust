@@ -4,6 +4,7 @@ use super::{
     MAX_CATEGORIES, Module, Node, NodeId, Scalar, Symbol, call, fixed_counts, fixed_values, resolve,
 };
 use crate::sufficient_statistics::{Expr, map, materialize, multivariate::vector};
+use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{ScalarType, Type};
 use std::collections::HashSet;
 
@@ -25,11 +26,10 @@ impl<'a> Graph<'a> {
             .ok()
     }
 
-    fn mapped<const N: usize>(&self, id: NodeId, name: &str) -> Option<[NodeId; N]> {
+    fn mapped<const N: usize>(&self, id: NodeId, op: BuiltinId) -> Option<[NodeId; N]> {
         let call = call(self.m, self.root(id), "broadcast")?;
         let (head, args) = call.args.split_first()?;
-        matches!(self.m.node(*head), Node::Const(symbol) if self.m.resolve(*symbol) == name)
-            .then(|| args.try_into().ok())?
+        (self.m.const_ref(*head) == Some(ConstRef::Builtin(op))).then(|| args.try_into().ok())?
     }
 
     fn number(&self, id: NodeId) -> Option<f64> {
@@ -52,19 +52,19 @@ impl<'a> Graph<'a> {
 
     /// Read the complete range and integrality check constructed by label_counts.
     fn range(&self, flags: NodeId) -> Option<(NodeId, i64, u32, bool)> {
-        let [low, high] = self.mapped(flags, "land")?;
-        let (low, high, whole) = match self.mapped(low, "land") {
+        let [low, high] = self.mapped(flags, BuiltinId::Land)?;
+        let (low, high, whole) = match self.mapped(low, BuiltinId::Land) {
             Some([a, b]) => (a, b, Some(high)),
             None => (low, high, None),
         };
-        let [data, first] = self.mapped(low, "ge")?;
-        let [also_data, last] = self.mapped(high, "le")?;
+        let [data, first] = self.mapped(low, BuiltinId::Ge)?;
+        let [also_data, last] = self.mapped(high, BuiltinId::Le)?;
         if !self.same(data, also_data) {
             return None;
         }
         if let Some(whole) = whole {
-            let [lhs, floor] = self.mapped(whole, "le")?;
-            let [rhs] = self.mapped(floor, "floor")?;
+            let [lhs, floor] = self.mapped(whole, BuiltinId::Le)?;
+            let [rhs] = self.mapped(floor, BuiltinId::Floor)?;
             if !self.same(data, lhs) || !self.same(data, rhs) {
                 return None;
             }
@@ -91,7 +91,7 @@ pub(in crate::sufficient_statistics) fn fold(
     boundary: &HashSet<Symbol>,
 ) -> Option<NodeId> {
     let graph = Graph { m, boundary };
-    let cast = graph.mapped::<1>(rhs, "real");
+    let cast = graph.mapped::<1>(rhs, BuiltinId::Real);
     let root = cast.map_or(rhs, |[inner]| inner);
     let (data, first, d, integer, histogram) = if let Some([flags]) = graph.args(root, "lall") {
         if cast.is_some() {
@@ -102,9 +102,9 @@ pub(in crate::sufficient_statistics) fn fold(
     } else {
         let [edges, labels] = graph.args(root, "bincounts")?;
         let [start, stop, size] = graph.args(edges, "linspace")?;
-        let shifted = graph.mapped::<2>(labels, "sub");
+        let shifted = graph.mapped::<2>(labels, BuiltinId::Sub);
         let selected = shifted.map_or(labels, |[selected, _]| selected);
-        let [flags, raw, below] = graph.mapped(selected, "ifelse")?;
+        let [flags, raw, below] = graph.mapped(selected, BuiltinId::Ifelse)?;
         let (data, first, d, integer) = graph.range(flags)?;
         let shift = match shifted {
             Some([_, shift]) => graph.number(shift)?,

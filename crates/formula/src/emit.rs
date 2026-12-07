@@ -387,7 +387,7 @@ pub(crate) fn model_with_forecast(
         let weights = b.self_ref("weights_data");
         let weighted = broadcast(&mut b, "mul", &[weights, pointwise]);
         let score = b.call("sum", &[weighted]);
-        let head = b.sym("functionof");
+        let head = flatppl_core::BuiltinId::Functionof;
         let name = b.sym("point");
         let weight = b.m.alloc(Node::Call(Call {
             head: CallHead::Builtin(head),
@@ -1193,9 +1193,9 @@ pub(crate) fn parameter_function(
             )
         })
         .collect::<Vec<_>>();
-    let head = b.sym(head);
+    let head = CallHead::bare(b.m, head);
     b.m.alloc(Node::Call(Call {
-        head: CallHead::Builtin(head),
+        head,
         args: vec![body].into(),
         named: Box::default(),
         inputs: Some(Inputs::Spec(inputs.into())),
@@ -1267,7 +1267,7 @@ fn pointwise_log_likelihood(b: &mut Builder<'_>, recipe: &Recipe, scale: Option<
         let law = recipe.family.observation(b, observation, true);
         crate::response::score(b, &recipe.formula, law, value, &score_inputs)
     };
-    let head = b.sym("functionof");
+    let head = flatppl_core::BuiltinId::Functionof;
     let row_score = b.m.alloc(Node::Call(Call {
         head: CallHead::Builtin(head),
         args: Box::new([score]),

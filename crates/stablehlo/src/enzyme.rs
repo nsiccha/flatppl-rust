@@ -13,7 +13,7 @@ impl Emitter<'_> {
     /// Slice-product fusion reassociates chains whose factors are slices of one
     /// tensor. Closed-form polynomial helpers have at most one slice factor per
     /// chain, so the dot form there would only add lift reshapes.
-    pub(crate) fn native_products(&mut self, lower: impl FnOnce(&mut Self) -> Value) -> Value {
+    pub(crate) fn native_products<T>(&mut self, lower: impl FnOnce(&mut Self) -> T) -> T {
         let restricted = std::mem::replace(&mut self.restrict_enzyme_compatible, false);
         let value = lower(self);
         self.restrict_enzyme_compatible = restricted;

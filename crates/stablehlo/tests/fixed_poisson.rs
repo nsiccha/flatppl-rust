@@ -85,3 +85,110 @@ fn grouped_poisson_excludes_runtime_rows_shared_cells_and_other_profiles() {
         assert!(!lower(&source, &opts).contains("stablehlo.case"));
     }
 }
+
+/// Where a log rate leaves the compact range, the grouped score falls back to
+/// the original cells. They score from the log rate, so a rate that overflows
+/// keeps the Poisson limit instead of `y * log(inf) - inf`.
+#[test]
+fn grouped_poisson_falls_back_to_the_log_rate_density() {
+    let mut module = flatppl_syntax::parse(&query("", "", 64)).unwrap();
+    let diagnostics = flatppl_infer::infer(&mut module);
+    assert!(
+        diagnostics.iter().all(|d| d.severity != Severity::Error),
+        "{diagnostics:?}"
+    );
+    let roots = [module.intern("inputs"), module.intern("outputs")];
+    let optimised = flatppl_optimise::optimise_stablehlo(
+        &module,
+        Some(&roots),
+        flatppl_optimise::Target::Cpu,
+        flatppl_optimise::Dtype::F64,
+        true,
+    )
+    .expect("the grouped score applies");
+    let printed = flatppl_syntax::print(&optimised);
+    let fallback = printed
+        .split_once("ifelse(")
+        .expect("the grouped score keeps its guard")
+        .1;
+    assert!(fallback.contains("%density_poisson_log"), "{printed}");
+}
+
+/// A module whose only law is a broadcast density with a link still runs the
+/// StableHLO link rules: no other head of the module starts the optimiser.
+#[test]
+fn a_lone_broadcast_link_law_reaches_the_link_rules() {
+    for law in ["exp.([eta, eta])", "exp.(etas)"] {
+        let source = format!(
+            "eta = elementof(reals)\netas = elementof(cartpow(reals, 2))\ninputs = (eta, etas)\n\
+             outputs = sum(builtin_logdensityof.(Poisson, broadcast(record, rate = {law}), [2, 2]))\n"
+        );
+        let mut module = flatppl_syntax::parse(&source).unwrap();
+        let diagnostics = flatppl_infer::infer(&mut module);
+        assert!(
+            diagnostics.iter().all(|d| d.severity != Severity::Error),
+            "{diagnostics:?}"
+        );
+        let roots = [module.intern("inputs"), module.intern("outputs")];
+        let optimised = flatppl_optimise::optimise_stablehlo(
+            &module,
+            Some(&roots),
+            flatppl_optimise::Target::Cpu,
+            flatppl_optimise::Dtype::F64,
+            true,
+        )
+        .unwrap_or_else(|| panic!("{law}: the optimiser does not run"));
+        let printed = flatppl_syntax::print(&optimised);
+        assert!(printed.contains("%density_poisson_log"), "{printed}");
+    }
+}
+
+/// A target may evaluate the arm the guard does not take. Every rate of the
+/// grouped arm is the exp of a log rate selected by the guard, so no exp in
+/// that arm sees a log rate outside the compact range, where an overflowed
+/// exp would give a nan derivative through its zero cotangent.
+#[test]
+fn the_grouped_arm_reads_its_log_rates_through_the_guard() {
+    let source = query("", "", 64);
+    for dtype in [Dtype::F32, Dtype::F64] {
+        let mlir = lower(
+            &source,
+            &EmitOptions {
+                dtype,
+                ..Default::default()
+            },
+        );
+        let case = mlir
+            .split_once("\"stablehlo.case\"")
+            .expect("the grouped score keeps its case")
+            .1;
+        // The second region is the grouped arm.
+        let grouped = case.split_once("}, {").expect("the case has two regions").1;
+        let grouped = grouped.split_once("stablehlo.return").unwrap().0;
+        let defined_by_select = |operand: &str| {
+            grouped.lines().any(|line| {
+                line.trim_start()
+                    .starts_with(&format!("{operand} = stablehlo.select"))
+            })
+        };
+        let operands: Vec<&str> = grouped
+            .lines()
+            .filter_map(|line| {
+                line.split_once("stablehlo.exponential ")
+                    .map(|(_, rest)| rest)
+            })
+            .map(|rest| rest.split([' ', ':']).next().unwrap())
+            .collect();
+        assert_eq!(
+            operands.len(),
+            2,
+            "one exp for the summaries, one for the native rows:\n{grouped}"
+        );
+        for operand in operands {
+            assert!(
+                defined_by_select(operand),
+                "{operand} is not guarded:\n{grouped}"
+            );
+        }
+    }
+}

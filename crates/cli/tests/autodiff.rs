@@ -138,6 +138,31 @@ outputs = logdensityof(measure, 0.45)
 }
 
 #[test]
+#[cfg(feature = "stablehlo")]
+fn bessel_y_order_emits_real_scan_state() {
+    let dir = common::Scratch::new("bessel-order");
+    let model = dir.path("model.flatppl");
+    std::fs::write(
+        &model,
+        "sf = standard_module(\"special-functions\", \"0.1\")\n\
+         order = elementof(interval(-16.0, 16.0))\n\
+         inputs = order\noutputs = sf.bessel_y(order, 20.0)\n",
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_flatppl"))
+        .arg("stablehlo")
+        .arg(model)
+        .args(["--ad-wrt", "order"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
 fn autodiff_accepts_an_explicit_empty_selection() {
     let dir = common::Scratch::new("autodiff-empty");
     let model = dir.path("model.flatppl");
@@ -164,7 +189,7 @@ fn autodiff_accepts_an_explicit_empty_selection() {
 
 #[cfg(feature = "stablehlo")]
 #[test]
-fn probability_scan_vjp_emits_a_guarded_reverse_loop_with_the_seed_abi() {
+fn probability_scan_vjp_emits_a_reverse_loop_with_the_seed_abi() {
     let model = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/probability_scan/masked.flatppl"
@@ -203,14 +228,8 @@ fn probability_scan_vjp_emits_a_guarded_reverse_loop_with_the_seed_abi() {
         ),
         "{signature}"
     );
-    assert!(
-        hlo.split("stablehlo.while").skip(1).any(|region| {
-            let body = region.split_once("} do {").unwrap().1;
-            let body = body.split_once("stablehlo.return").unwrap().0;
-            body.contains("stablehlo.compare EQ") && body.contains("stablehlo.select")
-        }),
-        "{hlo}"
-    );
+    // The forward scan and the reverse scan of the plain chain rule; no zero-cotangent guard.
+    assert!(hlo.matches("stablehlo.while").count() >= 2, "{hlo}");
 }
 
 #[test]

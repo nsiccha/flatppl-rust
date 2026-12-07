@@ -8,8 +8,10 @@
 //! for `logdensityof(K(args), x)` and `draw(K(args))`. A box measure member has
 //! no input and keeps the nullary form.
 
+use flatppl_core::graph;
 use std::collections::HashSet;
 
+use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{Call, CallHead, Module, Node, NodeId};
 
 use crate::density::{build_record, resolve_ref, split_kernel_constructor};
@@ -28,10 +30,11 @@ pub(crate) fn split_measure_kernels(m: &mut Module) -> bool {
         };
         // Records are no broadcast operands (spec §04), so a broadcast maps a
         // per-cell function of the plain primitive, which the next pass splits.
-        if matches!(call.head, CallHead::Builtin(h) if m.resolve(h) == "broadcast") {
+        if matches!(call.head, CallHead::Builtin(BuiltinId::Broadcast)) {
             let Node::Const(op) = *m.node(call.args[0]) else {
                 unreachable!("a broadcast primitive head is a constant")
             };
+            let op = CallHead::of_symbol(m, op);
             let Some(lowered) = crate::density::broadcast::lower_held_measure(m, node, op) else {
                 malformed.insert(node);
                 continue;
@@ -47,7 +50,7 @@ pub(crate) fn split_measure_kernels(m: &mut Module) -> bool {
             malformed.insert(node);
             continue;
         };
-        let kernel = m.alloc(Node::Const(ctor));
+        let kernel = crate::density::constructor_tag(m, ctor);
         let input = build_record(m, &fields);
         let mut args = call.args[..slot].to_vec();
         args.extend([kernel, input]);
@@ -74,12 +77,18 @@ fn split_slot(m: &Module, id: NodeId) -> Option<usize> {
     };
     let slot = match m.resolve(head) {
         // `broadcast(P, M, values)`. A broadcast sample has no lowering here.
-        "broadcast" => match m.node(*call.args.first()?) {
-            Node::Const(p) if m.resolve(*p) != "builtin_sample" && call.args.len() == 3 => {
-                1 + flatppl_infer::builtins::kernel_tag_index(m.resolve(*p))?
+        "broadcast" => {
+            let p = *call.args.first()?;
+            let Node::Const(name) = m.node(p) else {
+                return None;
+            };
+            if m.const_ref(p) == Some(ConstRef::Builtin(BuiltinId::BuiltinSample))
+                || call.args.len() != 3
+            {
+                return None;
             }
-            _ => return None,
-        },
+            1 + flatppl_infer::builtins::kernel_tag_index(m.resolve(*name))?
+        }
         name => flatppl_infer::builtins::kernel_tag_index(name)?,
     };
     is_builtin_measure(m, *call.args.get(slot)?).then_some(slot)
@@ -91,8 +100,11 @@ fn is_builtin_measure(m: &Module, tag: NodeId) -> bool {
     let Node::Call(call) = m.node(resolved) else {
         return false;
     };
+    let ctor = graph::constructor_of_head(m, call.head);
     match call.head {
-        CallHead::Builtin(sym) => flatppl_infer::constructor_param_names(m.resolve(sym)).is_some(),
-        CallHead::User(callee) => crate::density::std_module_ctor_sym(m, callee).is_some(),
+        CallHead::User(_) => ctor.is_some(),
+        _ => ctor
+            .and_then(flatppl_infer::constructor_param_names_of)
+            .is_some(),
     }
 }

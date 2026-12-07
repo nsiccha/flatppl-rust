@@ -1,8 +1,24 @@
-//! The lowered stage projects a determinized module and rebuilds it unchanged.
+//! The lowered stage projects a determinized module and rebuilds it unchanged,
+//! and its link rules replace a link law by its stable form.
 
 use flatppl_determinizer::{LoweringOptions, RulePolicy, determinize_with_options};
 
 fn lower(source: &str) -> flatppl_core::Module {
+    lower_with(source, &LoweringOptions::default())
+}
+
+/// The determinized module as the lowered stage receives it.
+fn lower_before_stage(source: &str) -> flatppl_core::Module {
+    lower_with(
+        source,
+        &LoweringOptions {
+            disable_lowered_stage: true,
+            ..LoweringOptions::default()
+        },
+    )
+}
+
+fn lower_with(source: &str, options: &LoweringOptions) -> flatppl_core::Module {
     let mut module = flatppl_syntax::parse(source).unwrap_or_else(|e| panic!("{source}\n{e:?}"));
     let diagnostics = flatppl_infer::infer(&mut module);
     assert!(
@@ -11,13 +27,8 @@ fn lower(source: &str) -> flatppl_core::Module {
             .any(|d| d.severity == flatppl_infer::Severity::Error),
         "{source}\n{diagnostics:?}"
     );
-    determinize_with_options(
-        &module,
-        &flatppl_infer::ModuleBundle::new(),
-        None,
-        &LoweringOptions::default(),
-    )
-    .unwrap_or_else(|e| panic!("{source}\n{e:?}"))
+    determinize_with_options(&module, &flatppl_infer::ModuleBundle::new(), None, options)
+        .unwrap_or_else(|e| panic!("{source}\n{e:?}"))
 }
 
 /// Rebuild every projected call and compare the printed modules.
@@ -71,7 +82,7 @@ fn lowered_laws_and_their_links_rebuild_unchanged() {
     ];
     let mut calls = 0;
     for source in &models {
-        let lowered = lower(source);
+        let lowered = lower_before_stage(source);
         let rebuilt = round_trip(&lowered);
         assert!(
             rebuilt > 0,
@@ -85,9 +96,9 @@ fn lowered_laws_and_their_links_rebuild_unchanged() {
 
 #[test]
 fn the_lowered_stage_does_not_run_without_a_ruleset_to_match() {
-    let lowered = lower(&format!(
+    let lowered = lower_before_stage(&format!(
         "{DESIGN}b = elementof(cartpow(reals, 2))\ninputs = b\n\
-         outputs = logdensityof(Bernoulli.(invlogit.(x * b)), [1, 0, 1])\n"
+         outputs = logdensityof(Normal.(x * b, 1.5), [1.0, 0.0, 1.0])\n"
     ));
     assert!(flatppl_optimise::optimise_lowered(&lowered, None, &RulePolicy::default()).is_none());
     // Forced, the run finds no cheaper form and keeps the module.
@@ -97,9 +108,141 @@ fn the_lowered_stage_does_not_run_without_a_ruleset_to_match() {
     );
 }
 
+/// A predictor without a design, so the §09 regression laws do not claim it.
+const VECTOR: &str = "v = elementof(cartpow(reals, 3))\ninputs = v\n";
+
+#[test]
+fn link_laws_lower_to_their_stable_forms() {
+    // (model, names the stable form keeps, names it removes)
+    let cases = [
+        (
+            format!("{VECTOR}outputs = logdensityof(Bernoulli.(invlogit.(v)), [1, 0, 1])\n"),
+            &["log1p", "abs"][..],
+            &["Bernoulli", "invlogit"][..],
+        ),
+        (
+            format!("{VECTOR}outputs = logdensityof(Binomial.(5, invlogit.(v)), [2, 0, 5])\n"),
+            &["log1p", "abs"][..],
+            &["Binomial", "invlogit"][..],
+        ),
+        (
+            format!("{VECTOR}outputs = logdensityof(Poisson.(exp.(v)), [0, 2, 3])\n"),
+            &["exp", "ifelse"][..],
+            &["Poisson"][..],
+        ),
+        (
+            "hep = standard_module(\"particle-physics\", \"0.1\")\n\
+             eta = elementof(reals)\ninputs = eta\n\
+             outputs = logdensityof(hep.ContinuedPoisson(exp(eta)), 2.5)\n"
+                .to_owned(),
+            &["exp", "ifelse"][..],
+            &["ContinuedPoisson"][..],
+        ),
+        (
+            "eta = elementof(reals)\ninputs = eta\n\
+             outputs = logdensityof(Bernoulli(invlogit(eta)), 1)\n"
+                .to_owned(),
+            &["log1p", "abs"][..],
+            &["Bernoulli", "invlogit"][..],
+        ),
+        (
+            "v = elementof(cartpow(reals, 3))\ninputs = v\n\
+             outputs = logdensityof(Categorical(softmax(v)), 2)\n"
+                .to_owned(),
+            &["logsoftmax"][..],
+            &["Categorical"][..],
+        ),
+    ];
+    for (source, kept, removed) in &cases {
+        let before = flatppl_syntax::print(&lower_before_stage(source));
+        let after = flatppl_syntax::print(&lower(source));
+        for name in *removed {
+            assert!(before.contains(name), "{name} before the stage:\n{before}");
+            assert!(!after.contains(name), "{name} after the stage:\n{after}");
+        }
+        for name in *kept {
+            assert!(after.contains(name), "{name}:\n{after}");
+        }
+    }
+}
+
+/// Without the reductions the stage still runs. A caller that prepares the
+/// likelihood later skips it while determinizing and runs it after preparing.
+#[test]
+fn the_stage_follows_the_reductions_wherever_they_run() {
+    let source = format!("{VECTOR}outputs = logdensityof(Bernoulli.(invlogit.(v)), [1, 0, 1])\n");
+    let without_reductions = flatppl_syntax::print(&lower_with(
+        &source,
+        &LoweringOptions {
+            disable_sufficient_statistics: true,
+            ..LoweringOptions::default()
+        },
+    ));
+    assert!(
+        !without_reductions.contains("Bernoulli"),
+        "{without_reductions}"
+    );
+    // A grouped Poisson factor that preparation reduces beside a link law
+    // that it leaves to the stage.
+    let source = "a = elementof(cartpow(interval(-1, 1), 3))\nb = elementof(interval(-1, 1))\n\
+                  g = external(cartpow(integers, 8))\ny = external(cartpow(integers, 8))\n\
+                  inputs = (a, b, g, y)\n\
+                  outputs = logdensityof(Poisson.(exp.(a[g] .+ b)), y) + \
+                  logdensityof(Bernoulli(invlogit(b)), 1)\n";
+    let deferred = LoweringOptions {
+        disable_sufficient_statistics: true,
+        disable_lowered_stage: true,
+        ..LoweringOptions::default()
+    };
+    let module = lower_with(source, &deferred);
+    assert!(flatppl_syntax::print(&module).contains("Bernoulli"));
+    let prepared =
+        flatppl_determinizer::prepare_likelihood(&module, &["g".into(), "y".into()]).unwrap();
+    assert!(!prepared.summaries.is_empty());
+    let staged = flatppl_determinizer::lowered_stage(
+        &prepared.score,
+        &LoweringOptions::default(),
+        &RulePolicy::default(),
+    )
+    .expect("the stage rewrites the prepared score");
+    let staged = flatppl_syntax::print(&staged);
+    assert!(
+        !staged.contains("Bernoulli") && staged.contains("log1p"),
+        "{staged}"
+    );
+}
+
+/// The sufficient-statistics reducers keep a link under their own guard and
+/// write the log of a rate. The stage reads through both.
+#[test]
+fn reduced_iid_laws_reach_the_link_rules() {
+    let bernoulli = flatppl_syntax::print(&lower(
+        "eta = elementof(reals)\ninputs = eta\n\
+         outputs = logdensityof(iid(Bernoulli(invlogit(eta)), 4), [0, 1, 1, 0])\n",
+    ));
+    assert!(!bernoulli.contains("Bernoulli"), "{bernoulli}");
+    assert!(bernoulli.contains("log1p"), "{bernoulli}");
+    let poisson = flatppl_syntax::print(&lower(
+        "eta = elementof(reals)\ninputs = eta\n\
+         outputs = logdensityof(iid(Poisson(exp(eta)), 4), [0, 1, 2, 3])\n",
+    ));
+    assert!(!poisson.contains("log("), "{poisson}");
+}
+
+/// A Binomial trial count the rules cannot prove a whole number keeps its law.
+#[test]
+fn a_binomial_count_without_a_proof_keeps_its_law() {
+    let source = "n = elementof(cartpow(nonnegintegers, 3))\nv = elementof(cartpow(reals, 3))\n\
+                  inputs = (n, v)\n\
+                  outputs = logdensityof(Binomial.(n, invlogit.(v)), [2, 0, 5])\n";
+    let after = flatppl_syntax::print(&lower(source));
+    assert!(after.contains("Binomial"), "{after}");
+}
+
 /// Round trip and forced-run time over printed lowered modules, one `.flatppl`
 /// or `.out` file each. `FLATPPL_LOWERED_CORPUS` lists their directories,
-/// separated by `:`.
+/// separated by `:`. `FLATPPL_LOWERED_DISABLE` lists `--disable-egglog`
+/// selectors for the forced run, separated by `,`.
 #[test]
 #[ignore = "reads a corpus of lowered texts named by FLATPPL_LOWERED_CORPUS"]
 fn a_corpus_of_lowered_modules_rebuilds_unchanged() {
@@ -110,6 +253,16 @@ fn a_corpus_of_lowered_modules_rebuilds_unchanged() {
     let mut mismatches = vec![];
     let mut unreadable = vec![];
     let mut times = vec![];
+    let mut triggered = std::time::Duration::ZERO;
+    let mut triggered_times = vec![];
+    let mut rewritten = 0;
+    let policy = RulePolicy::from_selectors(
+        std::env::var("FLATPPL_LOWERED_DISABLE")
+            .unwrap_or_default()
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse().unwrap_or_else(|e| panic!("{s}: {e:?}"))),
+    );
     for dir in dirs.split(':').filter(|d| !d.is_empty()) {
         let mut entries: Vec<_> = std::fs::read_dir(dir)
             .unwrap_or_else(|e| panic!("{dir}: {e}"))
@@ -140,9 +293,15 @@ fn a_corpus_of_lowered_modules_rebuilds_unchanged() {
                 None => unreadable.push(format!("{} (no projection)", path.display())),
             }
             let start = std::time::Instant::now();
-            let _ =
-                flatppl_optimise::optimise_lowered_forced(&module, None, &RulePolicy::default());
+            let _ = flatppl_optimise::optimise_lowered_forced(&module, None, &policy);
             times.push((start.elapsed(), path.display().to_string()));
+            // The stage as the determinizer runs it, behind its trigger.
+            let start = std::time::Instant::now();
+            let changed = flatppl_optimise::optimise_lowered(&module, None, &policy).is_some();
+            let elapsed = start.elapsed();
+            rewritten += usize::from(changed);
+            triggered += elapsed;
+            triggered_times.push((elapsed, changed, path.display().to_string()));
         }
     }
     times.sort();
@@ -153,9 +312,17 @@ fn a_corpus_of_lowered_modules_rebuilds_unchanged() {
         mismatches.len(),
         unreadable.len()
     );
-    eprintln!("forced lowered stage: total {total:?}");
+    eprintln!(
+        "forced lowered stage: total {total:?}; behind the trigger: total {triggered:?}, \
+         {rewritten} modules rewritten"
+    );
     for (time, path) in times.iter().rev().take(5) {
         eprintln!("  {time:?} {path}");
+    }
+    triggered_times.sort();
+    eprintln!("behind the trigger, longest:");
+    for (time, changed, path) in triggered_times.iter().rev().take(12) {
+        eprintln!("  {time:?} rewritten {changed} {path}");
     }
     for path in &unreadable {
         eprintln!("  not projected: {path}");

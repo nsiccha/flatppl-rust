@@ -4,7 +4,8 @@ use std::collections::HashSet;
 
 use crate::ty::{VariateKind, variate_kind};
 use crate::{
-    BindingId, Call, CallHead, Module, NamedArg, NamedKind, Node, NodeId, Ref, RefNs, Symbol,
+    BindingId, BuiltinId, Call, CallHead, MemberId, MemberRef, Module, NamedArg, NamedKind, Node,
+    NodeId, Ref, RefNs, StdModule, Symbol,
 };
 
 /// Follow `(%ref self x)` indirection through every bare-name alias: return the
@@ -79,24 +80,60 @@ pub fn confirmed_non_scalar(m: &Module, value: NodeId) -> Option<VariateKind> {
     }
 }
 
+/// If `id` is a call of the built-in `op`, return its [`Call`].
+pub fn expect_call(m: &Module, id: NodeId, op: BuiltinId) -> Option<&Call> {
+    match m.node(id) {
+        Node::Call(c) if c.head == CallHead::Builtin(op) => Some(c),
+        _ => None,
+    }
+}
+
+/// Allocate a positional call of the built-in `op`.
+pub fn call(m: &mut Module, op: BuiltinId, args: &[NodeId]) -> NodeId {
+    m.alloc(Node::Call(Call {
+        head: CallHead::Builtin(op),
+        args: args.to_vec().into(),
+        named: Box::new([]),
+        inputs: None,
+    }))
+}
+
 /// If `id` is a builtin call with head named `name`, return its [`Call`].
 pub fn expect_builtin_call<'a>(m: &'a Module, id: NodeId, name: &str) -> Option<&'a Call> {
     let Node::Call(c) = m.node(id) else {
         return None;
     };
-    let CallHead::Builtin(sym) = c.head else {
-        return None;
-    };
-    if m.resolve(sym) == name {
+    if c.head.bare_name(m)? == name {
         Some(c)
     } else {
         None
     }
 }
 
+/// The catalogue row a constructor call `node` names: its built-in head, or a §09
+/// distribution member called bare or through a standard-module alias.
+pub fn constructor_id(m: &Module, node: NodeId) -> Option<crate::CatalogueId> {
+    let Node::Call(c) = m.node(node) else {
+        return None;
+    };
+    constructor_of_head(m, c.head)
+}
+
+/// [`constructor_id`] for a call head.
+pub fn constructor_of_head(m: &Module, head: CallHead) -> Option<crate::CatalogueId> {
+    match head {
+        CallHead::Builtin(op) => Some(crate::CatalogueId::Base(op)),
+        CallHead::Member(member) => Some(crate::CatalogueId::Member(member)),
+        CallHead::User(callee) => callee_member(m, callee)
+            .filter(|member| member.is_distribution())
+            .map(crate::CatalogueId::Member),
+        CallHead::Unresolved(_) => None,
+    }
+}
+
 /// If `id` is `draw(mᵢ)`, return `mᵢ`; otherwise `None`.
 pub fn draw_argument(m: &Module, id: NodeId) -> Option<NodeId> {
-    let c = expect_builtin_call(m, id, "draw")?;
+    let c = expect_call(m, id, BuiltinId::Draw)?;
     if c.args.len() != 1 {
         return None;
     }
@@ -105,9 +142,9 @@ pub fn draw_argument(m: &Module, id: NodeId) -> Option<NodeId> {
 
 /// Allocate a positional builtin call `head(args…)`.
 pub fn build_call(m: &mut Module, head: &str, args: &[NodeId]) -> NodeId {
-    let sym = m.intern(head);
+    let head = CallHead::bare(m, head);
     m.alloc(Node::Call(Call {
-        head: CallHead::Builtin(sym),
+        head,
         args: args.to_vec().into(),
         named: Vec::<NamedArg>::new().into(),
         inputs: None,
@@ -116,19 +153,15 @@ pub fn build_call(m: &mut Module, head: &str, args: &[NodeId]) -> NodeId {
 
 /// Reuse or introduce the standard special-functions module for generated expressions.
 pub fn special_functions_alias(m: &mut Module) -> Symbol {
-    standard_module_alias(m, "special-functions", "0.1", "__special_functions")
+    standard_module_alias(m, StdModule::SpecialFunctions, "__special_functions")
 }
 
 /// Reuse or introduce a standard module for generated expressions.
-pub fn standard_module_alias(
-    m: &mut Module,
-    module_name: &str,
-    version: &str,
-    prefix: &str,
-) -> Symbol {
+pub fn standard_module_alias(m: &mut Module, module: StdModule, prefix: &str) -> Symbol {
+    let (module_name, version) = (module.name(), module.version());
     let is_load = |m: &Module, rhs: NodeId| match m.node(rhs) {
         Node::Call(c) => {
-            matches!(c.head, CallHead::Builtin(h) if m.resolve(h) == "standard_module")
+            c.head == CallHead::Builtin(BuiltinId::StandardModule)
                 && matches!(c.args.as_ref(), [n, v]
                     if matches!(m.node(*n), Node::Lit(crate::Scalar::Str(s)) if s.as_ref() == module_name)
                         && matches!(m.node(*v), Node::Lit(crate::Scalar::Str(s)) if s.as_ref() == version))
@@ -152,7 +185,12 @@ pub fn standard_module_alias(
     };
     let module = m.alloc(Node::Lit(crate::Scalar::Str(module_name.into())));
     let version = m.alloc(Node::Lit(crate::Scalar::Str(version.into())));
-    let rhs = build_call(m, "standard_module", &[module, version]);
+    let rhs = m.alloc(Node::Call(Call {
+        head: CallHead::Builtin(BuiltinId::StandardModule),
+        args: Box::new([module, version]),
+        named: Box::new([]),
+        inputs: None,
+    }));
     m.add_binding(crate::Binding {
         name,
         rhs,
@@ -161,6 +199,170 @@ pub fn standard_module_alias(
         synthetic: true,
     });
     name
+}
+
+/// Allocate the reference `alias.member` and record its member id. `alias` must
+/// bind `member`'s module, as [`standard_module_alias`] returns it.
+pub fn member_ref(m: &mut Module, alias: Symbol, member: MemberId) -> NodeId {
+    let name = m.intern(member.member());
+    let id = m.alloc(Node::Ref(Ref {
+        ns: RefNs::Module(alias),
+        name,
+    }));
+    m.set_member(id, MemberRef::Catalogue(member));
+    id
+}
+
+/// The compiled-in member a callee names, directly or through a `(%ref self …)`
+/// alias chain, as inference, a reader or [`member_ref`] recorded it.
+///
+/// # Panics
+///
+/// On a reference into a `standard_module` binding with no recorded entry. Such
+/// a reference lost its entry in a pass, which must build it with [`member_ref`].
+pub fn callee_member(m: &Module, callee: NodeId) -> Option<MemberId> {
+    match callee_member_ref(m, callee)? {
+        MemberRef::Catalogue(member) => Some(member),
+        MemberRef::External => None,
+    }
+}
+
+/// Like [`callee_member`], but also reports a member of a host-supplied catalogue.
+///
+/// # Panics
+///
+/// As [`callee_member`].
+pub fn callee_member_ref(m: &Module, callee: NodeId) -> Option<MemberRef> {
+    for id in [callee, resolve_ref(m, callee).0] {
+        let Node::Ref(Ref {
+            ns: RefNs::Module(alias),
+            ..
+        }) = *m.node(id)
+        else {
+            continue;
+        };
+        return match m.member_ref_of(id) {
+            Some(member) => Some(member),
+            None if is_standard_alias(m, alias) => {
+                panic!("a standard-module reference lost its member entry")
+            }
+            None => None,
+        };
+    }
+    None
+}
+
+/// The spelling `module.member` of a callee that reaches a live `standard_module`
+/// binding, directly or through one alias hop. For diagnostics: a host-catalogue
+/// member has no compiled-in id, so its spelling is all a message can name.
+pub fn standard_member_spelling(m: &Module, callee: NodeId) -> Option<String> {
+    [callee, resolve_ref(m, callee).0]
+        .into_iter()
+        .find_map(|id| {
+            let Node::Ref(Ref {
+                ns: RefNs::Module(alias),
+                name,
+            }) = *m.node(id)
+            else {
+                return None;
+            };
+            let load = m.binding(m.alias_target(alias)?).rhs;
+            let Node::Call(c) = m.node(load) else {
+                return None;
+            };
+            if c.head != CallHead::Builtin(BuiltinId::StandardModule) {
+                return None;
+            }
+            let Node::Lit(crate::Scalar::Str(module)) = m.node(*c.args.first()?) else {
+                return None;
+            };
+            Some(format!("{module}.{}", m.resolve(name)))
+        })
+}
+
+/// Whether `alias` binds a `standard_module(...)` load, directly or through aliases.
+fn is_standard_alias(m: &Module, alias: Symbol) -> bool {
+    m.alias_target(alias).is_some_and(|b| {
+        matches!(m.node(m.binding(b).rhs),
+            Node::Call(c) if c.head == CallHead::Builtin(BuiltinId::StandardModule))
+    })
+}
+
+/// The member a `(%ref <alias> <member>)` node names, read off the
+/// `standard_module(name, version)` binding of its alias: the catalogue's own
+/// resolution rule, for a reader or a pass that has no inference result.
+/// A module the compiled-in catalogue lacks belongs to a host catalogue. A
+/// compiled-in module at an unknown version, or with no such member, gets no
+/// entry: inference reports it.
+pub fn standard_member_of_ref(m: &Module, id: NodeId) -> Option<MemberRef> {
+    let Node::Ref(Ref {
+        ns: RefNs::Module(alias),
+        name,
+    }) = *m.node(id)
+    else {
+        return None;
+    };
+    let load = m.binding(m.alias_target(alias)?).rhs;
+    let Node::Call(c) = m.node(load) else {
+        return None;
+    };
+    if c.head != CallHead::Builtin(BuiltinId::StandardModule) {
+        return None;
+    }
+    let literal = |i: usize| match c.args.get(i).map(|&a| m.node(a)) {
+        Some(Node::Lit(crate::Scalar::Str(s))) => Some(s.as_ref()),
+        _ => None,
+    };
+    let (module, version) = (literal(0)?, literal(1)?);
+    if !StdModule::ALL.iter().any(|known| known.name() == module) {
+        return Some(MemberRef::External);
+    }
+    MemberId::from_names(module, version, m.resolve(name)).map(MemberRef::Catalogue)
+}
+
+/// Record the member of every standard-module reference that has no entry yet.
+/// The parsers call it, so a module read back from text needs no inference
+/// before a pass reads its members.
+pub fn derive_members(m: &mut Module) {
+    for i in 0..m.node_count() {
+        let id = <NodeId as crate::Idx>::from_usize(i);
+        if m.member_ref_of(id).is_none()
+            && let Some(member) = standard_member_of_ref(m, id)
+        {
+            m.set_member(id, member);
+        }
+    }
+}
+
+/// Check that every reachable reference into a `standard_module` binding records
+/// its member (see [`Module::member_ref_of`]). A pass that allocates such a
+/// reference uses [`member_ref`], or re-runs inference. Returns the references
+/// that lack an entry.
+pub fn verify_members(m: &Module) -> Result<(), Vec<NodeId>> {
+    let mut seen = HashSet::new();
+    let mut stack: Vec<NodeId> = m.bindings().map(|(_, b)| b.rhs).collect();
+    let mut missing = Vec::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if let Node::Ref(Ref {
+            ns: RefNs::Module(alias),
+            ..
+        }) = *m.node(id)
+            && is_standard_alias(m, alias)
+            && m.member_ref_of(id).is_none()
+        {
+            missing.push(id);
+        }
+        m.for_each_child(id, |child| stack.push(child));
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        missing.sort();
+        Err(missing)
+    }
 }
 
 /// Allocate a `record(%field name value ...)` call from `(name, value)` pairs.
@@ -173,9 +375,8 @@ pub fn build_record(m: &mut Module, fields: &[(Symbol, NodeId)]) -> NodeId {
             value,
         })
         .collect();
-    let record = m.intern("record");
     m.alloc(Node::Call(Call {
-        head: CallHead::Builtin(record),
+        head: CallHead::Builtin(BuiltinId::Record),
         args: Vec::<NodeId>::new().into(),
         named: named.into(),
         inputs: None,
@@ -201,7 +402,9 @@ pub fn rebuild_with_children(m: &mut Module, id: NodeId, new_children: &[NodeId]
     // then named values — mirror that partition here.
     let (new_head, child_slice) = match head {
         CallHead::User(_) => (CallHead::User(new_children[0]), &new_children[1..]),
-        CallHead::Builtin(s) => (CallHead::Builtin(s), new_children),
+        head @ (CallHead::Builtin(_) | CallHead::Member(_) | CallHead::Unresolved(_)) => {
+            (head, new_children)
+        }
     };
 
     assert_eq!(child_slice.len(), pos_count + named_count);
@@ -287,7 +490,7 @@ pub fn fold_add(m: &mut Module, terms: &[NodeId]) -> NodeId {
         next.reserve(level.len().div_ceil(2));
         let (pairs, remainder) = level.as_chunks::<2>();
         for pair in pairs {
-            next.push(build_call(m, "add", &[pair[0], pair[1]]));
+            next.push(call(m, BuiltinId::Add, &[pair[0], pair[1]]));
         }
         next.extend_from_slice(remainder);
         std::mem::swap(&mut level, &mut next);

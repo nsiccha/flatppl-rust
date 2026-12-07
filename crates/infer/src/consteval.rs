@@ -28,6 +28,7 @@
 use std::{cmp::Ordering, collections::HashSet};
 
 use flatppl_core::query::promoted_input_names;
+use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{
     Call, CallHead, Dim, Node, NodeId, Phase, RefNs, Scalar, ScalarType, Symbol, Type,
 };
@@ -510,9 +511,7 @@ fn fixed_filter_call(inf: &mut Inferencer<'_, '_>, node: NodeId, depth: u32) -> 
             (inf.node_annotation(rhs).1 == Phase::Fixed).then_some(())?;
             fixed_filter_call(inf, rhs, depth + 1)
         }
-        Node::Call(c) if matches!(c.head, CallHead::Builtin(op) if inf.module.resolve(op) == "filter") => {
-            Some(c)
-        }
+        Node::Call(c) if matches!(c.head, CallHead::Builtin(BuiltinId::Filter)) => Some(c),
         _ => None,
     }
 }
@@ -713,7 +712,9 @@ impl Filter<'_, '_, '_> {
         match self.inf.module.node(node) {
             Node::Lit(Scalar::Int(n)) => exact_filter_int(*n),
             Node::Lit(Scalar::Real(x)) => Some(FixedValue::Real(*x)),
-            Node::Const(name) if self.inf.module.resolve(*name) == "inf" => {
+            Node::Const(name)
+                if self.inf.module.const_of(*name) == Some(ConstRef::Builtin(BuiltinId::Inf)) =>
+            {
                 Some(FixedValue::Real(f64::INFINITY))
             }
 
@@ -1150,7 +1151,7 @@ pub(crate) fn count_dims_with_zero(
     node: NodeId,
 ) -> (Box<[Dim]>, bool) {
     if let Node::Call(c) = inf.module.node(node).clone()
-        && matches!(c.head, CallHead::Builtin(op) if inf.module.resolve(op) == "vector")
+        && matches!(c.head, CallHead::Builtin(BuiltinId::Vector))
     {
         let mut zero = false;
         let dims = c
@@ -1183,6 +1184,22 @@ pub(crate) fn count_dims_with_zero(
             ConstEval::Gap(op) => emit_gap(inf, node, &op),
             ConstEval::Val(FixedValue::Real(_)) | ConstEval::Dynamic => {}
         }
+    }
+    // A size vector fixes the result rank even when its entries arrive as data.
+    if let Type::Array { shape, .. } = inf.node_annotation(node).0
+        && let [Dim::Static(rank)] = *shape
+    {
+        let rank = rank as usize;
+        if rank <= crate::ops::MAX_STRUCTURAL_RANK {
+            return (vec![Dim::Dynamic; rank].into_boxed_slice(), false);
+        }
+        inf.diags.push(Diagnostic::error_at(
+            node,
+            format!(
+                "size vector has {rank} axes, exceeding the implementation resource guard of {}",
+                crate::ops::MAX_STRUCTURAL_RANK
+            ),
+        ));
     }
     (Box::new([Dim::Dynamic]), false)
 }

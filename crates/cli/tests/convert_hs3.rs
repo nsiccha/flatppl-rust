@@ -29,7 +29,7 @@ fn convert_from_hs3_minimal() {
     let dir = scratch("minimal");
     let inp = dir.join("hs3_min_cli.json");
     let out = dir.join("hs3_min_cli.flatppl");
-    std::fs::write(&inp, r#"{"distributions":[{"name":"mass","type":"gaussian_dist","mean":"mu","sigma":"s","x":"m_obs"}],"parameter_points":[{"name":"nom","entries":[{"name":"mu","value":5.28},{"name":"s","value":0.003}]}]}"#).unwrap();
+    std::fs::write(&inp, r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"name":"mass","type":"gaussian_dist","mean":"mu","sigma":"s","x":"m_obs"}],"parameter_points":[{"name":"nom","entries":[{"name":"mu","value":5.28},{"name":"s","value":0.003}]}]}"#).unwrap();
     let status = Command::new(env!("CARGO_BIN_EXE_flatppl"))
         .args([
             "convert",
@@ -59,7 +59,7 @@ fn auto_detects_hs3_and_pyhf_by_extension() {
 
     // `*.hs3.json` → HS3 importer, no `--from`.
     let hs3_in = dir.join("auto_detect.hs3.json");
-    std::fs::write(&hs3_in, r#"{"distributions":[{"name":"mass","type":"gaussian_dist","mean":"mu","sigma":"s","x":"m_obs"}],"parameter_points":[{"name":"nom","entries":[{"name":"mu","value":5.28},{"name":"s","value":0.003}]}]}"#).unwrap();
+    std::fs::write(&hs3_in, r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"name":"mass","type":"gaussian_dist","mean":"mu","sigma":"s","x":"m_obs"}],"parameter_points":[{"name":"nom","entries":[{"name":"mu","value":5.28},{"name":"s","value":0.003}]}]}"#).unwrap();
     let hs3_out = dir.join("auto_detect_hs3.flatppl");
     let status = Command::new(env!("CARGO_BIN_EXE_flatppl"))
         .args([
@@ -104,12 +104,17 @@ fn auto_detects_hs3_and_pyhf_by_extension() {
     );
 }
 
-/// Path to the committed HS3 fixture directory (relative to CARGO_MANIFEST_DIR,
-/// which for the CLI crate is `crates/cli`).
+/// Path to a committed HS3 or pyhf fixture (relative to CARGO_MANIFEST_DIR,
+/// which for the CLI crate is `crates/cli`). The pyhf fixtures live with the
+/// pyhf importer, the native HS3 ones with the HS3 importer.
 fn fixture(name: &str) -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../crates/hs3/tests/fixtures")
-        .join(name)
+    let hs3 = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/hs3/tests/fixtures");
+    let pyhf = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/pyhf/tests/fixtures");
+    if hs3.join(name).exists() {
+        hs3.join(name)
+    } else {
+        pyhf.join(name)
+    }
 }
 
 #[test]
@@ -340,7 +345,7 @@ fn hs3_convert_emits_banner_and_compat() {
     let out = dir.join("hs3_prov_cli.flatppl");
     std::fs::write(
         &inp,
-        r#"{"distributions":[{"name":"mass","type":"gaussian_dist","mean":"mu","sigma":"s","x":"m_obs"}],"parameter_points":[{"name":"nom","entries":[{"name":"mu","value":1.0},{"name":"s","value":1.0}]}]}"#,
+        r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"name":"mass","type":"gaussian_dist","mean":"mu","sigma":"s","x":"m_obs"}],"parameter_points":[{"name":"nom","entries":[{"name":"mu","value":1.0},{"name":"s","value":1.0}]}]}"#,
     )
     .unwrap();
 
@@ -446,7 +451,7 @@ fn a_generic_function_comparing_an_unbinned_dataset_is_refused_by_convert() {
     let flat = dir.join("hs3_table_cmp.flatppl");
     std::fs::write(
         &inp,
-        r#"{"data":[{"axes":[{"name":"x","value":1.27}],
+        r#"{"metadata":{"hs3_version":"0.2"},"data":[{"axes":[{"name":"x","value":1.27}],
                     "entries":[[1.27],[2.5],[3.5]],"name":"unb","type":"unbinned"}],
             "functions":[{"name":"cmpf","type":"generic_function","expression":"unb > 1.0"}]}"#,
     )
@@ -494,7 +499,8 @@ fn a_successful_conversion_infers_clean() {
     let pir = dir.join("hs3_gate_ok.flatpir");
     std::fs::write(
         &inp,
-        r#"{"distributions":[{"type":"gaussian_dist","name":"g",
+        r#"{"metadata":{"hs3_version":"0.3"},
+            "distributions":[{"type":"gaussian_dist","name":"g",
                              "x":"x","mean":"mu","sigma":"s"}],
             "data":[{"type":"unbinned","name":"d",
                      "axes":[{"name":"x","min":-5,"max":5}],"entries":[[0.5]]}],

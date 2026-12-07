@@ -1,0 +1,10 @@
+# emit: target=outputs
+flatppl_compat = "0.1"
+theta = elementof(cartpow(posreals, 4))
+prior = joint(theta = truncate(Normal.([1.0, 0.05, 1.0, 0.05], [0.5, 0.05, 0.5, 0.05]), cartpow(posreals, 4)))
+y ~ Normal(theta[1], 1)
+L = likelihoodof(kernelof(record(y = y), theta = theta), record(y = 0.0))
+post = bayesupdate(L, prior)
+theta_input = elementof(cartpow(reals, 4))
+inputs = theta_input
+outputs = logdensityof(post, record(theta = theta_input))

@@ -7,6 +7,7 @@
 //! ops, distributions, `kernelof`, …) are kept. Lowering between levels is a
 //! separate, deliberate pass.
 
+use crate::BuiltinId;
 use crate::id::{NodeId, Symbol};
 
 /// A single IR expression node, addressed by [`NodeId`].
@@ -86,21 +87,31 @@ pub enum Variance {
 /// A call: a built-in operation or a user-defined callable application.
 ///
 /// The argument shape mirrors FlatPIR: positional `args`, `named` entries (which
-/// distinguish `%kwarg` / `%field` / `%assign`), and — for the reification
-/// constructs `functionof` / `kernelof` only — the [`Inputs`] list (spec §11
-/// "Reified callables"; the reified output expression is the single positional
-/// argument). The engine-internal ops `tuple_get` / `get_field` are ordinary
+/// distinguish `%kwarg` / `%field` / `%assign`), and the [`Inputs`] boundary list
+/// for `functionof`, `kernelof`, `jvp` and `vjp` (spec §11).
+/// Reifications have one positional output; derivative products have a value and direction.
+/// The engine-internal ops `tuple_get` / `get_field` are ordinary
 /// `Builtin` calls.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Call {
     pub head: CallHead,
     pub args: Box<[NodeId]>,
     pub named: Box<[NamedArg]>,
-    /// `Some` iff this call is a `functionof` / `kernelof` reification.
+    /// Boundary of a reification or derivative product.
     pub inputs: Option<Inputs>,
 }
 
-/// The input list of a reified callable (spec §11 "Reified callables"):
+impl Call {
+    /// Whether this call introduces a callable scope, rather than a derivative boundary.
+    pub fn is_reification(&self) -> bool {
+        matches!(
+            self.head,
+            CallHead::Builtin(BuiltinId::Functionof | BuiltinId::Kernelof)
+        ) && self.inputs.is_some()
+    }
+}
+
+/// The input list of a reified callable or derivative product (spec §11):
 /// the *cut* — which nodes become the callable's inputs, under which names.
 ///
 /// Entries are plain `(Symbol, Ref)` data, not child nodes: dependency analyses
@@ -126,7 +137,15 @@ pub enum Inputs {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallHead {
     /// A built-in op named bare in FlatPIR (`add`, `Normal`, `metricsum`, `draw`, …).
-    Builtin(Symbol),
+    Builtin(BuiltinId),
+    /// A §09 distribution member written bare as a head, as a pass builds it from
+    /// a kernel tag (`CrystalBall(m0 = …)`). Source gives a member no unqualified
+    /// spelling, so inference reports one written there.
+    Member(crate::MemberId),
+    /// A bare head that names no built-in. Inference reports it as unresolvable
+    /// (spec §04 "Name resolution"). It keeps its spelling for diagnostics and
+    /// printing, and no pass produces it.
+    Unresolved(Symbol),
     /// A call to a user-defined callable — `(%call <callable> …)`. The callee
     /// is an expression node that must evaluate to a callable: a [`Node::Ref`]
     /// in the common case, or an inline callable expression such as a
@@ -150,6 +169,54 @@ pub enum NamedKind {
     Field,
     /// `%assign` — load-time substitution (`load_module` / `standard_module`).
     Assign,
+}
+
+impl CallHead {
+    /// The head for a bare name: the built-in it spells, else [`CallHead::Unresolved`].
+    pub fn bare(m: &mut crate::Module, name: &str) -> Self {
+        match Self::named(name) {
+            Some(head) => head,
+            None => CallHead::Unresolved(m.intern(name)),
+        }
+    }
+
+    /// The head a known bare name spells: a built-in, else a distribution member.
+    fn named(name: &str) -> Option<Self> {
+        BuiltinId::from_name(name)
+            .map(CallHead::Builtin)
+            .or_else(|| crate::MemberId::distribution_named(name).map(CallHead::Member))
+    }
+
+    /// The head for a bare name already interned in `m`, such as a `Node::Const`.
+    pub fn of_symbol(m: &crate::Module, sym: Symbol) -> Self {
+        Self::named(m.resolve(sym)).unwrap_or(CallHead::Unresolved(sym))
+    }
+
+    /// The head that calls the catalogue row `id` by its bare spelling.
+    pub fn of_catalogue(id: crate::CatalogueId) -> Self {
+        match id {
+            crate::CatalogueId::Base(op) => CallHead::Builtin(op),
+            crate::CatalogueId::Member(member) => CallHead::Member(member),
+        }
+    }
+
+    /// The built-in this head names, if any.
+    pub fn builtin(self) -> Option<BuiltinId> {
+        match self {
+            CallHead::Builtin(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// The spelling of a bare head, known or not. `None` for a user call.
+    pub fn bare_name(self, m: &crate::Module) -> Option<&str> {
+        match self {
+            CallHead::Builtin(id) => Some(id.name()),
+            CallHead::Member(member) => Some(member.member()),
+            CallHead::Unresolved(sym) => Some(m.resolve(sym)),
+            CallHead::User(_) => None,
+        }
+    }
 }
 
 impl Node {

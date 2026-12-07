@@ -408,15 +408,14 @@ fn joint_two_gaussians_structure() {
     // logdensityof(joint(Normal(0,1), Normal(1,2)), [0.5, 0.5]) →
     //   add(density(Normal(0,1), get0(v,0)), density(Normal(1,2), get0(v,1)))
     //
-    // The variate is a NAMED binding (`data`), not an inline literal: canon
-    // Pass 3 (`flatten_structural`) only resolves `get0` over a
-    // LITERAL `vector(...)` constructor, never through a `Ref`, so naming the
-    // data keeps the per-component `get0` slot structure this test pins
-    // intact (an inline-literal variate would flatten both projections away).
+    // The observation is an ABI input: its authored value supplies shape but
+    // does not replace the per-component reads of the runtime argument.
     let src = "\
-data = [0.5, 0.5]
+data = [0.25, -0.75]
 d = joint(Normal(mu = 0.0, sigma = 1.0), Normal(mu = 1.0, sigma = 2.0))
-lp = logdensityof(d, data)";
+lp = logdensityof(d, data)
+inputs = data
+outputs = lp";
     let m = parse_infer(src);
     let out = determinize(&m).expect("joint must lower");
     assert!(flatppl_determinizer::is_flatpdl(&out).is_ok());
@@ -447,6 +446,12 @@ lp = logdensityof(d, data)";
         pir.contains(") 0)") && pir.contains(") 1)"),
         "components projected at slots 0 and 1:\n{pir}"
     );
+    let lp = common::strip_meta(&common::pir_binding(&pir, "lp"));
+    assert!(
+        lp.contains("(builtin_logdensityof Normal (record (%field mu 0.0) (%field sigma 1.0)) (get0 (%ref self data) 0))")
+            && lp.contains("(builtin_logdensityof Normal (record (%field mu 1.0) (%field sigma 2.0)) (get0 (%ref self data) 1))"),
+        "each Gaussian scores its own runtime observation: {lp}"
+    );
 }
 
 #[test]
@@ -459,7 +464,18 @@ g = Normal(mu = 0.0, sigma = 1.0)
 d = weighted(x -> exp(x), g)
 lp = logdensityof(d, 0.5)";
     let m = parse_infer(src);
-    let out = determinize(&m).expect("function-weighted weighted must lower");
+    // The structure of the lowering itself: the lowered stage would fold
+    // `log(exp(0.5))` to `0.5`.
+    let out = flatppl_determinizer::determinize_with_options(
+        &m,
+        &flatppl_infer::ModuleBundle::new(),
+        None,
+        &flatppl_determinizer::LoweringOptions {
+            disable_lowered_stage: true,
+            ..Default::default()
+        },
+    )
+    .expect("function-weighted weighted must lower");
     assert!(
         flatppl_determinizer::is_flatpdl(&out).is_ok(),
         "must be FlatPDL"

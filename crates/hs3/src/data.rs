@@ -8,10 +8,10 @@
 //!   - `<name>_domain = cartprod(axis = interval(min, max), ...)` — the
 //!     observable region, emitted when the dataset declares axes (spec §03
 //!     "Cartesian product" / preset domains).
-use crate::builder::Builder;
 use crate::error::{Error, Result};
 use crate::model::{Datum, Document};
 use crate::presets::cartprod_of_axes;
+use flatppl_convert::Builder;
 use flatppl_core::Module;
 use flatppl_core::NodeId;
 use std::collections::BTreeMap;

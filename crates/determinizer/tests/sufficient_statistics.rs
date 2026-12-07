@@ -13,6 +13,9 @@ fn prepare_unpacked(module: &Module, data: &[String]) -> flatppl_determinizer::P
     .unwrap()
 }
 
+/// Determinize with the reductions on, or off for a later preparation. The
+/// lowered stage stays off: these tests compare the reductions alone, and
+/// `tests/lowered_stage.rs` covers the stage.
 fn lower(source: &str, enabled: bool) -> Module {
     let mut module = flatppl_syntax::parse(source).unwrap();
     let errors = flatppl_infer::infer(&mut module);
@@ -29,6 +32,7 @@ fn lower(source: &str, enabled: bool) -> Module {
         Some(&roots),
         &LoweringOptions {
             disable_sufficient_statistics: !enabled,
+            disable_lowered_stage: true,
             ..Default::default()
         },
     )
@@ -1026,4 +1030,27 @@ outputs = logdensityof(reg.NormalGLM(x, {alpha}, beta, sigma), [1.0, 2.0, 2.5, 4
     // A design that depends on a scoring input keeps the fused regression score.
     let live = model(&format!("sigma .* {fixed}"), "alpha");
     assert_eq!(summary_count(&lower(&live, true)), 0);
+}
+
+/// With an infinite rate and a positive count total, the reduced Poisson score
+/// `S * log(rate) - n * rate` is `inf - inf`. The reduction takes `-n * rate`
+/// there, the limit -inf, from the same node its finite lane adds.
+#[test]
+fn a_reduced_poisson_score_takes_its_limit_at_an_infinite_rate() {
+    for (module, law, data) in [
+        ("", "Poisson(a)", "[0,2,3]"),
+        (
+            "hep=standard_module(\"particle-physics\",\"0.1\")\n",
+            "hep.ContinuedPoisson(a)",
+            "[0.0,2.5,3.0]",
+        ),
+    ] {
+        let source = format!(
+            "{module}a=elementof(nonnegreals)\ny={data}\ninputs=a\noutputs=logdensityof(iid({law},3),y)"
+        );
+        let reduced = lower(&source, true);
+        assert!(summary_count(&reduced) > 0, "{law}");
+        let printed = flatppl_syntax::print(&reduced);
+        assert!(printed.contains("inf <= "), "{law}:\n{printed}");
+    }
 }

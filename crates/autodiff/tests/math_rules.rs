@@ -32,6 +32,15 @@ fn real_rounding_and_conjugation_emit_differentiable_real_queries() {
 }
 
 #[test]
+fn power_exponent_slope_reads_log_one_at_a_zero_base() {
+    let module =
+        lower("x = elementof(reals)\ny = elementof(reals)\ninputs = (x, y)\noutputs = pow(x, y)\n");
+    let text = flatppl_syntax::print(&gradient(&module, &["y"]).unwrap());
+    // Only the exponent slope tests the base, so iszero(x) is the zero-base convention.
+    assert!(text.contains("iszero(x)"), "{text}");
+}
+
+#[test]
 fn determinant_derivatives_use_cofactors() {
     let module = lower(
         "
@@ -157,7 +166,7 @@ outputs = aggregate(sum, [], A[.i] * b[.j])
 }
 
 #[test]
-fn masked_matrix_product_uses_a_scoped_contraction() {
+fn conditional_matrix_product_uses_the_plain_pullback() {
     let module = lower(
         "
 A = elementof(cartpow(reals, [2, 2]))
@@ -169,7 +178,10 @@ outputs = ifelse.([true, false], product, 0.0)
     );
     let derivative = vjp(&module, &["A", "b"]).unwrap();
     let text = flatppl_syntax::print(&derivative);
-    assert!(text.contains(".adinner"), "{text}");
+    assert!(
+        !text.contains(".adinner") && !text.contains("iszero("),
+        "{text}"
+    );
 }
 
 #[test]
@@ -331,6 +343,26 @@ fn projected_complex_matrix_exponential_roundtrips_both_input_coordinates() {
             let mut derivative = transform(&module, &["R", "I"]).unwrap();
             flatppl_autodiff::prepare_source(&mut derivative);
             lower(&flatppl_syntax::print(&derivative));
+        }
+    }
+}
+
+#[test]
+fn log_space_builtins_differentiate_to_standard_queries() {
+    for (input, output) in [
+        ("interval(-inf, 0.0)", "log1mexp(x)"),
+        ("reals", "softplus(x)"),
+        ("reals", "logaddexp(x, 2.0 * x)"),
+        ("cartpow(reals, 2)", "sum(logaddexp.(x, [1.0, -1.0]))"),
+    ] {
+        let module = lower(&format!(
+            "x = elementof({input})\ninputs = x\noutputs = {output}\n"
+        ));
+        for differentiate in [gradient, jvp, vjp] {
+            let differentiated = differentiate(&module, &["x"]).unwrap();
+            let text = flatppl_syntax::print(&differentiated);
+            assert!(!text.contains("Missing"), "{text}");
+            lower(&text);
         }
     }
 }

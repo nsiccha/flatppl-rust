@@ -124,7 +124,7 @@ pub(crate) fn expected_time(
         .zip(locals)
         .map(|(name, local)| (b.sym(name), local))
         .collect::<Vec<_>>();
-    let head = CallHead::Builtin(b.sym("functionof"));
+    let head = CallHead::Builtin(flatppl_core::BuiltinId::Functionof);
     let row = b.m.alloc(Node::Call(Call {
         head,
         args: Box::new([response]),

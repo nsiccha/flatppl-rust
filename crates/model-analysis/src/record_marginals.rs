@@ -4,13 +4,14 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
 use crate::conjugacy::match_scalar_row;
+use crate::conjugacy::split_kernel_constructor;
 use crate::{
     ConjugateRowId, StochasticAncestor, measure_stochastic_ancestors, references_latent,
     sole_named_ancestor,
 };
 use flatppl_core::graph::is_input_ref;
 use flatppl_core::{Dim, Module, NodeId, ScalarType, Symbol, Type};
-use flatppl_infer::constructors::{find_parameter, split_kernel_constructor};
+use flatppl_infer::constructors::find_parameter;
 
 /// Distribution of a record field's draw and its optional transformation.
 #[derive(Clone, Copy, Debug)]

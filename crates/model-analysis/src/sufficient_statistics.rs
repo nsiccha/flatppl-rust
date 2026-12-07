@@ -12,6 +12,7 @@ use flatppl_core::{
     Binding, Call, CallHead, Dim, Idx, Inputs, Module, Node, NodeId, Ref, RefNs, Scalar,
     ScalarType, Symbol, Type, ValueSet,
 };
+use flatppl_core::{BuiltinId, ConstRef};
 
 use flatppl_core::{graph, query};
 
@@ -300,7 +301,7 @@ fn materialize(m: &mut Module, expr: Expr) -> NodeId {
                 )
             })
             .collect::<Vec<_>>();
-            let head = m.intern("functionof");
+            let head = flatppl_core::BuiltinId::Functionof;
             let function = m.alloc(Node::Call(Call {
                 head: CallHead::Builtin(head),
                 args: vec![body].into(),
@@ -333,7 +334,7 @@ fn materialize(m: &mut Module, expr: Expr) -> NodeId {
                     },
                 ));
             }
-            let head = m.intern("functionof");
+            let head = flatppl_core::BuiltinId::Functionof;
             let function = m.alloc(Node::Call(Call {
                 head: CallHead::Builtin(head),
                 args: vec![body].into(),
@@ -578,7 +579,7 @@ mod proof_tests {
             ns: RefNs::Local,
             name,
         }));
-        let head = m.intern("functionof");
+        let head = flatppl_core::BuiltinId::Functionof;
         let function = m.alloc(Node::Call(Call {
             head: CallHead::Builtin(head),
             args: vec![local].into(),
@@ -637,10 +638,10 @@ fn per_cell_inner(
     let broadcast = call(m, resolve(m, arg, boundary), "broadcast")?;
     let args = broadcast.args.as_ref();
     if let [head, kernel, input, observed] = args
-        && matches!(m.node(*head), Node::Const(h) if m.resolve(*h) == "builtin_logdensityof")
+        && m.const_ref(*head) == Some(ConstRef::Builtin(BuiltinId::BuiltinLogdensityof))
         && let Node::Const(constructor) = m.node(*kernel)
         && let Some(record) = call(m, resolve(m, *input, boundary), "broadcast")
-        && matches!(record.args.as_ref(), [head] if matches!(m.node(*head), Node::Const(h) if m.resolve(*h) == "record"))
+        && matches!(record.args.as_ref(), [head] if m.const_ref(*head) == Some(ConstRef::Builtin(BuiltinId::Record)))
     {
         return Some(Factor {
             constructor: *constructor,
@@ -1319,19 +1320,34 @@ impl Reducer {
                         rate.clone(),
                     ],
                 );
+                // n * log f(0; rate) = -n * rate. One node serves both lanes below,
+                // so its rate keeps a live use wherever it overflows.
+                let at_zero = self.anchor(m, f, &parameters, num(0.0));
+                let anchor = multivariate::shared(m, op("mul", [n, at_zero]));
+                let log_rate = multivariate::shared(m, op("log", [safe_rate]));
                 let score = op(
                     "sub",
                     [
                         op(
                             "add",
-                            [
-                                op("mul", [n, self.anchor(m, f, &parameters, num(0.0))]),
-                                op("mul", [total.clone(), op("log", [safe_rate])]),
-                            ],
+                            [anchor.clone(), op("mul", [total.clone(), log_rate.clone()])],
                         ),
                         factorials,
                     ],
                 );
+                // An infinite rate with a positive count total makes the score
+                // inf - inf. Its limit is -inf, which -n * rate gives. The test
+                // reads the guarded log rate the score already holds: a second
+                // use of the rate, or a test of an arithmetic term, would hide
+                // the link from the lowered stage's rules.
+                let infinite = op(
+                    "land",
+                    [
+                        op("le", [Expr::Constant("inf"), log_rate]),
+                        op("gt", [total.clone(), num(0.0)]),
+                    ],
+                );
+                let score = op("ifelse", [infinite, anchor, score]);
                 op(
                     "ifelse",
                     [

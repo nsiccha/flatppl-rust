@@ -247,14 +247,14 @@ Catalogue(
         // The odd-$n$ / integral-$h$ cases DO return an element, but $n$'s parity
         // is not always static, so `Real` is the type that covers the row (§03's
         // `integers ⊂ reals` makes it sound where the element is returned).
-        Builtin(name: "median",       sig: Function(params: [Any], names: ["xs"],      result: Scalar(Real))),
+        Builtin(name: "median",       sig: Function(params: [Array(Real)], names: ["xs"],      result: Scalar(Real))),
         // `p`'s tag makes it a scalar. Its `interval(0, 1)` set is checked only
         // for a constant `p`: no engine can enforce it statically for a computed one.
-        Builtin(name: "quantile",     sig: Function(params: [Any, Scalar(Real)], param_sets: [Unconstrained, Interval(0.0, 1.0)], names: ["xs", "p"], result: Scalar(Real))),
+        Builtin(name: "quantile",     sig: Function(params: [Array(Real), Scalar(Real)], param_sets: [Unconstrained, Interval(0.0, 1.0)], names: ["xs", "p"], result: Scalar(Real))),
         // maximum/minimum return an ELEMENT of the array, so the result kind
         // follows the element kind (an integer array yields an integer).
-        Builtin(name: "maximum",      sig: Function(params: [Any], names: ["xs"],      result: ElemScalarKind(0))),
-        Builtin(name: "minimum",      sig: Function(params: [Any], names: ["xs"],      result: ElemScalarKind(0))),
+        Builtin(name: "maximum",      sig: Function(params: [Array(Real)], names: ["xs"],      result: ElemScalarKind(0))),
+        Builtin(name: "minimum",      sig: Function(params: [Array(Real)], names: ["xs"],      result: ElemScalarKind(0))),
         // logabsdet(A) = log|det A| (spec §07 "Linear algebra"): always real.
         Builtin(name: "logabsdet",    sig: Function(params: [Matrix], names: ["A"],   result: Scalar(Real))),
 
@@ -416,6 +416,12 @@ Catalogue(
         Builtin(name: "atanh",     sig: Function(params: [Scalar(Complex)], names: ["x"], result: RealOrComplexOfArg(0))),
         Builtin(name: "log1p",     sig: Function(params: [Scalar(Real)], names: ["x"], result: RealOrComplexOfArg(0))),
         Builtin(name: "expm1",     sig: Function(params: [Scalar(Real)], names: ["x"], result: RealOrComplexOfArg(0))),
+        // log1mexp / softplus / logaddexp: §07 lists no `complexes`, so each result
+        // is real. As for `log1p`, no constant check: outside its domain
+        // `log1mexp` evaluates to nan.
+        Builtin(name: "log1mexp",  sig: Function(params: [Scalar(Real)], names: ["x"], result: Scalar(Real))),
+        Builtin(name: "softplus",  sig: Function(params: [Scalar(Real)], names: ["x"], result: Scalar(Real), result_set: NonNegReals)),
+        Builtin(name: "logaddexp", sig: Function(params: [Scalar(Real), Scalar(Real)], names: ["a", "b"], result: Scalar(Real))),
         // gamma / loggamma: §07 gives both `posreals` alone, with no `complexes`
         // beside it — same reading as `log2`/`log10` above.
         Builtin(name: "gamma",     sig: Function(params: [Scalar(Real)], param_sets: [PosReals], names: ["x"], result: Scalar(Real))),

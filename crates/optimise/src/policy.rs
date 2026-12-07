@@ -19,6 +19,7 @@ const PROGRAMS: &[(&str, &str)] = &[
     ("gaussian.egg", include_str!("rules/gaussian.egg")),
     ("glm.egg", include_str!("rules/glm.egg")),
     ("hoisting.egg", include_str!("rules/hoisting.egg")),
+    ("links.egg", include_str!("rules/links.egg")),
     ("mathematical.egg", include_str!("rules/mathematical.egg")),
     (
         "matrix_projection.egg",
@@ -36,6 +37,10 @@ const PROGRAMS: &[(&str, &str)] = &[
     (
         "simplification.egg",
         include_str!("rules/simplification.egg"),
+    ),
+    (
+        "stablehlo_links.egg",
+        include_str!("rules/stablehlo_links.egg"),
     ),
     ("stan.egg", include_str!("rules/stan.egg")),
     ("statistical.egg", include_str!("rules/statistical.egg")),

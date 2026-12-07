@@ -226,7 +226,27 @@ fn a_fixed_budget_bounds_special_function_loops() {
     let live = emit(&format!(
         "{SF}\nv = external(reals)\nx = external(reals)\ninputs = (v, x)\noutputs = sf.gammainc(v, x)"
     ));
-    assert!(live.contains("dense<16384> : tensor<i64>"), "{live}");
+    for bound in ["dense<256> : tensor<i64>", "dense<128> : tensor<i64>"] {
+        assert!(live.contains(bound), "{bound}:\n{live}");
+    }
+}
+
+#[test]
+fn incomplete_gamma_tails_share_one_broadcast_evaluation() {
+    let src = format!(
+        "{SF}\na = external(reals)\nx = external(cartpow(reals, 3))\ninputs = (a, x)\n\
+         outputs = (sf.gammainc.(a, x), sf.gammaincc.(a, x), \
+                    sf.log_gammainc.(a, x), sf.log_gammaincc.(a, x))"
+    );
+    for dtype in [Dtype::F32, Dtype::F64] {
+        let module = emit_with(&src, Mode::LogDensity, dtype).expect("must emit");
+        assert_eq!(
+            module
+                .matches("func.call @__flatppl_gamma_log_tail_")
+                .count(),
+            1
+        );
+    }
 }
 
 #[test]

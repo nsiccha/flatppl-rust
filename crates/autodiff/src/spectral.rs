@@ -1,19 +1,11 @@
 //! Real singular-value products on the smooth parts of the spectral maps.
 
-use flatppl_core::graph::{build_call, build_record};
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
+use flatppl_core::graph::build_record;
 use flatppl_core::{Call, CallHead, Dim, Module, Node, NodeId, Scalar};
 
 use crate::{Emitter, Step, real, record, tensor};
-
-pub(super) fn operation(member: &str) -> Option<&'static str> {
-    Some(match member {
-        "svd" => "real svd",
-        "cond" => "real condition number",
-        "pinv" => "real pseudoinverse",
-        "lstsq" => "real least squares",
-        _ => return None,
-    })
-}
 
 pub(super) fn structural(op: &str) -> bool {
     matches!(
@@ -111,14 +103,14 @@ pub(super) fn product(
     let first_tolerance = if least_squares { 2 } else { 1 };
     if slot >= first_tolerance {
         let valid = if slot == first_tolerance {
-            let ordinary = g.op("lnot", &[cut.automatic]);
-            g.op("land", &[cut.valid, ordinary])
+            let ordinary = g.op(BuiltinId::Lnot, &[cut.automatic]);
+            g.op(BuiltinId::Land, &[cut.valid, ordinary])
         } else {
             cut.valid
         };
         let zero = g.real(0.0);
         let result = if forward {
-            g.map("mul", &[out, zero])
+            g.map(BuiltinId::Mul, &[out, zero])
         } else {
             zero
         };
@@ -143,47 +135,17 @@ pub(super) fn product(
     })
 }
 
-pub(super) fn mask(
-    emitter: &mut Emitter,
-    step: &Step<'_>,
-    slot: usize,
-    bar: NodeId,
-    derivative: NodeId,
-) -> Option<NodeId> {
-    let array = !tensor::real_shape(&emitter.module, step.args[slot])?.is_empty();
-    let m = &mut emitter.module;
-    let inactive = if step.op == "real condition number" {
-        build_call(m, "iszero", &[bar])
-    } else if step.op == "real svd" {
-        let mut zero = m.alloc(Node::Lit(Scalar::Bool(true)));
-        for name in ["U", "S", "V"] {
-            let symbol = m.intern(name);
-            let component = record::project(m, bar, symbol);
-            let component = tensor::broadcast(m, "iszero", &[component]);
-            let component = build_call(m, "lall", &[component]);
-            zero = build_call(m, "land", &[zero, component]);
-        }
-        zero
-    } else {
-        let zero = tensor::broadcast(m, "iszero", &[bar]);
-        build_call(m, "lall", &[zero])
-    };
-    let zero = real(m, 0.0);
-    let call = if array { tensor::broadcast } else { build_call };
-    Some(call(m, "ifelse", &[inactive, zero, derivative]))
-}
-
 struct Graph<'a> {
     module: &'a mut Module,
     namespace: flatppl_core::RefNs,
 }
 
 impl Graph<'_> {
-    fn op(&mut self, name: &str, args: &[NodeId]) -> NodeId {
-        build_call(self.module, name, args)
+    fn op(&mut self, name: BuiltinId, args: &[NodeId]) -> NodeId {
+        graph::call(self.module, name, args)
     }
 
-    fn map(&mut self, name: &str, args: &[NodeId]) -> NodeId {
+    fn map(&mut self, name: BuiltinId, args: &[NodeId]) -> NodeId {
         tensor::broadcast(self.module, name, args)
     }
 
@@ -197,7 +159,7 @@ impl Graph<'_> {
 
     fn index(&mut self, a: NodeId, i: u32) -> NodeId {
         let i = self.integer(i);
-        self.op("get", &[a, i])
+        self.op(BuiltinId::Get, &[a, i])
     }
 
     fn field(&mut self, rec: NodeId, name: &str) -> NodeId {
@@ -231,15 +193,15 @@ impl Graph<'_> {
         let zero = self.integer(0);
         let one = self.integer(1);
         let (before, after) = if row { (one, zero) } else { (zero, one) };
-        self.op("addaxes", &[a, before, after])
+        self.op(BuiltinId::Addaxes, &[a, before, after])
     }
 
     fn mul(&mut self, a: NodeId, b: NodeId) -> NodeId {
-        self.op("mul", &[a, b])
+        self.op(BuiltinId::Mul, &[a, b])
     }
 
     fn t(&mut self, a: NodeId) -> NodeId {
-        self.op("transpose", &[a])
+        self.op(BuiltinId::Transpose, &[a])
     }
 
     fn mul_t(&mut self, a: NodeId, b: NodeId) -> NodeId {
@@ -254,30 +216,30 @@ impl Graph<'_> {
 
     fn columns(&mut self, a: NodeId, scale: NodeId) -> NodeId {
         let row = self.axis(scale, true);
-        self.map("mul", &[a, row])
+        self.map(BuiltinId::Mul, &[a, row])
     }
 
     fn guard(&mut self, ok: NodeId, result: NodeId, array: bool) -> NodeId {
         let nan = self.real(f64::NAN);
         if array {
-            self.map("ifelse", &[ok, result, nan])
+            self.map(BuiltinId::Ifelse, &[ok, result, nan])
         } else {
-            self.op("ifelse", &[ok, result, nan])
+            self.op(BuiltinId::Ifelse, &[ok, result, nan])
         }
     }
 
     fn complement(&mut self, basis: NodeId, a: NodeId) -> NodeId {
         let projection = self.t_mul(basis, a);
         let projection = self.mul(basis, projection);
-        self.op("sub", &[a, projection])
+        self.op(BuiltinId::Sub, &[a, projection])
     }
 
     fn off_diagonal(&mut self, k: u32) -> NodeId {
         let labels: Vec<_> = (1..=k).map(|i| self.integer(i)).collect();
-        let labels = self.op("vector", &labels);
+        let labels = self.op(BuiltinId::Vector, &labels);
         let l = self.axis(labels, false);
         let r = self.axis(labels, true);
-        self.map("unequal", &[l, r])
+        self.map(BuiltinId::Unequal, &[l, r])
     }
 }
 
@@ -321,46 +283,46 @@ impl Factors {
         let si = g.axis(self.s, false);
         let sj = g.axis(self.s, true);
         // Use (s_j - s_i)(s_j + s_i) rather than subtracting two squares.
-        let diff = g.map("sub", &[sj, si]);
-        let total = g.map("add", &[sj, si]);
-        let gap = g.map("mul", &[diff, total]);
-        let independent = g.map("iszero", &[diff]);
-        let distinct = g.map("lnot", &[independent]);
+        let diff = g.map(BuiltinId::Sub, &[sj, si]);
+        let total = g.map(BuiltinId::Add, &[sj, si]);
+        let gap = g.map(BuiltinId::Mul, &[diff, total]);
+        let independent = g.map(BuiltinId::Iszero, &[diff]);
+        let distinct = g.map(BuiltinId::Lnot, &[independent]);
         let off = g.off_diagonal(k);
-        let diagonal = g.map("lnot", &[off]);
-        let regular = g.map("lor", &[diagonal, distinct]);
-        let regular = g.op("lall", &[regular]);
+        let diagonal = g.map(BuiltinId::Lnot, &[off]);
+        let regular = g.map(BuiltinId::Lor, &[diagonal, distinct]);
+        let regular = g.op(BuiltinId::Lall, &[regular]);
         let smallest = g.index(self.s, k);
-        let positive = g.op("gt", &[smallest, zero]);
-        let valid = g.op("land", &[regular, positive]);
-        let has_gap = g.map("land", &[distinct, off]);
-        let safe_gap = g.map("ifelse", &[has_gap, gap, one]);
-        let reciprocal = g.map("divide", &[one, self.s]);
+        let positive = g.op(BuiltinId::Gt, &[smallest, zero]);
+        let valid = g.op(BuiltinId::Land, &[regular, positive]);
+        let has_gap = g.map(BuiltinId::Land, &[distinct, off]);
+        let safe_gap = g.map(BuiltinId::Ifelse, &[has_gap, gap, one]);
+        let reciprocal = g.map(BuiltinId::Divide, &[one, self.s]);
         if forward {
             let c = self.core(g, bar, false);
             let ct = g.t(c);
-            let a = g.map("mul", &[sj, c]);
-            let b = g.map("mul", &[si, ct]);
-            let left = g.op("add", &[a, b]);
-            let a = g.map("mul", &[si, c]);
-            let b = g.map("mul", &[sj, ct]);
-            let right = g.op("add", &[a, b]);
+            let a = g.map(BuiltinId::Mul, &[sj, c]);
+            let b = g.map(BuiltinId::Mul, &[si, ct]);
+            let left = g.op(BuiltinId::Add, &[a, b]);
+            let a = g.map(BuiltinId::Mul, &[si, c]);
+            let b = g.map(BuiltinId::Mul, &[sj, ct]);
+            let right = g.op(BuiltinId::Add, &[a, b]);
             let mut vectors = Vec::new();
             let transposed = g.t(bar);
             for (num, basis, opposite, e) in [
                 (left, self.u, self.v, bar),
                 (right, self.v, self.u, transposed),
             ] {
-                let skew = g.map("divide", &[num, safe_gap]);
-                let skew = g.map("ifelse", &[has_gap, skew, zero]);
+                let skew = g.map(BuiltinId::Divide, &[num, safe_gap]);
+                let skew = g.map(BuiltinId::Ifelse, &[has_gap, skew, zero]);
                 let parallel = g.mul(basis, skew);
                 let component = g.mul(e, opposite);
                 let component = g.complement(basis, component);
                 let component = g.columns(component, reciprocal);
-                let total = g.op("add", &[parallel, component]);
+                let total = g.op(BuiltinId::Add, &[parallel, component]);
                 vectors.push(g.guard(valid, total, true));
             }
-            let ds = g.op("diag", &[c]);
+            let ds = g.op(BuiltinId::Diag, &[c]);
             let ds = g.guard(valid, ds, true);
             g.record(&[("U", vectors[0]), ("S", ds), ("V", vectors[1])])
         } else {
@@ -372,14 +334,14 @@ impl Factors {
             let mut parts = Vec::new();
             for (matrix, scale) in [(mu, sj), (mv, si)] {
                 let mt = g.t(matrix);
-                let skew = g.op("sub", &[matrix, mt]);
-                let scaled = g.map("mul", &[scale, skew]);
-                let scaled = g.map("divide", &[scaled, safe_gap]);
-                parts.push(g.map("ifelse", &[has_gap, scaled, zero]));
+                let skew = g.op(BuiltinId::Sub, &[matrix, mt]);
+                let scaled = g.map(BuiltinId::Mul, &[scale, skew]);
+                let scaled = g.map(BuiltinId::Divide, &[scaled, safe_gap]);
+                parts.push(g.map(BuiltinId::Ifelse, &[has_gap, scaled, zero]));
             }
-            let main = g.op("add", &parts);
-            let diag = g.op("diagmat", &[sb]);
-            let main = g.op("add", &[main, diag]);
+            let main = g.op(BuiltinId::Add, &parts);
+            let diag = g.op(BuiltinId::Diagmat, &[sb]);
+            let main = g.op(BuiltinId::Add, &[main, diag]);
             let main = self.expand(g, main, false);
             let left = g.complement(self.u, ub);
             let left = g.columns(left, reciprocal);
@@ -387,8 +349,8 @@ impl Factors {
             let right = g.complement(self.v, vb);
             let right = g.columns(right, reciprocal);
             let right = g.mul_t(self.u, right);
-            let result = g.op("add", &[main, left]);
-            let result = g.op("add", &[result, right]);
+            let result = g.op(BuiltinId::Add, &[main, left]);
+            let result = g.op(BuiltinId::Add, &[result, right]);
             g.guard(valid, result, true)
         }
     }
@@ -397,14 +359,14 @@ impl Factors {
         let max = g.index(self.s, 1);
         let min = g.index(self.s, k);
         let zero = g.real(0.0);
-        let positive = g.op("gt", &[min, zero]);
+        let positive = g.op(BuiltinId::Gt, &[min, zero]);
         let valid = if k > 1 {
             let second = g.index(self.s, 2);
             let before = g.index(self.s, k - 1);
-            let top = g.op("gt", &[max, second]);
-            let bottom = g.op("gt", &[before, min]);
-            let simple = g.op("land", &[top, bottom]);
-            g.op("land", &[positive, simple])
+            let top = g.op(BuiltinId::Gt, &[max, second]);
+            let bottom = g.op(BuiltinId::Gt, &[before, min]);
+            let simple = g.op(BuiltinId::Land, &[top, bottom]);
+            g.op(BuiltinId::Land, &[positive, simple])
         } else {
             positive
         };
@@ -412,19 +374,19 @@ impl Factors {
         let colon = g.module.alloc(Node::Const(all));
         let first = g.integer(1);
         let last = g.integer(k);
-        let i = g.op("get", &[self.u, colon, first]);
-        let j = g.op("get", &[self.v, colon, first]);
-        let l = g.op("get", &[self.u, colon, last]);
-        let r = g.op("get", &[self.v, colon, last]);
+        let i = g.op(BuiltinId::Get, &[self.u, colon, first]);
+        let j = g.op(BuiltinId::Get, &[self.v, colon, first]);
+        let l = g.op(BuiltinId::Get, &[self.u, colon, last]);
+        let r = g.op(BuiltinId::Get, &[self.v, colon, last]);
         let top = g.mul_t(i, j);
         let bottom = g.mul_t(l, r);
-        let ratio = g.op("divide", &[max, min]);
+        let ratio = g.op(BuiltinId::Divide, &[max, min]);
         let bottom = g.mul(bottom, ratio);
-        let difference = g.op("sub", &[top, bottom]);
-        let local = g.map("divide", &[difference, min]);
-        let weighted = g.map("mul", &[local, bar]);
+        let difference = g.op(BuiltinId::Sub, &[top, bottom]);
+        let local = g.map(BuiltinId::Divide, &[difference, min]);
+        let weighted = g.map(BuiltinId::Mul, &[local, bar]);
         let result = if forward {
-            g.op("sum", &[weighted])
+            g.op(BuiltinId::Sum, &[weighted])
         } else {
             weighted
         };
@@ -434,22 +396,22 @@ impl Factors {
     fn cutoff(&self, g: &mut Graph<'_>, args: &[NodeId], k: u32, size: u32) -> Cutoff {
         let rank = g.standard("rank", args);
         let labels: Vec<_> = (1..=k).map(|i| g.integer(i)).collect();
-        let labels = g.op("vector", &labels);
-        let retained = g.map("le", &[labels, rank]);
-        let real_rank = g.op("real", &[rank]);
+        let labels = g.op(BuiltinId::Vector, &labels);
+        let retained = g.map(BuiltinId::Le, &[labels, rank]);
+        let real_rank = g.op(BuiltinId::Real, &[rank]);
         let one = g.real(1.0);
         let zero = g.real(0.0);
-        let safe = g.map("ifelse", &[retained, self.s, one]);
-        let inverse = g.map("divide", &[one, safe]);
-        let reciprocal = g.map("ifelse", &[retained, inverse, zero]);
+        let safe = g.map(BuiltinId::Ifelse, &[retained, self.s, one]);
+        let inverse = g.map(BuiltinId::Divide, &[one, safe]);
+        let reciprocal = g.map(BuiltinId::Ifelse, &[retained, inverse, zero]);
         let largest = g.index(self.s, 1);
         let sentinel = g.real(-1.0);
         let relative = args.get(1).copied().unwrap_or(sentinel);
         let absolute = args.get(2).copied().unwrap_or(zero);
-        let shifted = g.op("sub", &[relative, sentinel]);
-        let automatic = g.op("iszero", &[shifted]);
+        let shifted = g.op(BuiltinId::Sub, &[relative, sentinel]);
+        let automatic = g.op(BuiltinId::Iszero, &[shifted]);
         let threshold = g.mul(relative, largest);
-        let threshold = g.op("max", &[threshold, absolute]);
+        let threshold = g.op(BuiltinId::Max, &[threshold, absolute]);
         let regular = self.away_from(g, threshold);
         // The backend rank applies the actual precision-dependent cutoff. A
         // candidate threshold can be a switching point only if it selects that rank.
@@ -457,18 +419,18 @@ impl Factors {
         for eps in [f32::EPSILON as f64, f64::EPSILON] {
             let rel = g.real(eps * f64::from(size));
             let threshold = g.mul(rel, largest);
-            let threshold = g.op("max", &[threshold, absolute]);
-            let retained = g.map("gt", &[self.s, threshold]);
-            let indicators = g.map("real", &[retained]);
-            let count = g.op("sum", &[indicators]);
-            let difference = g.op("sub", &[count, real_rank]);
-            let same = g.op("iszero", &[difference]);
-            let different = g.op("lnot", &[same]);
+            let threshold = g.op(BuiltinId::Max, &[threshold, absolute]);
+            let retained = g.map(BuiltinId::Gt, &[self.s, threshold]);
+            let indicators = g.map(BuiltinId::Real, &[retained]);
+            let count = g.op(BuiltinId::Sum, &[indicators]);
+            let difference = g.op(BuiltinId::Sub, &[count, real_rank]);
+            let same = g.op(BuiltinId::Iszero, &[difference]);
+            let different = g.op(BuiltinId::Lnot, &[same]);
             let away = self.away_from(g, threshold);
-            let regular = g.op("lor", &[different, away]);
-            default = g.op("land", &[default, regular]);
+            let regular = g.op(BuiltinId::Lor, &[different, away]);
+            default = g.op(BuiltinId::Land, &[default, regular]);
         }
-        let valid = g.op("ifelse", &[automatic, default, regular]);
+        let valid = g.op(BuiltinId::Ifelse, &[automatic, default, regular]);
         Cutoff {
             reciprocal,
             retained,
@@ -478,10 +440,10 @@ impl Factors {
     }
 
     fn away_from(&self, g: &mut Graph<'_>, boundary: NodeId) -> NodeId {
-        let difference = g.map("sub", &[self.s, boundary]);
-        let tied = g.map("iszero", &[difference]);
-        let away = g.map("lnot", &[tied]);
-        g.op("lall", &[away])
+        let difference = g.map(BuiltinId::Sub, &[self.s, boundary]);
+        let tied = g.map(BuiltinId::Iszero, &[difference]);
+        let away = g.map(BuiltinId::Lnot, &[tied]);
+        g.op(BuiltinId::Lall, &[away])
     }
 
     fn inverse_product(
@@ -501,42 +463,42 @@ impl Factors {
         let sj = g.axis(self.s, true);
         let ri = g.axis(cut.retained, false);
         let rj = g.axis(cut.retained, true);
-        let both = g.map("land", &[ri, rj]);
-        let mixed = g.map("lxor", &[ri, rj]);
-        let diff = g.map("sub", &[sj, si]);
-        let total = g.map("add", &[sj, si]);
-        let gap = g.map("mul", &[diff, total]);
-        let safe = g.map("ifelse", &[mixed, gap, one]);
+        let both = g.map(BuiltinId::Land, &[ri, rj]);
+        let mixed = g.map(BuiltinId::Lxor, &[ri, rj]);
+        let diff = g.map(BuiltinId::Sub, &[sj, si]);
+        let total = g.map(BuiltinId::Add, &[sj, si]);
+        let gap = g.map(BuiltinId::Mul, &[diff, total]);
+        let safe = g.map(BuiltinId::Ifelse, &[mixed, gap, one]);
 
         // In singular coordinates the derivative is a pair of entrywise maps.
         // Equal singular values on the same side of the cutoff use their limits.
-        let a = g.map("mul", &[dj, si]);
-        let b = g.map("mul", &[di, sj]);
-        let difference = g.map("sub", &[a, b]);
-        let cross = g.map("divide", &[difference, safe]);
-        let cross = g.map("ifelse", &[mixed, cross, zero]);
-        let kept = g.map("mul", &[di, dj]);
-        let kept = g.op("neg", &[kept]);
-        let direct = g.map("ifelse", &[both, kept, cross]);
-        let a = g.map("mul", &[dj, sj]);
-        let b = g.map("mul", &[di, si]);
-        let difference = g.map("sub", &[a, b]);
-        let cross = g.map("divide", &[difference, safe]);
-        let cross = g.map("ifelse", &[mixed, cross, zero]);
+        let a = g.map(BuiltinId::Mul, &[dj, si]);
+        let b = g.map(BuiltinId::Mul, &[di, sj]);
+        let difference = g.map(BuiltinId::Sub, &[a, b]);
+        let cross = g.map(BuiltinId::Divide, &[difference, safe]);
+        let cross = g.map(BuiltinId::Ifelse, &[mixed, cross, zero]);
+        let kept = g.map(BuiltinId::Mul, &[di, dj]);
+        let kept = g.op(BuiltinId::Neg, &[kept]);
+        let direct = g.map(BuiltinId::Ifelse, &[both, kept, cross]);
+        let a = g.map(BuiltinId::Mul, &[dj, sj]);
+        let b = g.map(BuiltinId::Mul, &[di, si]);
+        let difference = g.map(BuiltinId::Sub, &[a, b]);
+        let cross = g.map(BuiltinId::Divide, &[difference, safe]);
+        let cross = g.map(BuiltinId::Ifelse, &[mixed, cross, zero]);
         let off = g.off_diagonal(k);
-        let cross = g.map("ifelse", &[off, cross, zero]);
+        let cross = g.map(BuiltinId::Ifelse, &[off, cross, zero]);
         let term = if forward {
             let c = g.t(c);
-            g.map("mul", &[cross, c])
+            g.map(BuiltinId::Mul, &[cross, c])
         } else {
-            let weighted = g.map("mul", &[cross, c]);
+            let weighted = g.map(BuiltinId::Mul, &[cross, c]);
             g.t(weighted)
         };
-        let main = g.map("mul", &[direct, c]);
-        let main = g.op("add", &[main, term]);
+        let main = g.map(BuiltinId::Mul, &[direct, c]);
+        let main = g.op(BuiltinId::Add, &[main, term]);
         let main = self.expand(g, main, forward);
 
-        let scale = g.map("mul", &[cut.reciprocal, cut.reciprocal]);
+        let scale = g.map(BuiltinId::Mul, &[cut.reciprocal, cut.reciprocal]);
         let transpose = g.t(bar);
         let (left, right) = if forward {
             (self.v, self.u)
@@ -551,8 +513,8 @@ impl Factors {
         let b = g.complement(right, b);
         let b = g.columns(b, scale);
         let b = g.mul_t(left, b);
-        let result = g.op("add", &[main, a]);
-        let result = g.op("add", &[result, b]);
+        let result = g.op(BuiltinId::Add, &[main, a]);
+        let result = g.op(BuiltinId::Add, &[result, b]);
         g.guard(cut.valid, result, true)
     }
 }

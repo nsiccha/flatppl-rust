@@ -1,4 +1,5 @@
-use flatppl_core::graph::build_call;
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
 use flatppl_core::{Dim, Module, NodeId};
 
 use crate::{Emitter, real, tensor};
@@ -8,7 +9,6 @@ pub(super) fn product(
     input: NodeId,
     seed: NodeId,
     forward: bool,
-    masked: bool,
 ) -> Option<NodeId> {
     let &[Dim::Static(length)] = tensor::real_shape(&emitter.module, input)? else {
         return None;
@@ -23,15 +23,15 @@ pub(super) fn product(
         if forward {
             let displaced = shift(&mut emitter.module, derivative, length, stride, 0.0, false);
             let m = &mut emitter.module;
-            let direct = tensor::broadcast(m, "mul", &[derivative, shifted]);
-            let indirect = tensor::broadcast(m, "mul", &[primal, displaced]);
-            let tangent = tensor::broadcast(m, "add", &[direct, indirect]);
+            let direct = tensor::broadcast(m, BuiltinId::Mul, &[derivative, shifted]);
+            let indirect = tensor::broadcast(m, BuiltinId::Mul, &[primal, displaced]);
+            let tangent = tensor::broadcast(m, BuiltinId::Add, &[direct, indirect]);
             derivative = bind(emitter, "_ad_cumprod_tangent", tangent);
         } else {
             levels.push((primal, shifted, stride));
         }
         if stride < length - stride {
-            let next = tensor::broadcast(&mut emitter.module, "mul", &[primal, shifted]);
+            let next = tensor::broadcast(&mut emitter.module, BuiltinId::Mul, &[primal, shifted]);
             primal = bind(emitter, "_ad_cumprod_partial", next);
         }
         stride = stride.saturating_mul(2);
@@ -39,20 +39,12 @@ pub(super) fn product(
 
     for (primal, shifted, stride) in levels.into_iter().rev() {
         let m = &mut emitter.module;
-        let direct = tensor::broadcast(m, "mul", &[derivative, shifted]);
-        let indirect = tensor::broadcast(m, "mul", &[derivative, primal]);
-        let (direct, indirect) = if masked {
-            (
-                tensor::zero_when_masked(m, derivative, direct, true),
-                tensor::zero_when_masked(m, derivative, indirect, true),
-            )
-        } else {
-            (direct, indirect)
-        };
+        let direct = tensor::broadcast(m, BuiltinId::Mul, &[derivative, shifted]);
+        let indirect = tensor::broadcast(m, BuiltinId::Mul, &[derivative, primal]);
         // Transpose the left-padding shift by discarding the leading seed
         // cells and appending zeros at the high end.
         let indirect = shift(m, indirect, length, stride, 0.0, true);
-        let cotangent = tensor::broadcast(m, "add", &[direct, indirect]);
+        let cotangent = tensor::broadcast(m, BuiltinId::Add, &[direct, indirect]);
         derivative = bind(emitter, "_ad_cumprod_cotangent", cotangent);
     }
     Some(derivative)
@@ -76,19 +68,19 @@ fn shift(
 ) -> NodeId {
     let kept = tensor::int(module, i64::from(length - stride));
     let stride = tensor::int(module, i64::from(stride));
-    let shape = build_call(module, "zeros", &[kept]);
-    let indices = build_call(module, "indicesof", &[shape]);
+    let shape = graph::call(module, BuiltinId::Zeros, &[kept]);
+    let indices = graph::call(module, BuiltinId::Indicesof, &[shape]);
     let indices = if transpose {
-        tensor::broadcast(module, "add", &[indices, stride])
+        tensor::broadcast(module, BuiltinId::Add, &[indices, stride])
     } else {
         indices
     };
-    let cells = build_call(module, "get", &[input, indices]);
+    let cells = graph::call(module, BuiltinId::Get, &[input, indices]);
     let fill = real(module, pad);
-    let fill = build_call(module, "fill", &[fill, stride]);
+    let fill = graph::call(module, BuiltinId::Fill, &[fill, stride]);
     if transpose {
-        build_call(module, "cat", &[cells, fill])
+        graph::call(module, BuiltinId::Cat, &[cells, fill])
     } else {
-        build_call(module, "cat", &[fill, cells])
+        graph::call(module, BuiltinId::Cat, &[fill, cells])
     }
 }

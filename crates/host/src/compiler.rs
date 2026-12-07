@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use flatppl_bundle::{Bundle, Limits};
 use flatppl_core::{Binding, CallHead, Idx, Module, Node, NodeId, RefNs};
 use flatppl_fileaccess::{Cache, DenyAll, Location, OfflineFetcher, Resolver};
-use flatppl_hs3::PyhfOptions;
 use flatppl_infer::{Level, ModuleBundle, Severity};
+use flatppl_pyhf::PyhfOptions;
 use flatppl_stablehlo::{BatchSpec, Dtype, EmitOptions, RulePolicy};
 use serde::Serialize;
 
@@ -141,6 +141,7 @@ pub struct LoadedModule {
     bundle: ModuleBundle,
     data: Arc<Mutex<HashMap<String, DataSource>>>,
     shared_normal_scale_score: Option<Arc<LoadedModule>>,
+    chart_density: bool,
 }
 
 /// Data preparation and scoring queries with an explicit summary boundary.
@@ -380,8 +381,17 @@ impl LoadedModule {
             None
         };
         match split {
-            Some(prepared) => emit_prepared(prepared, typed, options, batch, rules),
-            None => emit_query(lowered, Some(typed), options, batch, rules),
+            Some(prepared) => {
+                emit_prepared(prepared, typed, options, batch, rules, self.chart_density)
+            }
+            None => emit_query(
+                lowered,
+                Some(typed),
+                options,
+                batch,
+                rules,
+                self.chart_density,
+            ),
         }
         .map_err(|e| locate("stablehlo", e.node, e.msg))
     }
@@ -463,6 +473,8 @@ impl LoadedModule {
             preserve_rand_tuple: true,
             ..options.lowering_options()
         };
+        let differentiated = self.lower_expression_requests(&roots, &lowering, rules)?;
+        let typed = differentiated.as_ref();
         let mut lowered = match report.as_mut() {
             Some((reductions, trace)) => {
                 flatppl_determinizer::determinize_with_sampling_report_and_rules(
@@ -508,6 +520,46 @@ impl LoadedModule {
             );
         }
         Ok(lowered)
+    }
+
+    fn lower_expression_requests(
+        &self,
+        roots: &[flatppl_core::Symbol],
+        lowering: &flatppl_determinizer::LoweringOptions<'_>,
+        rules: &RulePolicy,
+    ) -> Result<std::borrow::Cow<'_, Module>, Diagnostic> {
+        let typed = &self.typed;
+        if !flatppl_autodiff::has_graph_requests(typed)
+            && !self
+                .bundle
+                .modules()
+                .any(flatppl_autodiff::has_graph_requests)
+        {
+            return Ok(std::borrow::Cow::Borrowed(typed));
+        }
+        let prepared = flatppl_determinizer::prepare_graph_requests(
+            typed,
+            &self.bundle,
+            Some(roots),
+            lowering,
+            rules,
+        )
+        .map_err(|error| {
+            Diagnostic::new("determinize", self.source_name(), error.reason).at(
+                typed,
+                Some(error.node),
+                self.source(),
+            )
+        })?;
+        flatppl_autodiff::lower_graph_requests(&prepared)
+            .map(std::borrow::Cow::Owned)
+            .map_err(|error| {
+                Diagnostic::new("autodiff", self.source_name(), error.to_string()).at(
+                    typed,
+                    error.node,
+                    self.source(),
+                )
+            })
     }
 
     pub(crate) fn read_data(&self, source: &str) -> Result<Vec<u8>, String> {
@@ -615,15 +667,20 @@ impl Context {
             })
             .map(|(_, binding)| binding.name)
             .collect::<Vec<_>>();
+        let lowering = flatppl_determinizer::LoweringOptions {
+            disable_sufficient_statistics: true,
+            // Preparation reads the laws, and compiling its queries runs
+            // the lowered stage of their target.
+            disable_lowered_stage: true,
+            preserve_rand_tuple: true,
+            ..Default::default()
+        };
+        let typed = module.lower_expression_requests(&roots, &lowering, &RulePolicy::default())?;
         let lowered = flatppl_determinizer::determinize_with_options(
-            &module.typed,
+            &typed,
             &module.bundle,
             Some(&roots),
-            &flatppl_determinizer::LoweringOptions {
-                disable_sufficient_statistics: true,
-                preserve_rand_tuple: true,
-                ..Default::default()
-            },
+            &lowering,
         )
         .map_err(|error| fail(error.reason).at(&module.typed, Some(error.node), module.source()))?;
         let report = flatppl_determinizer::analyze_model(&lowered, data_inputs)
@@ -841,15 +898,21 @@ impl Context {
             .filter(|(_, b)| matches!(typed.resolve(b.name), "inputs" | "outputs"))
             .map(|(_, b)| b.name)
             .collect();
+        let lowering = flatppl_determinizer::LoweringOptions {
+            disable_sufficient_statistics: true,
+            // Preparation reads the laws, and compiling its queries runs
+            // the lowered stage of their target.
+            disable_lowered_stage: true,
+            preserve_rand_tuple: true,
+            ..Default::default()
+        };
+        let differentiated = module.lower_expression_requests(&roots, &lowering, rules)?;
+        let typed = differentiated.as_ref();
         let mut lowered = flatppl_determinizer::determinize_with_options_and_rules(
             typed,
             &module.bundle,
             Some(&roots),
-            &flatppl_determinizer::LoweringOptions {
-                disable_sufficient_statistics: true,
-                preserve_rand_tuple: true,
-                ..Default::default()
-            },
+            &lowering,
             rules,
         )
         .map_err(|e| fail(e.reason).at(typed, Some(e.node), module.source()))?;
@@ -985,8 +1048,10 @@ impl Context {
         let ty = typed
             .type_of(rhs)
             .ok_or_else(|| fail("the input has no inferred type".into()))?;
-        let chart = crate::transforms::nest(&Domain::of(typed, domain), ty, typed)
-            .and_then(|domain| domain.chart_with_correlation_factors("point", correlation_factors))
+        let domain =
+            crate::transforms::nest(&Domain::of(typed, domain), ty, typed).map_err(fail)?;
+        let chart = domain
+            .chart_with_correlation_factors("point", correlation_factors)
             .map_err(fail)?;
         let registered = loop {
             let name = format!("__flatppl_coordinates_{}.flatppl", self.next_inline);
@@ -996,18 +1061,27 @@ impl Context {
             }
         };
         self.register(&registered, module)?;
-        let correction = if logdensity {
-            format!(" + ({})", chart.log_det)
+        let output = if logdensity {
+            let image = domain
+                .chart_with_correlation_factors("image", correlation_factors)
+                .map_err(fail)?;
+            format!(
+                "ifelse({}, _model.outputs + ({}), -inf)",
+                image.valid_image, chart.log_det
+            )
         } else {
-            String::new()
+            "_model.outputs".to_string()
         };
         let source = format!(
             "flatppl_compat = \"0.1\"\npoint = elementof({})\n\
-             _model = load_module(\"{registered}\", {name} = {})\n\
-             inputs = point\noutputs = _model.outputs{correction}\n",
+             image = {}\n_model = load_module(\"{registered}\", {name} = image)\n\
+             inputs = point\noutputs = {output}\n",
             chart.free, chart.constrain,
         );
-        let unconstrained = self.parse(&source, None, None)?;
+        let mut unconstrained = self.parse(&source, None, None)?;
+        Arc::get_mut(&mut unconstrained)
+            .expect("newly instantiated chart")
+            .chart_density = logdensity;
         let make = |domain: &str, expression: &str| {
             format!(
                 "flatppl_compat = \"0.1\"\npoint = elementof({domain})\ninputs = point\noutputs = {expression}\n"
@@ -1212,7 +1286,7 @@ impl Context {
         name: Option<&str>,
         source_path: Option<&str>,
     ) -> Result<Arc<LoadedModule>, Diagnostic> {
-        let module = flatppl_hs3::read_pyhf_with(json, options).map_err(|error| {
+        let module = flatppl_pyhf::read_pyhf_with(json, options).map_err(|error| {
             Diagnostic::new("pyhf", source_path.or(name).unwrap_or("<pyhf>"), error)
         })?;
         let source = flatppl_syntax::print_with(&module, flatppl_syntax::Syntax::Minimal);
@@ -1308,6 +1382,7 @@ impl Context {
             bundle,
             data: self.data.clone(),
             shared_normal_scale_score: None,
+            chart_density: false,
         }))
     }
 

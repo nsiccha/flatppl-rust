@@ -1,9 +1,13 @@
 //! Differentiate the mathematical integral, independently of the quadrature mesh.
 
-use flatppl_core::graph::{build_call, build_record, expect_builtin_call, rebuild_with_children};
-use flatppl_core::{CallHead, Dim, INTEGRATION_POINT, LOG_INTEGRAL, MASS_INTEGRAL, Scalar, Type};
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
+use flatppl_core::graph::{build_record, rebuild_with_children};
+use flatppl_core::{CallHead, Dim, Scalar, Type};
 
-use crate::{Emitter, Error, HashMap, HashSet, Key, Mode, Module, Node, NodeId, Plan, Query, Step};
+use crate::{
+    Boundary, Emitter, Error, HashMap, HashSet, Key, Mode, Module, Node, NodeId, Plan, Step,
+};
 use crate::{combine_contributions, forward_values, real, reverse_values, rules::Rules, tensor};
 
 pub(super) struct Scope<'a> {
@@ -31,7 +35,7 @@ struct Cut {
 pub(super) fn visit<'a>(
     outer: &mut Plan<'a>,
     node: NodeId,
-    op: &'a str,
+    integral: BuiltinId,
     args: &'a [NodeId],
     depth: usize,
 ) -> Result<bool, Error> {
@@ -71,7 +75,7 @@ pub(super) fn visit<'a>(
         }
     }
     for input in &outer.query.wrt {
-        let key = Key::Input(input.binding);
+        let key = input.key;
         if plan.activity.get(&key) == Some(&true) {
             outer.visit(key, depth + 1)?;
             targets.push(Some(key));
@@ -88,12 +92,14 @@ pub(super) fn visit<'a>(
                 axes,
                 breakpoints,
                 active_cuts,
-                logarithmic: op == LOG_INTEGRAL,
+                logarithmic: integral == BuiltinId::LogIntegral,
             },
         );
         outer.steps.push(Step {
             node,
-            op,
+            operator: Some(integral),
+            law: None,
+            op: integral.name(),
             args,
             targets,
             broadcast: false,
@@ -122,7 +128,7 @@ impl<'a> Scope<'a> {
             .wrt
             .iter()
             .filter_map(|input| {
-                let key = Key::Input(input.binding);
+                let key = input.key;
                 let terms = contributions.remove(&key)?;
                 Some(
                     combine_contributions(emitter, input.reference, terms)
@@ -137,17 +143,11 @@ impl<'a> Scope<'a> {
         emitter: &mut Emitter,
         step: &Step<'_>,
         slot: usize,
-        (cotangent, masked): (NodeId, bool),
+        cotangent: NodeId,
         adjoints: &HashMap<Key, NodeId>,
     ) -> Result<NodeId, Error> {
-        let scale = |module: &mut Module, factor| {
-            let value = build_call(module, "mul", &[cotangent, factor]);
-            if masked {
-                tensor::zero_when_masked(module, cotangent, value, true)
-            } else {
-                value
-            }
-        };
+        let scale =
+            |module: &mut Module, factor| graph::call(module, BuiltinId::Mul, &[cotangent, factor]);
         let fixed = self.axes.len() * 2 + self.active_cuts.len();
         if slot < fixed {
             let factor = self.boundary(emitter, step.node, slot);
@@ -200,7 +200,7 @@ impl<'a> Scope<'a> {
                     .iter()
                     .map(|&index| tensor::int(&mut emitter.module, i64::from(index))),
             );
-            let component = build_call(&mut emitter.module, "get", &args);
+            let component = graph::call(&mut emitter.module, BuiltinId::Get, &args);
             self.integrate(emitter, primal, component)
         };
         // Quadrature emits a scalar. Project each component of the shared
@@ -215,7 +215,7 @@ impl<'a> Scope<'a> {
                 let terms = (1..=*n)
                     .map(|i| integrate(emitter, &[i]))
                     .collect::<Vec<_>>();
-                build_call(&mut emitter.module, "vector", &terms)
+                graph::call(&mut emitter.module, BuiltinId::Vector, &terms)
             }
             [Dim::Static(rows), Dim::Static(cols)] => {
                 let mut vectors = Vec::new();
@@ -223,10 +223,10 @@ impl<'a> Scope<'a> {
                     let terms = (1..=*cols)
                         .map(|j| integrate(emitter, &[i, j]))
                         .collect::<Vec<_>>();
-                    vectors.push(build_call(&mut emitter.module, "vector", &terms));
+                    vectors.push(graph::call(&mut emitter.module, BuiltinId::Vector, &terms));
                 }
-                let vectors = build_call(&mut emitter.module, "vector", &vectors);
-                build_call(&mut emitter.module, "rowstack", &[vectors])
+                let vectors = graph::call(&mut emitter.module, BuiltinId::Vector, &vectors);
+                graph::call(&mut emitter.module, BuiltinId::Rowstack, &[vectors])
             }
             _ => return None,
         };
@@ -245,7 +245,7 @@ impl<'a> Scope<'a> {
         for (slot, key) in step.targets[..bounds].iter().enumerate() {
             if let Some(&tangent) = key.and_then(|key| tangents.get(&key)) {
                 let factor = self.boundary(emitter, step.node, slot);
-                let term = build_call(&mut emitter.module, "mul", &[tangent, factor]);
+                let term = graph::call(&mut emitter.module, BuiltinId::Mul, &[tangent, factor]);
                 terms.push(term);
             }
         }
@@ -289,20 +289,24 @@ impl<'a> Scope<'a> {
             }
             let center = substitute(&mut emitter.module, derivative, &mut points);
             let center = emitter.primal(center);
-            let finite = build_call(&mut emitter.module, "isfinite", &[center]);
+            let finite = graph::call(&mut emitter.module, BuiltinId::Isfinite, &[center]);
             let zero = real(&mut emitter.module, 0.0);
-            let center = build_call(&mut emitter.module, "ifelse", &[finite, center, zero]);
-            let residual = build_call(&mut emitter.module, "sub", &[derivative, center]);
+            let center = graph::call(
+                &mut emitter.module,
+                BuiltinId::Ifelse,
+                &[finite, center, zero],
+            );
+            let residual = graph::call(&mut emitter.module, BuiltinId::Sub, &[derivative, center]);
             (residual, Some(center))
         } else {
             (derivative, None)
         };
-        let negative = build_call(&mut emitter.module, "neg", &[derivative]);
+        let negative = graph::call(&mut emitter.module, BuiltinId::Neg, &[derivative]);
         let positive = self.integral_part(emitter, primal, derivative);
         let negative = self.integral_part(emitter, primal, negative);
-        let signed = build_call(&mut emitter.module, "sub", &[positive, negative]);
+        let signed = graph::call(&mut emitter.module, BuiltinId::Sub, &[positive, negative]);
         match center {
-            Some(center) => build_call(&mut emitter.module, "add", &[signed, center]),
+            Some(center) => graph::call(&mut emitter.module, BuiltinId::Add, &[signed, center]),
             None => signed,
         }
     }
@@ -310,17 +314,17 @@ impl<'a> Scope<'a> {
     fn integral_part(&self, emitter: &mut Emitter, primal: NodeId, derivative: NodeId) -> NodeId {
         let module = &mut emitter.module;
         let zero = real(module, 0.0);
-        let part = build_call(module, "max", &[derivative, zero]);
+        let part = graph::call(module, BuiltinId::Max, &[derivative, zero]);
         if !self.logarithmic {
-            return integral(emitter, MASS_INTEGRAL, part, self.axes.iter());
+            return integral(emitter, BuiltinId::MassIntegral, part, self.axes.iter());
         }
         let (log_weight, log_mass) = self.normalization(emitter, primal);
         let module = &mut emitter.module;
-        let part = build_call(module, "log", &[part]);
-        let weighted = build_call(module, "add", &[log_weight, part]);
+        let part = graph::call(module, BuiltinId::Log, &[part]);
+        let weighted = graph::call(module, BuiltinId::Add, &[log_weight, part]);
         let neg_inf = real(module, f64::NEG_INFINITY);
-        let outside = build_call(module, "isinf", &[log_weight]);
-        let weighted = build_call(module, "ifelse", &[outside, neg_inf, weighted]);
+        let outside = graph::call(module, BuiltinId::Isinf, &[log_weight]);
+        let weighted = graph::call(module, BuiltinId::Ifelse, &[outside, neg_inf, weighted]);
         normalized_log_integral(emitter, log_mass, weighted, self.axes.iter())
     }
 
@@ -337,7 +341,7 @@ impl<'a> Scope<'a> {
             // weight recovers normalization even when the original log mass
             // rounded away a width or area factor.
             let weight = self.shifted_log_weight(&mut emitter.module, shift, terms);
-            let mass = integral(emitter, LOG_INTEGRAL, weight, self.axes.iter());
+            let mass = integral(emitter, BuiltinId::LogIntegral, weight, self.axes.iter());
             (weight, emitter.primal(mass))
         };
         emitter.integral_log_weights.insert(primal, normalization);
@@ -350,18 +354,18 @@ impl<'a> Scope<'a> {
         shift: NodeId,
         terms: Option<(NodeId, NodeId)>,
     ) -> NodeId {
-        let weight = build_call(module, "sub", &[self.body, shift]);
+        let weight = graph::call(module, BuiltinId::Sub, &[self.body, shift]);
         let Some((offset, varying)) = terms else {
             return weight;
         };
         // Subtract the shift from the independent addend first so a large
         // common offset does not round away the variation along an edge.
-        let offset = build_call(module, "sub", &[offset, shift]);
-        let stable = build_call(module, "add", &[offset, varying]);
-        let raw_finite = build_call(module, "isfinite", &[self.body]);
-        let stable_finite = build_call(module, "isfinite", &[stable]);
-        let safe = build_call(module, "land", &[raw_finite, stable_finite]);
-        build_call(module, "ifelse", &[safe, stable, weight])
+        let offset = graph::call(module, BuiltinId::Sub, &[offset, shift]);
+        let stable = graph::call(module, BuiltinId::Add, &[offset, varying]);
+        let raw_finite = graph::call(module, BuiltinId::Isfinite, &[self.body]);
+        let stable_finite = graph::call(module, BuiltinId::Isfinite, &[stable]);
+        let safe = graph::call(module, BuiltinId::Land, &[raw_finite, stable_finite]);
+        graph::call(module, BuiltinId::Ifelse, &[safe, stable, weight])
     }
 
     fn log_weight_terms(&self) -> Option<(NodeId, NodeId)> {
@@ -370,7 +374,7 @@ impl<'a> Scope<'a> {
         let Key::Node(body) = query.key(module, self.body).ok()? else {
             return None;
         };
-        let [a, b] = *expect_builtin_call(module, body, "add")?.args else {
+        let [a, b] = *graph::expect_call(module, body, BuiltinId::Add)?.args else {
             return None;
         };
         let points = self.axes.iter().map(|axis| axis[0]).collect::<HashSet<_>>();
@@ -398,24 +402,32 @@ impl<'a> Scope<'a> {
             if coordinate != point {
                 continue;
             }
-            let lower_op = if sign == 0 { "le" } else { "lt" };
-            let upper_op = if sign == 0 { "lt" } else { "le" };
-            let above = build_call(&mut emitter.module, lower_op, &[lo, bound]);
-            let below = build_call(&mut emitter.module, upper_op, &[bound, hi]);
+            let lower_op = if sign == 0 {
+                BuiltinId::Le
+            } else {
+                BuiltinId::Lt
+            };
+            let upper_op = if sign == 0 {
+                BuiltinId::Lt
+            } else {
+                BuiltinId::Le
+            };
+            let above = graph::call(&mut emitter.module, lower_op, &[lo, bound]);
+            let below = graph::call(&mut emitter.module, upper_op, &[bound, hi]);
             values.insert(
                 predicate,
-                build_call(&mut emitter.module, "land", &[above, below]),
+                graph::call(&mut emitter.module, BuiltinId::Land, &[above, below]),
             );
         }
         for cut in &self.breakpoints.cuts {
             for &(predicate, true_on_left) in &cut.comparisons {
                 let op = match (true_on_left, sign == 1) {
-                    (true, true) => "le",
-                    (true, false) => "lt",
-                    (false, true) => "gt",
-                    (false, false) => "ge",
+                    (true, true) => BuiltinId::Le,
+                    (true, false) => BuiltinId::Lt,
+                    (false, true) => BuiltinId::Gt,
+                    (false, false) => BuiltinId::Ge,
                 };
-                let tied = build_call(&mut emitter.module, op, &[bound, cut.value]);
+                let tied = graph::call(&mut emitter.module, op, &[bound, cut.value]);
                 values.insert(predicate, tied);
             }
         }
@@ -428,11 +440,16 @@ impl<'a> Scope<'a> {
         let value = match (self.axes.len(), self.logarithmic) {
             (1, false) => body,
             (1, true) => log_ratio(emitter, log_mass, body),
-            (_, false) => integral(emitter, MASS_INTEGRAL, body, [&self.axes[1 - axis]]),
+            (_, false) => integral(
+                emitter,
+                BuiltinId::MassIntegral,
+                body,
+                [&self.axes[1 - axis]],
+            ),
             (_, true) => normalized_log_integral(emitter, log_mass, body, [&self.axes[1 - axis]]),
         };
         if sign == 0 {
-            build_call(&mut emitter.module, "neg", &[value])
+            graph::call(&mut emitter.module, BuiltinId::Neg, &[value])
         } else {
             value
         }
@@ -462,7 +479,7 @@ impl<'a> Scope<'a> {
                     } else {
                         [other, cut.value]
                     };
-                    build_call(&mut emitter.module, "lt", &limits)
+                    graph::call(&mut emitter.module, BuiltinId::Lt, &limits)
                 };
                 values.insert(predicate, test);
             }
@@ -476,34 +493,34 @@ impl<'a> Scope<'a> {
         let left = side(true);
         let right = side(false);
         let module = &mut emitter.module;
-        let delta = build_call(module, "sub", &[left, right]);
-        let inside = build_call(module, "lt", &[lo, cut.value]);
+        let delta = graph::call(module, BuiltinId::Sub, &[left, right]);
+        let inside = graph::call(module, BuiltinId::Lt, &[lo, cut.value]);
         let zero = real(module, 0.0);
-        let delta = build_call(module, "ifelse", &[inside, delta, zero]);
-        let inside = build_call(module, "lt", &[cut.value, hi]);
-        build_call(module, "ifelse", &[inside, delta, zero])
+        let delta = graph::call(module, BuiltinId::Ifelse, &[inside, delta, zero]);
+        let inside = graph::call(module, BuiltinId::Lt, &[cut.value, hi]);
+        graph::call(module, BuiltinId::Ifelse, &[inside, delta, zero])
     }
 }
 
 fn interior_point(module: &mut Module, lo: NodeId, hi: NodeId) -> NodeId {
-    let lo_finite = build_call(module, "isfinite", &[lo]);
-    let hi_finite = build_call(module, "isfinite", &[hi]);
+    let lo_finite = graph::call(module, BuiltinId::Isfinite, &[lo]);
+    let hi_finite = graph::call(module, BuiltinId::Isfinite, &[hi]);
     let half = real(module, 0.5);
-    let lo_half = build_call(module, "mul", &[lo, half]);
-    let hi_half = build_call(module, "mul", &[hi, half]);
-    let middle = build_call(module, "add", &[lo_half, hi_half]);
+    let lo_half = graph::call(module, BuiltinId::Mul, &[lo, half]);
+    let hi_half = graph::call(module, BuiltinId::Mul, &[hi, half]);
+    let middle = graph::call(module, BuiltinId::Add, &[lo_half, hi_half]);
     let one = real(module, 1.0);
-    let above = build_call(module, "add", &[lo, one]);
-    let below = build_call(module, "sub", &[hi, one]);
+    let above = graph::call(module, BuiltinId::Add, &[lo, one]);
+    let below = graph::call(module, BuiltinId::Sub, &[hi, one]);
     let zero = real(module, 0.0);
-    let from_lo = build_call(module, "ifelse", &[hi_finite, middle, above]);
-    let from_hi = build_call(module, "ifelse", &[hi_finite, below, zero]);
-    build_call(module, "ifelse", &[lo_finite, from_lo, from_hi])
+    let from_lo = graph::call(module, BuiltinId::Ifelse, &[hi_finite, middle, above]);
+    let from_hi = graph::call(module, BuiltinId::Ifelse, &[hi_finite, below, zero]);
+    graph::call(module, BuiltinId::Ifelse, &[lo_finite, from_lo, from_hi])
 }
 
 fn integral<'a>(
     emitter: &mut Emitter,
-    op: &str,
+    op: BuiltinId,
     body: NodeId,
     axes: impl IntoIterator<Item = &'a [NodeId; 3]>,
 ) -> NodeId {
@@ -515,12 +532,12 @@ fn integral<'a>(
         // Give this binder distinct IDs so quadrature rebinding keeps it fixed.
         let token = module.node_count() as i64;
         let token = tensor::int(module, token);
-        let point = build_call(module, INTEGRATION_POINT, &[token]);
+        let point = graph::call(module, BuiltinId::IntegrationPoint, &[token]);
         coordinates.insert(coordinate, point);
         args.extend([point, lo, hi]);
     }
     args[0] = substitute(module, body, &mut coordinates);
-    let integral = build_call(module, op, &args);
+    let integral = graph::call(module, op, &args);
     // Primal conformance permits inner integrals only through closed
     // bindings. Keep derivative integrals at the same lexical boundary.
     if emitter.inline {
@@ -538,14 +555,14 @@ fn normalized_log_integral<'a>(
 ) -> NodeId {
     // Apply the normalization before quadrature. Otherwise a small primal
     // mass magnifies the numerator's absolute quadrature error.
-    let body = build_call(&mut emitter.module, "sub", &[body, log_mass]);
-    let value = integral(emitter, LOG_INTEGRAL, body, axes);
-    build_call(&mut emitter.module, "exp", &[value])
+    let body = graph::call(&mut emitter.module, BuiltinId::Sub, &[body, log_mass]);
+    let value = integral(emitter, BuiltinId::LogIntegral, body, axes);
+    graph::call(&mut emitter.module, BuiltinId::Exp, &[value])
 }
 
 fn log_ratio(emitter: &mut Emitter, log_mass: NodeId, numerator: NodeId) -> NodeId {
-    let ratio = build_call(&mut emitter.module, "sub", &[numerator, log_mass]);
-    build_call(&mut emitter.module, "exp", &[ratio])
+    let ratio = graph::call(&mut emitter.module, BuiltinId::Sub, &[numerator, log_mass]);
+    graph::call(&mut emitter.module, BuiltinId::Exp, &[ratio])
 }
 
 fn substitute(module: &mut Module, id: NodeId, values: &mut HashMap<NodeId, NodeId>) -> NodeId {
@@ -569,7 +586,7 @@ fn substitute(module: &mut Module, id: NodeId, values: &mut HashMap<NodeId, Node
 
 fn find_cuts(
     module: &Module,
-    query: &Query<'_>,
+    query: &Boundary,
     body: NodeId,
     axes: &[[NodeId; 3]],
 ) -> Result<Breakpoints, Error> {
@@ -584,56 +601,56 @@ fn find_cuts(
         }
         let children = module.node(node).children();
         if let Node::Call(call) = module.node(node)
-            && let CallHead::Builtin(head) = call.head
+            && let CallHead::Builtin(op) = call.head
             && let [lhs, rhs] = call.args.as_ref()
+            && matches!(
+                op,
+                BuiltinId::Lt | BuiltinId::Le | BuiltinId::Gt | BuiltinId::Ge | BuiltinId::In
+            )
         {
-            let op = module.resolve(head);
-            if matches!(op, "lt" | "le" | "gt" | "ge" | "in") {
-                let lhs_is_point = coordinates.contains(lhs);
-                let rhs_is_point = coordinates.contains(rhs);
-                let (point, active) =
-                    integrand_dependencies(module, query, &coordinates, &children)?;
-                if op == "in"
-                    && lhs_is_point
-                    && let Key::Node(set) = query.key(module, *rhs)?
-                    && let Some(interval) = expect_builtin_call(module, set, "interval")
-                    && let &[lo, hi] = interval.args.as_ref()
-                    && !integrand_dependencies(module, query, &coordinates, &[lo, hi])?.0
-                    && let Some(&[_, bound_lo, bound_hi]) = axes.iter().find(|axis| axis[0] == *lhs)
-                {
-                    let identical = query.key(module, lo)? == query.key(module, bound_lo)?
-                        && query.key(module, hi)? == query.key(module, bound_hi)?;
-                    if identical || axes.len() == 1 {
-                        breakpoints.intervals.push((node, *lhs, [lo, hi]));
-                        if !identical {
-                            for (value, other, lower) in [(lo, hi, true), (hi, lo, false)] {
-                                let cut =
-                                    get_cut(module, query, &mut indices, &mut breakpoints, value)?;
-                                cut.intervals.push((node, other, lower));
-                            }
+            let lhs_is_point = coordinates.contains(lhs);
+            let rhs_is_point = coordinates.contains(rhs);
+            let (point, active) = integrand_dependencies(module, query, &coordinates, &children)?;
+            if op == BuiltinId::In
+                && lhs_is_point
+                && let Key::Node(set) = query.key(module, *rhs)?
+                && let Some(interval) = graph::expect_call(module, set, BuiltinId::Interval)
+                && let &[lo, hi] = interval.args.as_ref()
+                && !integrand_dependencies(module, query, &coordinates, &[lo, hi])?.0
+                && let Some(&[_, bound_lo, bound_hi]) = axes.iter().find(|axis| axis[0] == *lhs)
+            {
+                let identical = query.key(module, lo)? == query.key(module, bound_lo)?
+                    && query.key(module, hi)? == query.key(module, bound_hi)?;
+                if identical || axes.len() == 1 {
+                    breakpoints.intervals.push((node, *lhs, [lo, hi]));
+                    if !identical {
+                        for (value, other, lower) in [(lo, hi, true), (hi, lo, false)] {
+                            let cut =
+                                get_cut(module, query, &mut indices, &mut breakpoints, value)?;
+                            cut.intervals.push((node, other, lower));
                         }
-                        pending.extend(children);
-                        continue;
                     }
+                    pending.extend(children);
+                    continue;
                 }
-                if point && axes.len() == 1 && op != "in" && lhs_is_point != rhs_is_point {
-                    let value = if lhs_is_point { *rhs } else { *lhs };
-                    let (depends_on_point, _) =
-                        integrand_dependencies(module, query, &coordinates, &[value])?;
-                    if !depends_on_point {
-                        let true_on_left = matches!(op, "lt" | "le") == lhs_is_point;
-                        let cut = get_cut(module, query, &mut indices, &mut breakpoints, value)?;
-                        cut.comparisons.push((node, true_on_left));
-                        pending.extend(children);
-                        continue;
-                    }
+            }
+            if point && axes.len() == 1 && op != BuiltinId::In && lhs_is_point != rhs_is_point {
+                let value = if lhs_is_point { *rhs } else { *lhs };
+                let (depends_on_point, _) =
+                    integrand_dependencies(module, query, &coordinates, &[value])?;
+                if !depends_on_point {
+                    let true_on_left = matches!(op, BuiltinId::Lt | BuiltinId::Le) == lhs_is_point;
+                    let cut = get_cut(module, query, &mut indices, &mut breakpoints, value)?;
+                    cut.comparisons.push((node, true_on_left));
+                    pending.extend(children);
+                    continue;
                 }
-                if point && active {
-                    return Err(Error::new(
-                        Some(node),
-                        "a moving cutoff needs a direct scalar coordinate comparison",
-                    ));
-                }
+            }
+            if point && active {
+                return Err(Error::new(
+                    Some(node),
+                    "a moving cutoff needs a direct scalar coordinate comparison",
+                ));
             }
         }
         pending.extend(children);
@@ -643,7 +660,7 @@ fn find_cuts(
 
 fn get_cut<'a>(
     module: &Module,
-    query: &Query<'_>,
+    query: &Boundary,
     indices: &mut HashMap<Key, usize>,
     breakpoints: &'a mut Breakpoints,
     value: NodeId,
@@ -663,7 +680,7 @@ fn get_cut<'a>(
 
 fn integrand_dependencies(
     module: &Module,
-    query: &Query<'_>,
+    query: &Boundary,
     coordinates: &HashSet<NodeId>,
     terms: &[NodeId],
 ) -> Result<(bool, bool), Error> {
@@ -676,8 +693,8 @@ fn integrand_dependencies(
             continue;
         }
         match query.key(module, term)? {
-            Key::Input(binding) => {
-                active |= query.wrt.iter().any(|input| input.binding == binding);
+            key @ (Key::Input(_) | Key::Local(_)) => {
+                active |= query.wrt.iter().any(|input| input.key == key);
             }
             Key::Node(node) => {
                 point |= coordinates.contains(&node);

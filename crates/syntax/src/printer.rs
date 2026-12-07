@@ -23,7 +23,7 @@ use std::rc::Rc;
 
 use flatppl_core::{
     Axis, BindingId, Call, CallHead, Doc, Inputs, Markup, Module, NamedArg, Node, NodeId, Ref,
-    RefNs, Scalar, Span, Symbol, Variance,
+    RefNs, Scalar, Span, Spelled, Symbol, Variance,
 };
 
 use crate::parser::is_placeholder;
@@ -290,12 +290,29 @@ impl<'m> Printer<'m> {
 
     /// A built-in name, spelled so it re-resolves to the built-in:
     /// `base.{name}` when a module binding shadows it, bare otherwise.
-    fn builtin_name(&self, sym: Symbol) -> String {
-        let name = self.module.resolve(sym);
-        if self.bound.contains(&sym) {
+    fn builtin_name(&self, name: impl Spelled) -> String {
+        self.builtin_name_str(self.module.resolve(name))
+    }
+
+    fn builtin_name_str(&self, name: &str) -> String {
+        if self
+            .module
+            .symbol(name)
+            .is_some_and(|sym| self.bound.contains(&sym))
+        {
             format!("base.{name}")
         } else {
             name.to_string()
+        }
+    }
+
+    /// The spelling of a bare call head, as [`Self::builtin_name`] writes it.
+    fn head_name(&self, head: CallHead) -> String {
+        match head {
+            CallHead::Builtin(id) => self.builtin_name(id),
+            CallHead::Member(member) => self.builtin_name_str(member.member()),
+            CallHead::Unresolved(sym) => self.builtin_name(sym),
+            CallHead::User(_) => unreachable!("a user call has no bare head"),
         }
     }
 
@@ -549,8 +566,7 @@ impl<'m> Printer<'m> {
             return (self.reified_parts(expr, call), POSTFIX);
         }
 
-        if let CallHead::Builtin(op) = call.head {
-            let name = self.module.resolve(op);
+        if let Some(name) = call.head.bare_name(self.module) {
             if expr.syntax == Syntax::Full {
                 if call.named.is_empty()
                     && call.args.len() == 2
@@ -602,7 +618,7 @@ impl<'m> Printer<'m> {
                 parts.push(PrintPiece::text(close));
                 return (parts, ATOM);
             }
-            let mut parts = vec![PrintPiece::text(format!("{}(", self.builtin_name(op)))];
+            let mut parts = vec![PrintPiece::text(format!("{}(", self.head_name(call.head)))];
             self.argument_parts(&mut parts, expr, &call.args, &call.named);
             parts.push(PrintPiece::text(")"));
             return (parts, POSTFIX);
@@ -776,11 +792,15 @@ impl<'m> Printer<'m> {
             lambda: Rc::from([]),
         };
         let mut parts = match call.head {
-            CallHead::Builtin(op) => vec![PrintPiece::text(self.builtin_name(op))],
             CallHead::User(callee) => vec![PrintPiece::child(&body, callee, EXPR)],
+            head => vec![PrintPiece::text(self.head_name(head))],
         };
         parts.push(PrintPiece::text("("));
         parts.push(PrintPiece::Flat(body));
+        for &arg in call.args.iter().skip(1) {
+            parts.push(PrintPiece::text(", "));
+            parts.push(PrintPiece::child(expr, arg, EXPR));
+        }
         if let Some(Inputs::Spec(entries)) = &call.inputs {
             for (name, r) in entries.iter() {
                 parts.push(PrintPiece::text(format!(
@@ -894,25 +914,27 @@ impl<'m> Printer<'m> {
             return None;
         }
         let (mut parts, close, args) = match call.head {
-            CallHead::Builtin(op) => match self.module.resolve(op) {
-                "vector" if call.named.is_empty() => {
-                    (vec![PrintPiece::text("[")], "]", &call.args[..])
+            head @ (CallHead::Builtin(_) | CallHead::Member(_) | CallHead::Unresolved(_)) => {
+                match head.bare_name(self.module).unwrap_or_default() {
+                    "vector" if call.named.is_empty() => {
+                        (vec![PrintPiece::text("[")], "]", &call.args[..])
+                    }
+                    "tuple" if call.named.is_empty() && call.args.len() >= 2 => {
+                        (vec![PrintPiece::text("(")], ")", &call.args[..])
+                    }
+                    "broadcast" if call.args.len() >= 2 => {
+                        let mut head = self.dot_parts(expr, call.args[0]);
+                        head.push(PrintPiece::text(".("));
+                        (head, ")", &call.args[1..])
+                    }
+                    "get" => return None,
+                    _ => (
+                        vec![PrintPiece::text(format!("{}(", self.head_name(head)))],
+                        ")",
+                        &call.args[..],
+                    ),
                 }
-                "tuple" if call.named.is_empty() && call.args.len() >= 2 => {
-                    (vec![PrintPiece::text("(")], ")", &call.args[..])
-                }
-                "broadcast" if call.args.len() >= 2 => {
-                    let mut head = self.dot_parts(expr, call.args[0]);
-                    head.push(PrintPiece::text(".("));
-                    (head, ")", &call.args[1..])
-                }
-                "get" => return None,
-                _ => (
-                    vec![PrintPiece::text(format!("{}(", self.builtin_name(op)))],
-                    ")",
-                    &call.args[..],
-                ),
-            },
+            }
             CallHead::User(callee) => (
                 vec![
                     PrintPiece::child(expr, callee, POSTFIX),

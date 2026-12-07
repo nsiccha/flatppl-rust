@@ -1,42 +1,24 @@
 //! Expose the data flow of pure scalar broadcast callbacks to the AD graph.
 
+use flatppl_core::graph;
 use std::collections::{HashMap, HashSet};
 
 use flatppl_core::calling::{bind_call_args, reified_inputs};
-use flatppl_core::graph::{
-    build_call, expect_builtin_call, rebuild_with_children, resolve_ref, resolve_ref_one,
-};
+use flatppl_core::graph::{rebuild_with_children, resolve_ref, resolve_ref_one};
 use flatppl_core::{
-    Binding, BindingId, Call, CallHead, DEFAULT_MAX_DEPTH, Dim, Idx, Inputs, Module, NamedArg,
-    NamedKind, Node, NodeId, Ref, RefNs, Scalar, ScalarType, Symbol, Type,
+    Binding, BindingId, Call, CallHead, DEFAULT_MAX_DEPTH, Dim, Idx, Inputs, MemberId, Module,
+    NamedArg, NamedKind, Node, NodeId, Ref, RefNs, Scalar, ScalarType, Symbol, Type,
 };
+use flatppl_core::{BuiltinId, ConstRef, DistId};
 
 use crate::{Query, affine_scan, metric, probability_scan, recurrence, tensor};
 
 pub(super) fn legalize(
     module: &Module,
-    query: &Query<'_>,
+    query: &Query,
 ) -> Option<(Module, HashMap<NodeId, NodeId>)> {
     // Avoid cloning the arena when no supported expansion occurs.
-    if !(0..module.node_count()).any(|index| {
-        let id = NodeId::from_usize(index);
-        if ["metricsum", "reduce", "scan"]
-            .iter()
-            .any(|name| expect_builtin_call(module, id, name).is_some())
-        {
-            return true;
-        }
-        if normal_row_operands(module, id).is_some() || retained_spline(module, id).is_some() {
-            return true;
-        }
-        expect_builtin_call(module, id, "broadcast")
-            .and_then(|call| call.args.first())
-            .is_some_and(|&head| {
-                let head = resolve_ref(module, head).0;
-                expect_builtin_call(module, head, "functionof").is_some()
-                    || matches!(module.node(head), Node::Const(op) if cumulative(module.resolve(*op)))
-            })
-    }) {
+    if !has_expansions(module) {
         return None;
     }
     let mut module = module.clone();
@@ -45,13 +27,61 @@ pub(super) fn legalize(
         visited: HashSet::new(),
         rewritten: HashMap::new(),
         splines: HashMap::new(),
-        inputs: &query.inputs,
-        changed: false,
+        inputs: &query.boundary.inputs,
+        originals: Vec::new(),
     };
     walker.binding(query.output, 0);
-    let changed = walker.changed || !walker.splines.is_empty();
+    let changed = !walker.originals.is_empty() || !walker.splines.is_empty();
     let splines = walker.splines;
     changed.then_some((module, splines))
+}
+
+pub(super) fn has_expansions(module: &Module) -> bool {
+    (0..module.node_count()).any(|index| {
+        let id = NodeId::from_usize(index);
+        if [BuiltinId::Metricsum, BuiltinId::Reduce, BuiltinId::Scan]
+            .iter()
+            .any(|&name| graph::expect_call(module, id, name).is_some())
+        {
+            return true;
+        }
+        if normal_row_operands(module, id).is_some() || retained_spline(module, id).is_some() {
+            return true;
+        }
+        graph::expect_call(module, id, BuiltinId::Broadcast)
+            .and_then(|call| call.args.first())
+            .is_some_and(|&head| {
+                let head = resolve_ref(module, head).0;
+                graph::expect_call(module, head, BuiltinId::Functionof).is_some()
+                    || matches!(module.const_ref(head), Some(ConstRef::Builtin(op)) if cumulative(op))
+            })
+    })
+}
+
+/// Expose callback bodies for a graph product. Active boundaries can differ between
+/// requests; keep each binding's original value for the next traversal.
+pub(super) fn expand_graph(
+    module: &mut Module,
+    root: NodeId,
+    inputs: &HashSet<BindingId>,
+) -> HashMap<NodeId, NodeId> {
+    let mut walker = Walker {
+        module,
+        inputs,
+        visited: HashSet::new(),
+        rewritten: HashMap::new(),
+        splines: HashMap::new(),
+        originals: Vec::new(),
+    };
+    walker.expression(root, 0);
+    for (binding, original) in walker.originals {
+        walker.module.set_binding_rhs(binding, original);
+    }
+    walker
+        .rewritten
+        .retain(|original, expanded| original != expanded);
+    walker.rewritten.extend(walker.splines);
+    walker.rewritten
 }
 
 struct Walker<'a> {
@@ -60,7 +90,7 @@ struct Walker<'a> {
     rewritten: HashMap<NodeId, NodeId>,
     splines: HashMap<NodeId, NodeId>,
     inputs: &'a HashSet<BindingId>,
-    changed: bool,
+    originals: Vec<(BindingId, NodeId)>,
 }
 
 impl Walker<'_> {
@@ -70,7 +100,7 @@ impl Walker<'_> {
             let replacement = self.expression(root, depth);
             if replacement != root {
                 self.module.set_binding_rhs(binding, replacement);
-                self.changed = true;
+                self.originals.push((binding, root));
             }
         }
     }
@@ -137,8 +167,12 @@ fn retained_spline(module: &Module, node: NodeId) -> Option<(String, Vec<NodeId>
     if call.inputs.is_some() || !call.named.is_empty() {
         return None;
     }
-    let (module, member) = flatppl_determinizer::standard_function(module, callee)?;
-    (module == "splines" && !member.starts_with("thinplate_")).then(|| (member, call.args.to_vec()))
+    use flatppl_core::member::members::Splines;
+    let MemberId::Splines(member) = flatppl_core::graph::callee_member(module, callee)? else {
+        return None;
+    };
+    (!matches!(member, Splines::ThinplateBasis | Splines::ThinplatePenalty))
+        .then(|| (member.name().to_string(), call.args.to_vec()))
 }
 
 fn expand_spline(module: &mut Module, node: NodeId) -> Option<NodeId> {
@@ -146,7 +180,7 @@ fn expand_spline(module: &mut Module, node: NodeId) -> Option<NodeId> {
     let expected = module.type_of(node)?.clone();
     let (result, _) = flatppl_determinizer::expand_spline(module, &args, &member)?;
     let result = if member == "bspline_penalty" {
-        build_call(module, "rowstack", &[result])
+        graph::call(module, BuiltinId::Rowstack, &[result])
     } else {
         result
     };
@@ -154,14 +188,14 @@ fn expand_spline(module: &mut Module, node: NodeId) -> Option<NodeId> {
 }
 
 fn normal_row_operands(module: &Module, node: NodeId) -> Option<(NodeId, NodeId, NodeId)> {
-    let call = expect_builtin_call(module, node, "broadcast")?;
+    let call = graph::expect_call(module, node, BuiltinId::Broadcast)?;
     let [head, tag, parameters, observation] = *call.args else {
         return None;
     };
-    let named = |id, name| matches!(module.node(id), Node::Const(s) if module.resolve(*s) == name);
+    let named = |id, op: BuiltinId| module.const_ref(id) == Some(ConstRef::Builtin(op));
     if !call.named.is_empty()
-        || !named(head, "builtin_logdensityof")
-        || !named(tag, "Normal")
+        || !named(head, BuiltinId::BuiltinLogdensityof)
+        || !named(tag, BuiltinId::Dist(DistId::Normal))
         || tensor::nested_vector(module, observation).is_none()
     {
         return None;
@@ -185,11 +219,11 @@ fn lift_normal_rows(
         return None;
     }
     let parameters = resolve_unpromoted(module, inputs, parameters)?;
-    let record = expect_builtin_call(module, parameters, "broadcast")?;
+    let record = graph::expect_call(module, parameters, BuiltinId::Broadcast)?;
     let [head] = *record.args else {
         return None;
     };
-    if !matches!(module.node(head), Node::Const(s) if module.resolve(*s) == "record") {
+    if module.const_ref(head) != Some(ConstRef::Builtin(BuiltinId::Record)) {
         return None;
     }
     let fields: Vec<_> = record
@@ -229,7 +263,9 @@ fn lift_normal_rows(
         .collect::<Option<_>>()?;
     let mut scores = scores.into_iter();
     let first = scores.next()?;
-    let row = scores.try_fold(first, |a, b| scope.pointwise_call("add", vec![a, b]))?;
+    let row = scores.try_fold(first, |a, b| {
+        scope.pointwise_call(BuiltinId::Add, vec![a, b])
+    })?;
     let row = expand(scope.module, row, shape, elem)?;
     annotate_equivalent(scope.module, row.value, &expected)
 }
@@ -245,10 +281,10 @@ pub(super) fn lift_broadcast(
     if packed_vectors(module, node).is_some() || packed_rows(module, node).is_some() {
         return None;
     }
-    let call = expect_builtin_call(module, node, "broadcast")?.clone();
+    let call = graph::expect_call(module, node, BuiltinId::Broadcast)?.clone();
     let (&head, positional) = call.args.split_first()?;
     let head = resolve_unpromoted(module, inputs, head)?;
-    let function = expect_builtin_call(module, head, "functionof")?;
+    let function = graph::expect_call(module, head, BuiltinId::Functionof)?;
     let [body] = *function.args else { return None };
     let boundary = function.inputs.as_ref()?;
     let entries = reified_inputs(module, head, boundary)?.to_vec();
@@ -449,7 +485,7 @@ impl Scope<'_> {
         // The determinizer wraps scalar likelihood parameters in [parameter]
         // for iid scoring. Such a lane has the same cell at every frame index.
         if let Some(root) = resolve_unpromoted(self.module, self.inputs, value)
-            && let Some(vector) = expect_builtin_call(self.module, root, "vector")
+            && let Some(vector) = graph::expect_call(self.module, root, BuiltinId::Vector)
             && vector.named.is_empty()
             && let [cell] = *vector.args
             && self.module.type_of(cell).is_some_and(scalar)
@@ -502,7 +538,7 @@ impl Scope<'_> {
         width: u32,
     ) -> Option<Vec<Cell>> {
         if let Some(root) = resolve_unpromoted(self.module, self.inputs, value)
-            && let Some(call) = expect_builtin_call(self.module, root, "addaxes")
+            && let Some(call) = graph::expect_call(self.module, root, BuiltinId::Addaxes)
             && let [operand, leading, trailing] = *call.args
             && let Some(Type::Array {
                 shape: input_shape, ..
@@ -512,7 +548,11 @@ impl Scope<'_> {
             let input_shape = input_shape.to_vec();
             let mut cells = self.nested_components(operand, &input_shape, layout, width)?;
             for cell in &mut cells {
-                cell.value = build_call(self.module, "addaxes", &[cell.value, leading, trailing]);
+                cell.value = graph::call(
+                    self.module,
+                    BuiltinId::Addaxes,
+                    &[cell.value, leading, trailing],
+                );
                 cell.shape = shape.to_vec();
             }
             return Some(cells);
@@ -524,10 +564,12 @@ impl Scope<'_> {
             return Some(event_components(m, whole, layout, width));
         }
         let source = match (layout, shape) {
-            (EventLayout::Vector, [Dim::Static(_)]) => build_call(m, "rowstack", &[value]),
+            (EventLayout::Vector, [Dim::Static(_)]) => {
+                graph::call(m, BuiltinId::Rowstack, &[value])
+            }
             (EventLayout::Row, [Dim::Static(rows), Dim::Static(1)]) => {
                 let root = resolve_unpromoted(m, self.inputs, value)?;
-                let split = expect_builtin_call(m, root, "splitblocks")?;
+                let split = graph::expect_call(m, root, BuiltinId::Splitblocks)?;
                 let [source, _] = *split.args else {
                     return None;
                 };
@@ -549,9 +591,9 @@ impl Scope<'_> {
             (1..=width)
                 .map(|index| {
                     let index = tensor::int(m, i64::from(index));
-                    let column = build_call(m, "get", &[source, all, index]);
+                    let column = graph::call(m, BuiltinId::Get, &[source, all, index]);
                     let value = if layout == EventLayout::Row {
-                        build_call(m, "addaxes", &[column, zero, one])
+                        graph::call(m, BuiltinId::Addaxes, &[column, zero, one])
                     } else {
                         column
                     };
@@ -593,7 +635,8 @@ impl Scope<'_> {
                 self.check_nested_scope(node, depth + 1)?;
                 false
             }
-            Node::Call(call) if matches!(call.head, CallHead::Builtin(op) if self.module.resolve(op) == "builtin_sample") =>
+            Node::Call(call)
+                if matches!(call.head, CallHead::Builtin(BuiltinId::BuiltinSample)) =>
             {
                 return None;
             }
@@ -611,7 +654,7 @@ impl Scope<'_> {
     }
 
     fn check_nested_scope(&mut self, node: NodeId, depth: usize) -> Option<()> {
-        let callable = expect_builtin_call(self.module, node, "functionof")?;
+        let callable = graph::expect_call(self.module, node, BuiltinId::Functionof)?;
         let Some(Inputs::Spec(entries)) = callable.inputs.as_ref() else {
             return None;
         };
@@ -641,7 +684,7 @@ impl Scope<'_> {
                 }
                 Node::Call(call)
                     if call.inputs.is_some()
-                        || matches!(call.head, CallHead::Builtin(op) if self.module.resolve(op) == "builtin_sample") =>
+                        || matches!(call.head, CallHead::Builtin(BuiltinId::BuiltinSample)) =>
                 {
                     return None;
                 }
@@ -711,52 +754,51 @@ impl Scope<'_> {
         let CallHead::Builtin(op) = call.head else {
             return None;
         };
-        let name = self.module.resolve(op).to_owned();
-        if name == "builtin_logdensityof" && call.named.is_empty() {
+        if op == BuiltinId::BuiltinLogdensityof && call.named.is_empty() {
             return self.density(&call.args);
         }
         if !call.named.is_empty() {
             return None;
         }
-        match name.as_str() {
-            "get" | "get0" => {
-                return self.projection(&call.args, i64::from(name == "get"));
+        match op {
+            BuiltinId::Get | BuiltinId::Get0 => {
+                return self.projection(&call.args, i64::from(op == BuiltinId::Get));
             }
-            "in" => return self.membership(&call.args),
-            "logsumexp" => return self.logsumexp(&call.args),
-            "sum" => return self.sum(&call.args),
-            "l2norm" => return self.euclidean_norm(&call.args),
-            "mul"
+            BuiltinId::In => return self.membership(&call.args),
+            BuiltinId::Logsumexp => return self.logsumexp(&call.args),
+            BuiltinId::Sum => return self.sum(&call.args),
+            BuiltinId::L2norm => return self.euclidean_norm(&call.args),
+            BuiltinId::Mul
                 if matches!(call.args.as_ref(), [left, _]
-                if expect_builtin_call(self.module, self.resolve_structure(*left), "transpose").is_some()) =>
+                if graph::expect_call(self.module, self.resolve_structure(*left), BuiltinId::Transpose).is_some()) =>
             {
                 return self.inner_product(&call.args);
             }
-            "polynomial" => return self.polynomial(&call.args),
-            "builtin_touniform"
-            | "%log_cdf_difference"
-            | flatppl_core::LOG_INTEGRAL
-            | flatppl_core::MASS_INTEGRAL => {
+            BuiltinId::Polynomial => return self.polynomial(&call.args),
+            BuiltinId::BuiltinTouniform
+            | BuiltinId::LogCdfDifference
+            | BuiltinId::LogIntegral
+            | BuiltinId::MassIntegral => {
                 return self.invariant_cell(node);
             }
-            "broadcast" => {
+            BuiltinId::Broadcast => {
                 let (&op, args) = call.args.split_first()?;
-                let Node::Const(op) = self.module.node(self.resolve_structure(op)) else {
+                let Some(ConstRef::Builtin(op)) = self.module.const_ref(self.resolve_structure(op))
+                else {
                     return None;
                 };
-                let name = self.module.resolve(*op).to_owned();
-                if !pointwise(&name) {
+                if !pointwise(op) {
                     return None;
                 }
                 let args = args
                     .iter()
                     .map(|&arg| self.expression(arg))
                     .collect::<Option<_>>()?;
-                return self.pointwise_call(&name, args);
+                return self.pointwise_call(op, args);
             }
             _ => {}
         }
-        if !pointwise(&name) {
+        if !pointwise(op) {
             return None;
         }
         let cells: Vec<_> = call
@@ -764,7 +806,7 @@ impl Scope<'_> {
             .iter()
             .map(|&arg| self.expression(arg))
             .collect::<Option<_>>()?;
-        self.pointwise_call(&name, cells)
+        self.pointwise_call(op, cells)
     }
 
     fn polynomial(&mut self, args: &[NodeId]) -> Option<Cell> {
@@ -777,8 +819,8 @@ impl Scope<'_> {
         rest.iter()
             .rev()
             .try_fold(last.clone(), |acc, coefficient| {
-                let scaled = self.pointwise_call("mul", vec![acc, point.clone()])?;
-                self.pointwise_call("add", vec![scaled, coefficient.clone()])
+                let scaled = self.pointwise_call(BuiltinId::Mul, vec![acc, point.clone()])?;
+                self.pointwise_call(BuiltinId::Add, vec![scaled, coefficient.clone()])
             })
     }
 
@@ -810,11 +852,11 @@ impl Scope<'_> {
         Some(Cell::scalar(value))
     }
 
-    fn pointwise_call(&mut self, name: &str, operands: Vec<Cell>) -> Option<Cell> {
+    fn pointwise_call(&mut self, name: BuiltinId, operands: Vec<Cell>) -> Option<Cell> {
         let shape = joined_shape(&operands)?;
         let args: Vec<_> = operands.into_iter().map(|cell| cell.value).collect();
         let call = if shape.is_empty() {
-            build_call
+            graph::call
         } else {
             tensor::broadcast
         };
@@ -859,8 +901,8 @@ impl Scope<'_> {
                     if !call.named.is_empty() {
                         return None;
                     }
-                    match self.module.resolve(head) {
-                        "vector"
+                    match head {
+                        BuiltinId::Vector
                             if !call.args.is_empty()
                                 && call.args.len() <= MAX_EXPLICIT_EVENT_WIDTH as usize =>
                         {
@@ -871,17 +913,18 @@ impl Scope<'_> {
                                 .collect::<Option<_>>()?;
                             Event::vector(cells)
                         }
-                        "broadcast" => self.vector_broadcast(&call.args)?,
-                        "softmax" => Event::vector(self.softmax(&call.args)?),
-                        "mul" => self.apply_matrix(&call.args)?,
-                        "cumsum" => self.prefix_sum(&call.args)?,
-                        "add" | "sub" => self
-                            .map_builtin_vector(self.module.resolve(head).to_owned(), &call.args)?,
-                        "get" | "get0" => {
-                            let base = i64::from(self.module.resolve(head) == "get");
+                        BuiltinId::Broadcast => self.vector_broadcast(&call.args)?,
+                        BuiltinId::Softmax => Event::vector(self.softmax(&call.args)?),
+                        BuiltinId::Mul => self.apply_matrix(&call.args)?,
+                        BuiltinId::Cumsum => self.prefix_sum(&call.args)?,
+                        BuiltinId::Add | BuiltinId::Sub => {
+                            self.map_builtin_vector(head, &call.args)?
+                        }
+                        BuiltinId::Get | BuiltinId::Get0 => {
+                            let base = i64::from(head == BuiltinId::Get);
                             Event::vector(self.vector_get(&call.args, base)?)
                         }
-                        "cat" if call.args.len() >= 2 => {
+                        BuiltinId::Cat if call.args.len() >= 2 => {
                             let mut cells = Vec::new();
                             for operand in call.args {
                                 cells.extend(self.vector(operand)?.into_vector()?);
@@ -943,7 +986,7 @@ impl Scope<'_> {
         if let Node::Ref(reference) = self.module.node(direct)
             && let Some(Operand::WideRows { value, rows, width }) = self.target(*reference).cloned()
         {
-            let matrix = build_call(self.module, "rowstack", &[value]);
+            let matrix = graph::call(self.module, BuiltinId::Rowstack, &[value]);
             return Some((matrix, rows, width));
         }
         let cols = self.vector(node)?.into_vector()?;
@@ -963,8 +1006,8 @@ impl Scope<'_> {
             .into_iter()
             .map(|cell| Some(expand(self.module, cell, &shape, &crate::REAL)?.value))
             .collect::<Option<Vec<_>>>()?;
-        let columns = build_call(self.module, "vector", &values);
-        let matrix = build_call(self.module, "colstack", &[columns]);
+        let columns = graph::call(self.module, BuiltinId::Vector, &values);
+        let matrix = graph::call(self.module, BuiltinId::Colstack, &[columns]);
         Some((matrix, rows, width))
     }
 
@@ -976,7 +1019,7 @@ impl Scope<'_> {
         let mut prefix = terms.next()?;
         let mut cells = vec![prefix.clone()];
         for next in terms {
-            prefix = self.pointwise_call("add", vec![prefix, next])?;
+            prefix = self.pointwise_call(BuiltinId::Add, vec![prefix, next])?;
             self.shared.insert(prefix.value);
             cells.push(prefix.clone());
         }
@@ -990,54 +1033,56 @@ impl Scope<'_> {
         let logits = self.vector(input)?.into_vector()?;
         let logits = logits
             .into_iter()
-            .map(|term| self.pointwise_call("real", vec![term]))
+            .map(|term| self.pointwise_call(BuiltinId::Real, vec![term]))
             .collect::<Option<Vec<_>>>()?;
         let (first, rest) = logits.split_first()?;
         let mut highest = first.clone();
         for term in rest {
-            let better = self.pointwise_call("gt", vec![term.clone(), highest.clone()])?;
-            let nan = self.pointwise_call("isnan", vec![term.clone()])?;
-            let select = self.pointwise_call("lor", vec![better, nan])?;
-            highest = self.pointwise_call("ifelse", vec![select, term.clone(), highest])?;
+            let better = self.pointwise_call(BuiltinId::Gt, vec![term.clone(), highest.clone()])?;
+            let nan = self.pointwise_call(BuiltinId::Isnan, vec![term.clone()])?;
+            let select = self.pointwise_call(BuiltinId::Lor, vec![better, nan])?;
+            highest =
+                self.pointwise_call(BuiltinId::Ifelse, vec![select, term.clone(), highest])?;
             self.shared.insert(highest.value);
         }
         let mut weights = Vec::with_capacity(logits.len());
         for term in logits {
             self.shared.insert(term.value);
-            let shift = self.pointwise_call("sub", vec![term, highest.clone()])?;
-            let weight = self.pointwise_call("exp", vec![shift])?;
+            let shift = self.pointwise_call(BuiltinId::Sub, vec![term, highest.clone()])?;
+            let weight = self.pointwise_call(BuiltinId::Exp, vec![shift])?;
             self.shared.insert(weight.value);
             weights.push(weight);
         }
         let (first, rest) = weights.split_first()?;
         let total = rest.iter().try_fold(first.clone(), |sum, term| {
-            self.pointwise_call("add", vec![sum, term.clone()])
+            self.pointwise_call(BuiltinId::Add, vec![sum, term.clone()])
         })?;
         self.shared.insert(total.value);
         weights
             .into_iter()
-            .map(|term| self.pointwise_call("divide", vec![term, total.clone()]))
+            .map(|term| self.pointwise_call(BuiltinId::Divide, vec![term, total.clone()]))
             .collect()
     }
 
     fn vector_broadcast(&mut self, args: &[NodeId]) -> Option<Event> {
         let (&head, args) = args.split_first()?;
         let head = self.resolve_structure(head);
-        let Node::Const(op) = self.module.node(head) else {
+        let Node::Const(_) = self.module.node(head) else {
             return self.apply_vector_callable(head, args);
         };
-        let name = self.module.resolve(*op).to_owned();
-        if name == "builtin_logdensityof" {
+        let Some(ConstRef::Builtin(name)) = self.module.const_ref(head) else {
+            return None;
+        };
+        if name == BuiltinId::BuiltinLogdensityof {
             let [tag, params, observation] = *args else {
                 return None;
             };
             let params = self.resolve_structure(params);
-            let record = expect_builtin_call(self.module, params, "broadcast")?;
+            let record = graph::expect_call(self.module, params, BuiltinId::Broadcast)?;
             let [record_head] = *record.args else {
                 return None;
             };
-            if !matches!(self.module.node(record_head), Node::Const(op) if self.module.resolve(*op) == "record")
-            {
+            if self.module.const_ref(record_head) != Some(ConstRef::Builtin(BuiltinId::Record)) {
                 return None;
             }
             let fields: Vec<_> = record
@@ -1064,13 +1109,13 @@ impl Scope<'_> {
                 .collect::<Option<_>>()?;
             return Some(Event { layout, cells });
         }
-        if !pointwise(&name) {
+        if !pointwise(name) {
             return None;
         }
         self.map_builtin_vector(name, args)
     }
 
-    fn map_builtin_vector(&mut self, name: String, args: &[NodeId]) -> Option<Event> {
+    fn map_builtin_vector(&mut self, name: BuiltinId, args: &[NodeId]) -> Option<Event> {
         let operands = args
             .iter()
             .map(|&arg| self.operand(arg))
@@ -1082,7 +1127,7 @@ impl Scope<'_> {
                     .iter()
                     .map(|operand| operand.item(index))
                     .collect::<Option<_>>()?;
-                self.pointwise_call(&name, args)
+                self.pointwise_call(name, args)
             })
             .collect::<Option<_>>()?;
         Some(Event { layout, cells })
@@ -1090,7 +1135,7 @@ impl Scope<'_> {
 
     fn apply_vector_callable(&mut self, function: NodeId, args: &[NodeId]) -> Option<Event> {
         self.check_nested_scope(function, 0)?;
-        let callable = expect_builtin_call(self.module, function, "functionof")?;
+        let callable = graph::expect_call(self.module, function, BuiltinId::Functionof)?;
         let Some(Inputs::Spec(entries)) = callable.inputs.as_ref() else {
             return None;
         };
@@ -1125,7 +1170,9 @@ impl Scope<'_> {
             return None;
         };
         let selector = self.resolve_structure(selector);
-        let indices = if let Some(vector) = expect_builtin_call(self.module, selector, "vector") {
+        let indices = if let Some(vector) =
+            graph::expect_call(self.module, selector, BuiltinId::Vector)
+        {
             vector
                 .args
                 .iter()
@@ -1141,9 +1188,10 @@ impl Scope<'_> {
             if *len > MAX_EXPLICIT_EVENT_WIDTH {
                 return None;
             }
-            let first = if expect_builtin_call(self.module, selector, "indicesof").is_some() {
+            let first = if graph::expect_call(self.module, selector, BuiltinId::Indicesof).is_some()
+            {
                 1
-            } else if expect_builtin_call(self.module, selector, "indicesof0").is_some() {
+            } else if graph::expect_call(self.module, selector, BuiltinId::Indicesof0).is_some() {
                 0
             } else {
                 return None;
@@ -1187,15 +1235,15 @@ impl Scope<'_> {
         }
         let m = &mut *self.module;
         let value = if point.shape.is_empty() {
-            build_call(m, "in", &[point.value, set])
+            graph::call(m, BuiltinId::In, &[point.value, set])
         } else {
             // Keep the set in the callable scope. It has no numeric
             // representation and is not itself a mapped argument.
             let mut entries = Vec::new();
             let argument = callback_input(m, "point", &mut entries);
-            let body = build_call(m, "in", &[argument, set]);
+            let body = graph::call(m, BuiltinId::In, &[argument, set]);
             let function = reify(m, body, entries);
-            build_call(m, "broadcast", &[function, point.value])
+            graph::call(m, BuiltinId::Broadcast, &[function, point.value])
         };
         Some(Cell {
             value,
@@ -1205,7 +1253,7 @@ impl Scope<'_> {
 
     fn interval_membership(&mut self, point: Cell, set: NodeId) -> Option<Cell> {
         let set = self.resolve_structure(set);
-        let interval = expect_builtin_call(self.module, set, "interval")?;
+        let interval = graph::expect_call(self.module, set, BuiltinId::Interval)?;
         let [lower, upper] = *interval.args else {
             return None;
         };
@@ -1219,18 +1267,18 @@ impl Scope<'_> {
         let values = operands.map(|cell| cell.value);
         let m = &mut *self.module;
         let value = if shape.is_empty() {
-            let interval = build_call(m, "interval", &values[1..]);
-            build_call(m, "in", &[values[0], interval])
+            let interval = graph::call(m, BuiltinId::Interval, &values[1..]);
+            graph::call(m, BuiltinId::In, &[values[0], interval])
         } else {
             let mut entries = Vec::new();
             let point = callback_input(m, "point", &mut entries);
             let lower = callback_input(m, "lower", &mut entries);
             let upper = callback_input(m, "upper", &mut entries);
-            let interval = build_call(m, "interval", &[lower, upper]);
-            let body = build_call(m, "in", &[point, interval]);
+            let interval = graph::call(m, BuiltinId::Interval, &[lower, upper]);
+            let body = graph::call(m, BuiltinId::In, &[point, interval]);
             let function = reify(m, body, entries);
             let [point, lower, upper] = values;
-            build_call(m, "broadcast", &[function, point, lower, upper])
+            graph::call(m, BuiltinId::Broadcast, &[function, point, lower, upper])
         };
         Some(Cell { value, shape })
     }
@@ -1249,7 +1297,7 @@ impl Scope<'_> {
         let structure = self.resolve_structure(structure);
         let value = match self.module.node(key) {
             Node::Lit(Scalar::Str(field)) => {
-                expect_builtin_call(self.module, structure, "record")?
+                graph::expect_call(self.module, structure, BuiltinId::Record)?
                     .named
                     .iter()
                     .find(|arg| self.module.resolve(arg.name) == field.as_ref())?
@@ -1257,8 +1305,8 @@ impl Scope<'_> {
             }
             Node::Lit(Scalar::Int(index)) => {
                 let index = usize::try_from(index.checked_sub(base)?).ok()?;
-                let items = expect_builtin_call(self.module, structure, "tuple")
-                    .or_else(|| expect_builtin_call(self.module, structure, "vector"))?;
+                let items = graph::expect_call(self.module, structure, BuiltinId::Tuple)
+                    .or_else(|| graph::expect_call(self.module, structure, BuiltinId::Vector))?;
                 *items.args.get(index)?
             }
             _ => return None,
@@ -1276,29 +1324,29 @@ impl Scope<'_> {
         for next in rest {
             let shape = join(&result.shape, &next.shape)?;
             let call = if shape.is_empty() {
-                build_call
+                graph::call
             } else {
                 tensor::broadcast
             };
             let m = &mut *self.module;
             let a = result.value;
             let b = next.value;
-            let left = call(m, "gt", &[a, b]);
-            let high = call(m, "ifelse", &[left, a, b]);
-            let low = call(m, "ifelse", &[left, b, a]);
+            let left = call(m, BuiltinId::Gt, &[a, b]);
+            let high = call(m, BuiltinId::Ifelse, &[left, a, b]);
+            let low = call(m, BuiltinId::Ifelse, &[left, b, a]);
             self.shared.extend([a, b, left, high, low]);
             // An infinite maximum already determines the result unless the
             // other term is NaN. Finite ties keep both derivative paths.
-            let infinite = call(m, "isinf", &[high]);
-            let invalid = call(m, "isnan", &[low]);
-            let valid = call(m, "lnot", &[invalid]);
-            let saturated = call(m, "land", &[infinite, valid]);
+            let infinite = call(m, BuiltinId::Isinf, &[high]);
+            let invalid = call(m, BuiltinId::Isnan, &[low]);
+            let valid = call(m, BuiltinId::Lnot, &[invalid]);
+            let saturated = call(m, BuiltinId::Land, &[infinite, valid]);
             let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
-            let gap = call(m, "sub", &[low, high]);
-            let gap = call(m, "ifelse", &[saturated, zero, gap]);
-            let relative = call(m, "exp", &[gap]);
-            let correction = call(m, "log1p", &[relative]);
-            let value = call(m, "add", &[high, correction]);
+            let gap = call(m, BuiltinId::Sub, &[low, high]);
+            let gap = call(m, BuiltinId::Ifelse, &[saturated, zero, gap]);
+            let relative = call(m, BuiltinId::Exp, &[gap]);
+            let correction = call(m, BuiltinId::Log1p, &[relative]);
+            let value = call(m, BuiltinId::Add, &[high, correction]);
             result = Cell { value, shape };
         }
         Some(result)
@@ -1310,15 +1358,20 @@ impl Scope<'_> {
         };
         let mut terms = self.vector(values)?.cells.into_iter();
         let first = terms.next()?;
-        terms.try_fold(first, |a, b| self.pointwise_call("add", vec![a, b]))
+        terms.try_fold(first, |a, b| {
+            self.pointwise_call(BuiltinId::Add, vec![a, b])
+        })
     }
 
     fn inner_product(&mut self, args: &[NodeId]) -> Option<Cell> {
         let [left, right] = *args else {
             return None;
         };
-        let transpose =
-            expect_builtin_call(self.module, self.resolve_structure(left), "transpose")?;
+        let transpose = graph::expect_call(
+            self.module,
+            self.resolve_structure(left),
+            BuiltinId::Transpose,
+        )?;
         let [left] = *transpose.args else {
             return None;
         };
@@ -1335,14 +1388,14 @@ impl Scope<'_> {
         let squares = self.sum_products(input.clone(), input)?;
         // Match l2norm's zero subgradient without evaluating sqrt's derivative
         // at zero on diagonal pairs or at coincident observations.
-        let is_zero = self.pointwise_call("iszero", vec![squares.clone()])?;
+        let is_zero = self.pointwise_call(BuiltinId::Iszero, vec![squares.clone()])?;
         self.shared.insert(squares.value);
         self.shared.insert(is_zero.value);
         let one = Cell::scalar(crate::real(self.module, 1.0));
         let zero = Cell::scalar(crate::real(self.module, 0.0));
-        let safe = self.pointwise_call("ifelse", vec![is_zero.clone(), one, squares])?;
-        let norm = self.pointwise_call("sqrt", vec![safe])?;
-        self.pointwise_call("ifelse", vec![is_zero, zero, norm])
+        let safe = self.pointwise_call(BuiltinId::Ifelse, vec![is_zero.clone(), one, squares])?;
+        let norm = self.pointwise_call(BuiltinId::Sqrt, vec![safe])?;
+        self.pointwise_call(BuiltinId::Ifelse, vec![is_zero, zero, norm])
     }
 
     fn sum_products(&mut self, left: Vec<Cell>, right: Vec<Cell>) -> Option<Cell> {
@@ -1351,10 +1404,10 @@ impl Scope<'_> {
         }
         let mut operands = left.into_iter().zip(right);
         let (left, right) = operands.next()?;
-        let first = self.pointwise_call("mul", vec![left, right])?;
+        let first = self.pointwise_call(BuiltinId::Mul, vec![left, right])?;
         operands.try_fold(first, |sum, (left, right)| {
-            let product = self.pointwise_call("mul", vec![left, right])?;
-            self.pointwise_call("add", vec![sum, product])
+            let product = self.pointwise_call(BuiltinId::Mul, vec![left, right])?;
+            self.pointwise_call(BuiltinId::Add, vec![sum, product])
         })
     }
 
@@ -1363,7 +1416,7 @@ impl Scope<'_> {
             return None;
         };
         let params = self.resolve_structure(params);
-        let record = expect_builtin_call(self.module, params, "record")?;
+        let record = graph::expect_call(self.module, params, BuiltinId::Record)?;
         if !record.args.is_empty() || record.named.iter().any(|arg| arg.kind != NamedKind::Field) {
             return None;
         }
@@ -1391,7 +1444,7 @@ impl Scope<'_> {
             let observation = self.expression(observation)?;
             return self.categorical(observation, probabilities, base);
         }
-        if matches!(self.module.node(tag), Node::Const(symbol) if self.module.resolve(*symbol) == "Dirac")
+        if self.module.const_ref(tag) == Some(ConstRef::Builtin(BuiltinId::Dirac))
             && let Some(observation) = self.vector(observation)
         {
             let [(field, atom)] = *fields.as_slice() else {
@@ -1439,14 +1492,14 @@ impl Scope<'_> {
         let residuals = observed
             .into_iter()
             .zip(mean)
-            .map(|(x, mu)| self.pointwise_call("sub", vec![x, mu]))
+            .map(|(x, mu)| self.pointwise_call(BuiltinId::Sub, vec![x, mu]))
             .collect::<Option<Vec<_>>>()?;
         let width = u32::try_from(residuals.len()).ok()?;
         if tensor::real_shape(self.module, covariance)? != [Dim::Static(width), Dim::Static(width)]
         {
             return None;
         }
-        let lower = build_call(self.module, "lower_cholesky", &[covariance]);
+        let lower = graph::call(self.module, BuiltinId::LowerCholesky, &[covariance]);
         self.shared.insert(lower);
         let indices: Vec<_> = (1..=width)
             .map(|index| tensor::int(self.module, i64::from(index)))
@@ -1456,24 +1509,27 @@ impl Scope<'_> {
         let mut solved: Vec<Cell> = Vec::with_capacity(residuals.len());
         for (&row, mut value) in indices.iter().zip(residuals) {
             for (&column, previous) in indices.iter().zip(&solved) {
-                let coefficient = build_call(self.module, "get", &[lower, row, column]);
-                let term =
-                    self.pointwise_call("mul", vec![Cell::scalar(coefficient), previous.clone()])?;
-                value = self.pointwise_call("sub", vec![value, term])?;
+                let coefficient = graph::call(self.module, BuiltinId::Get, &[lower, row, column]);
+                let term = self.pointwise_call(
+                    BuiltinId::Mul,
+                    vec![Cell::scalar(coefficient), previous.clone()],
+                )?;
+                value = self.pointwise_call(BuiltinId::Sub, vec![value, term])?;
             }
-            let diagonal = build_call(self.module, "get", &[lower, row, row]);
-            let value = self.pointwise_call("divide", vec![value, Cell::scalar(diagonal)])?;
+            let diagonal = graph::call(self.module, BuiltinId::Get, &[lower, row, row]);
+            let value =
+                self.pointwise_call(BuiltinId::Divide, vec![value, Cell::scalar(diagonal)])?;
             self.shared.insert(value.value);
             solved.push(value);
         }
         let (first, rest) = solved.split_first()?;
-        let first = self.pointwise_call("mul", vec![first.clone(), first.clone()])?;
+        let first = self.pointwise_call(BuiltinId::Mul, vec![first.clone(), first.clone()])?;
         let quadratic = rest.iter().try_fold(first, |sum, value| {
-            let square = self.pointwise_call("mul", vec![value.clone(), value.clone()])?;
-            self.pointwise_call("add", vec![sum, square])
+            let square = self.pointwise_call(BuiltinId::Mul, vec![value.clone(), value.clone()])?;
+            self.pointwise_call(BuiltinId::Add, vec![sum, square])
         })?;
         let width = tensor::int(self.module, i64::from(width));
-        let zeros = build_call(self.module, "zeros", &[width]);
+        let zeros = graph::call(self.module, BuiltinId::Zeros, &[width]);
         // Keep exactly the MvNormal primitive's normalizer and support checks.
         let normalizer = self.score(
             tag,
@@ -1484,8 +1540,8 @@ impl Scope<'_> {
             Cell::scalar(zeros),
         )?;
         let half = Cell::scalar(crate::real(self.module, 0.5));
-        let penalty = self.pointwise_call("mul", vec![half, quadratic])?;
-        self.pointwise_call("sub", vec![normalizer, penalty])
+        let penalty = self.pointwise_call(BuiltinId::Mul, vec![half, quadratic])?;
+        self.pointwise_call(BuiltinId::Sub, vec![normalizer, penalty])
     }
 
     fn categorical(
@@ -1506,19 +1562,20 @@ impl Scope<'_> {
         let upper = base + i64::try_from(probabilities.len()).ok()?;
         let lower = Cell::scalar(tensor::int(self.module, base));
         let upper = Cell::scalar(tensor::int(self.module, upper));
-        let ge = self.pointwise_call("ge", vec![observation.clone(), lower])?;
-        let lt = self.pointwise_call("lt", vec![observation.clone(), upper])?;
-        let valid = self.pointwise_call("land", vec![ge, lt])?;
+        let ge = self.pointwise_call(BuiltinId::Ge, vec![observation.clone(), lower])?;
+        let lt = self.pointwise_call(BuiltinId::Lt, vec![observation.clone(), upper])?;
+        let valid = self.pointwise_call(BuiltinId::Land, vec![ge, lt])?;
         let one = self.module.alloc(Node::Lit(Scalar::Real(1.0)));
         let mut chosen = Cell::scalar(one);
         for (index, probability) in probabilities.into_iter().enumerate() {
             let index = Cell::scalar(tensor::int(self.module, base + index as i64));
-            let matches = self.pointwise_call("equal", vec![observation.clone(), index])?;
-            chosen = self.pointwise_call("ifelse", vec![matches, probability, chosen])?;
+            let matches =
+                self.pointwise_call(BuiltinId::Equal, vec![observation.clone(), index])?;
+            chosen = self.pointwise_call(BuiltinId::Ifelse, vec![matches, probability, chosen])?;
         }
-        let score = self.pointwise_call("log", vec![chosen])?;
+        let score = self.pointwise_call(BuiltinId::Log, vec![chosen])?;
         let outside = Cell::scalar(negative_infinity(self.module));
-        self.pointwise_call("ifelse", vec![valid, score, outside])
+        self.pointwise_call(BuiltinId::Ifelse, vec![valid, score, outside])
     }
 
     fn discrete_dirac(&mut self, observation: Event, atoms: Event) -> Option<Cell> {
@@ -1538,21 +1595,23 @@ impl Scope<'_> {
                 match elem {
                     Type::Scalar(ScalarType::Integer) => integers.push(term),
                     Type::Scalar(ScalarType::Boolean) => {
-                        integers.push(self.pointwise_call("integer", vec![term])?);
+                        integers.push(self.pointwise_call(BuiltinId::Integer, vec![term])?);
                     }
                     _ => return None,
                 }
             }
-            members.push(self.pointwise_call("equal", integers)?);
+            members.push(self.pointwise_call(BuiltinId::Equal, integers)?);
         }
         let mut members = members.into_iter();
         let first = members.next()?;
-        let at_atom = members.try_fold(first, |a, b| self.pointwise_call("land", vec![a, b]))?;
+        let at_atom = members.try_fold(first, |a, b| {
+            self.pointwise_call(BuiltinId::Land, vec![a, b])
+        })?;
         let m = &mut *self.module;
         let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
         let neg_inf = negative_infinity(m);
         self.pointwise_call(
-            "ifelse",
+            BuiltinId::Ifelse,
             vec![at_atom, Cell::scalar(zero), Cell::scalar(neg_inf)],
         )
     }
@@ -1577,7 +1636,7 @@ impl Scope<'_> {
             .map(|(name, cell)| (name, cell.value))
             .collect();
         let value = if shape.is_empty() {
-            let record = m.intern("record");
+            let record = flatppl_core::BuiltinId::Record;
             let named = fields
                 .into_iter()
                 .map(|(name, value)| NamedArg {
@@ -1592,7 +1651,11 @@ impl Scope<'_> {
                 named,
                 inputs: None,
             }));
-            build_call(m, "builtin_logdensityof", &[tag, params, observation.value])
+            graph::call(
+                m,
+                BuiltinId::BuiltinLogdensityof,
+                &[tag, params, observation.value],
+            )
         } else {
             broadcast_density(m, tag, fields, observation.value)
         };
@@ -1673,7 +1736,7 @@ fn bind_shared_terms(module: &mut Module, root: NodeId, shared: &HashSet<NodeId>
 fn negative_infinity(module: &mut Module) -> NodeId {
     let inf = module.intern("inf");
     let inf = module.alloc(Node::Const(inf));
-    build_call(module, "neg", &[inf])
+    graph::call(module, BuiltinId::Neg, &[inf])
 }
 
 fn operand_shape(operands: &[Operand]) -> Option<(EventLayout, usize)> {
@@ -1700,14 +1763,14 @@ fn repeated_value(module: &Module, node: NodeId, shape: &[Dim]) -> Option<NodeId
     if shape.iter().any(|dim| matches!(dim, Dim::Dynamic)) {
         return None;
     }
-    if let Some(fill) = expect_builtin_call(module, node, "fill")
+    if let Some(fill) = graph::expect_call(module, node, BuiltinId::Fill)
         && let [value, _] = *fill.args
         && fill.named.is_empty()
     {
         return Some(value);
     }
     if shape == [Dim::Static(1)]
-        && let Some(vector) = expect_builtin_call(module, node, "vector")
+        && let Some(vector) = graph::expect_call(module, node, BuiltinId::Vector)
         && let [value] = *vector.args
         && vector.named.is_empty()
     {
@@ -1722,7 +1785,7 @@ fn event_components(
     layout: EventLayout,
     width: u32,
 ) -> Vec<Cell> {
-    if let Some(fill) = expect_builtin_call(module, value, "fill")
+    if let Some(fill) = graph::expect_call(module, value, BuiltinId::Fill)
         && let [value, _] = *fill.args
         && fill.named.is_empty()
     {
@@ -1737,7 +1800,7 @@ fn event_components(
             } else {
                 vec![value, index]
             };
-            Cell::scalar(build_call(module, "get", &args))
+            Cell::scalar(graph::call(module, BuiltinId::Get, &args))
         })
         .collect()
 }
@@ -1763,7 +1826,7 @@ fn broadcast_density(
         });
         arguments.push(argument);
     }
-    let record = module.intern("record");
+    let record = flatppl_core::BuiltinId::Record;
     let params = module.alloc(Node::Call(Call {
         head: CallHead::Builtin(record),
         args: Box::new([]),
@@ -1771,19 +1834,19 @@ fn broadcast_density(
         inputs: None,
     }));
     let observation_ref = callback_input(module, "observation", &mut entries);
-    let body = build_call(
+    let body = graph::call(
         module,
-        "builtin_logdensityof",
+        BuiltinId::BuiltinLogdensityof,
         &[tag, params, observation_ref],
     );
     let function = reify(module, body, entries);
     arguments.insert(0, function);
     arguments.push(observation);
-    build_call(module, "broadcast", &arguments)
+    graph::call(module, BuiltinId::Broadcast, &arguments)
 }
 
 pub(super) fn reify(module: &mut Module, body: NodeId, entries: Vec<(Symbol, Ref)>) -> NodeId {
-    let functionof = module.intern("functionof");
+    let functionof = flatppl_core::BuiltinId::Functionof;
     module.alloc(Node::Call(Call {
         head: CallHead::Builtin(functionof),
         args: Box::new([body]),
@@ -1806,7 +1869,7 @@ pub(super) fn callback_input(
 }
 
 fn held_matrix_argument(module: &Module, node: NodeId) -> Option<(NodeId, bool)> {
-    if let Some(transpose) = expect_builtin_call(module, node, "transpose") {
+    if let Some(transpose) = graph::expect_call(module, node, BuiltinId::Transpose) {
         let [matrix] = *transpose.args else {
             return None;
         };
@@ -1819,9 +1882,9 @@ fn multiply_rows(module: &mut Module, lhs: NodeId, matrix: NodeId, transposed: b
     let rhs = if transposed {
         matrix
     } else {
-        build_call(module, "transpose", &[matrix])
+        graph::call(module, BuiltinId::Transpose, &[matrix])
     };
-    build_call(module, "mul", &[lhs, rhs])
+    graph::call(module, BuiltinId::Mul, &[lhs, rhs])
 }
 
 /// Map matrix-vector multiplication with a held matrix as one ordinary
@@ -1832,10 +1895,10 @@ fn lift_matrix_vector_map(
     node: NodeId,
 ) -> Option<NodeId> {
     let (rows, cols) = tensor::nested_vector(module, node)?;
-    let call = expect_builtin_call(module, node, "broadcast")?.clone();
+    let call = graph::expect_call(module, node, BuiltinId::Broadcast)?.clone();
     let (&head, args) = call.args.split_first()?;
     let head = resolve_unpromoted(module, inputs, head)?;
-    let function = expect_builtin_call(module, head, "functionof")?;
+    let function = graph::expect_call(module, head, BuiltinId::Functionof)?;
     let [body] = *function.args else {
         return None;
     };
@@ -1845,7 +1908,7 @@ fn lift_matrix_vector_map(
     if entries.len() != 2 || entries[0].1 == entries[1].1 {
         return None;
     }
-    let product = expect_builtin_call(module, body, "mul")?;
+    let product = graph::expect_call(module, body, BuiltinId::Mul)?;
     let [matrix, vector] = *product.args else {
         return None;
     };
@@ -1888,7 +1951,7 @@ fn lift_matrix_vector_map(
     if matrix_shape != expected_matrix.map(Dim::Static) {
         return None;
     }
-    let lhs = build_call(module, "rowstack", &[vectors]);
+    let lhs = graph::call(module, BuiltinId::Rowstack, &[vectors]);
     let result = multiply_rows(module, lhs, matrix, transposed);
     let result = pack_rows(module, result, rows);
     let expected = module.type_of(node)?.clone();
@@ -1901,25 +1964,25 @@ pub(super) fn pack_rows(module: &mut Module, matrix: NodeId, rows: u32) -> NodeI
     let body_matrix = callback_input(module, "matrix", &mut entries);
     let all = module.intern("all");
     let all = module.alloc(Node::Const(all));
-    let body = build_call(module, "get", &[body_matrix, index, all]);
+    let body = graph::call(module, BuiltinId::Get, &[body_matrix, index, all]);
     let function = reify(module, body, entries);
     let rows = tensor::int(module, i64::from(rows));
-    let range = build_call(module, "zeros", &[rows]);
-    let range = build_call(module, "indicesof", &[range]);
-    let singleton = build_call(module, "vector", &[matrix]);
-    build_call(module, "broadcast", &[function, range, singleton])
+    let range = graph::call(module, BuiltinId::Zeros, &[rows]);
+    let range = graph::call(module, BuiltinId::Indicesof, &[range]);
+    let singleton = graph::call(module, BuiltinId::Vector, &[matrix]);
+    graph::call(module, BuiltinId::Broadcast, &[function, range, singleton])
 }
 
 pub(super) fn packed_rows(module: &Module, node: NodeId) -> Option<NodeId> {
     let (rows, cols) = tensor::nested_vector(module, node)?;
-    let call = expect_builtin_call(module, node, "broadcast")?;
+    let call = graph::expect_call(module, node, BuiltinId::Broadcast)?;
     let [head, indices, matrix] = *call.args else {
         return None;
     };
     if !call.named.is_empty() || tensor::numeric_shape(module, indices)? != [Dim::Static(rows)] {
         return None;
     }
-    let range = expect_builtin_call(module, indices, "indicesof")?;
+    let range = graph::expect_call(module, indices, BuiltinId::Indicesof)?;
     let [range_input] = *range.args else {
         return None;
     };
@@ -1927,7 +1990,7 @@ pub(super) fn packed_rows(module: &Module, node: NodeId) -> Option<NodeId> {
     {
         return None;
     }
-    let function = expect_builtin_call(module, head, "functionof")?;
+    let function = graph::expect_call(module, head, BuiltinId::Functionof)?;
     let Some(Inputs::Spec(entries)) = function.inputs.as_ref() else {
         return None;
     };
@@ -1937,18 +2000,18 @@ pub(super) fn packed_rows(module: &Module, node: NodeId) -> Option<NodeId> {
     if row.ns != RefNs::Local || matrix_ref.ns != RefNs::Local || row == matrix_ref {
         return None;
     }
-    let access = expect_builtin_call(module, *body, "get")?;
+    let access = graph::expect_call(module, *body, BuiltinId::Get)?;
     let [body_matrix, body_row, all] = *access.args else {
         return None;
     };
     if !access.named.is_empty()
         || !matches!(module.node(body_matrix), Node::Ref(r) if r == matrix_ref)
         || !matches!(module.node(body_row), Node::Ref(r) if r == row)
-        || !matches!(module.node(all), Node::Const(s) if module.resolve(*s) == "all")
+        || module.const_ref(all) != Some(ConstRef::Builtin(BuiltinId::All))
     {
         return None;
     }
-    let singleton = expect_builtin_call(module, matrix, "vector")?;
+    let singleton = graph::expect_call(module, matrix, BuiltinId::Vector)?;
     let [matrix] = *singleton.args else {
         return None;
     };
@@ -1964,17 +2027,17 @@ pub(super) fn pack_vectors(module: &mut Module, columns: &[NodeId]) -> NodeId {
     let body: Vec<_> = (0..columns.len())
         .map(|i| callback_input(module, &format!("component_{i}"), &mut entries))
         .collect();
-    let body = build_call(module, "vector", &body);
+    let body = graph::call(module, BuiltinId::Vector, &body);
     let function = reify(module, body, entries);
     let args: Vec<_> = std::iter::once(function)
         .chain(columns.iter().copied())
         .collect();
-    build_call(module, "broadcast", &args)
+    graph::call(module, BuiltinId::Broadcast, &args)
 }
 
 pub(super) fn packed_vectors(module: &Module, node: NodeId) -> Option<&[NodeId]> {
     let (rows, cols) = tensor::nested_vector(module, node)?;
-    let call = expect_builtin_call(module, node, "broadcast")?;
+    let call = graph::expect_call(module, node, BuiltinId::Broadcast)?;
     if !call.named.is_empty() {
         return None;
     }
@@ -1986,14 +2049,14 @@ pub(super) fn packed_vectors(module: &Module, node: NodeId) -> Option<&[NodeId]>
     {
         return None;
     }
-    let function = expect_builtin_call(module, head, "functionof")?;
+    let function = graph::expect_call(module, head, BuiltinId::Functionof)?;
     let Some(Inputs::Spec(entries)) = function.inputs.as_ref() else {
         return None;
     };
     let [body] = *function.args else {
         return None;
     };
-    let vector = expect_builtin_call(module, body, "vector")?;
+    let vector = graph::expect_call(module, body, BuiltinId::Vector)?;
     (entries.len() == args.len()
         && vector.args.len() == args.len()
         && vector.named.is_empty()
@@ -2017,12 +2080,12 @@ pub(super) struct DensityOperands {
 /// Match a scalar density body which uses only its explicit input leaves.
 /// Fields and the observation are given as the actual outer broadcast operands.
 pub(super) fn density_operands(module: &Module, node: NodeId) -> Option<DensityOperands> {
-    let call = expect_builtin_call(module, node, "broadcast")?;
+    let call = graph::expect_call(module, node, BuiltinId::Broadcast)?;
     if !call.named.is_empty() {
         return None;
     }
     let (&head, args) = call.args.split_first()?;
-    let function = expect_builtin_call(module, head, "functionof")?;
+    let function = graph::expect_call(module, head, BuiltinId::Functionof)?;
     let Some(Inputs::Spec(entries)) = function.inputs.as_ref() else {
         return None;
     };
@@ -2032,11 +2095,11 @@ pub(super) fn density_operands(module: &Module, node: NodeId) -> Option<DensityO
     let [body] = *function.args else {
         return None;
     };
-    let density = expect_builtin_call(module, body, "builtin_logdensityof")?;
+    let density = graph::expect_call(module, body, BuiltinId::BuiltinLogdensityof)?;
     let [tag, params, observation] = *density.args else {
         return None;
     };
-    let record = expect_builtin_call(module, params, "record")?;
+    let record = graph::expect_call(module, params, BuiltinId::Record)?;
     if !density.named.is_empty()
         || !record.args.is_empty()
         || record
@@ -2070,8 +2133,11 @@ pub(super) fn density_operands(module: &Module, node: NodeId) -> Option<DensityO
     })
 }
 
-fn cumulative(name: &str) -> bool {
-    matches!(name, "cumsum" | "cummax" | "cummin")
+fn cumulative(name: BuiltinId) -> bool {
+    matches!(
+        name,
+        BuiltinId::Cumsum | BuiltinId::Cummax | BuiltinId::Cummin
+    )
 }
 
 /// Specialize small fixed-length vector maps without crossing a reification
@@ -2092,24 +2158,23 @@ fn expand_static_cells(
     if !(1..=MAX_EXPLICIT_CELLS).contains(&length) {
         return None;
     }
-    let call = expect_builtin_call(module, node, "broadcast")?.clone();
+    let call = graph::expect_call(module, node, BuiltinId::Broadcast)?.clone();
     let (&head, args) = call.args.split_first()?;
     let head = resolve_unpromoted(module, inputs, head)?;
     let mut cells = Vec::with_capacity(length as usize);
-    if let Node::Const(op) = module.node(head) {
-        let op = module.resolve(*op).to_owned();
+    if let Some(ConstRef::Builtin(op)) = module.const_ref(head) {
         let [operand] = *args else {
             return None;
         };
-        if !cumulative(&op) || !call.named.is_empty() {
+        if !cumulative(op) || !call.named.is_empty() {
             return None;
         }
         for index in 0..length {
             let cell = pick_cell(module, inputs, operand, index, length)?;
-            cells.push(build_call(module, &op, &[cell]));
+            cells.push(graph::call(module, op, &[cell]));
         }
     } else {
-        let function = expect_builtin_call(module, head, "functionof")?;
+        let function = graph::expect_call(module, head, BuiltinId::Functionof)?;
         let [body] = *function.args else {
             return None;
         };
@@ -2130,7 +2195,7 @@ fn expand_static_cells(
             cells.push(scope.instantiate(body)?);
         }
     }
-    let result = build_call(module, "vector", &cells);
+    let result = graph::call(module, BuiltinId::Vector, &cells);
     annotate_equivalent(module, result, &expected)
 }
 
@@ -2151,58 +2216,60 @@ fn pick_cell(
     };
     let index = if extent == 1 { 0 } else { index };
     if let Some(resolved) = resolve_unpromoted(module, inputs, value)
-        && let Some(vector) = expect_builtin_call(module, resolved, "vector")
+        && let Some(vector) = graph::expect_call(module, resolved, BuiltinId::Vector)
     {
         return vector.args.get(index as usize).copied();
     }
     let position = tensor::int(module, i64::from(index) + 1);
-    Some(build_call(module, "get", &[value, position]))
+    Some(graph::call(module, BuiltinId::Get, &[value, position]))
 }
 
 /// Scalar kernels whose operation has the same meaning in base broadcast.
-fn pointwise(name: &str) -> bool {
+fn pointwise(name: BuiltinId) -> bool {
     matches!(
         name,
-        "abs"
-            | "add"
-            | "divide"
-            | "gt"
-            | "ge"
-            | "lt"
-            | "le"
-            | "unequal"
-            | "inv"
-            | "isnan"
-            | "isinf"
-            | "atan"
-            | "ceil"
-            | "cos"
-            | "div"
-            | "equal"
-            | "exp"
-            | "expm1"
-            | "floor"
-            | "ifelse"
-            | "invlogit"
-            | "isfinite"
-            | "iszero"
-            | "land"
-            | "lnot"
-            | "log"
-            | "log1p"
-            | "logit"
-            | "lor"
-            | "max"
-            | "min"
-            | "mul"
-            | "neg"
-            | "pow"
-            | "reciprocal"
-            | "sin"
-            | "sqrt"
-            | "sub"
-            | "tan"
-            | "tanh"
+        BuiltinId::Abs
+            | BuiltinId::Add
+            | BuiltinId::Divide
+            | BuiltinId::Gt
+            | BuiltinId::Ge
+            | BuiltinId::Lt
+            | BuiltinId::Le
+            | BuiltinId::Unequal
+            | BuiltinId::Inv
+            | BuiltinId::Isnan
+            | BuiltinId::Isinf
+            | BuiltinId::Atan
+            | BuiltinId::Ceil
+            | BuiltinId::Cos
+            | BuiltinId::Div
+            | BuiltinId::Equal
+            | BuiltinId::Exp
+            | BuiltinId::Expm1
+            | BuiltinId::Floor
+            | BuiltinId::Ifelse
+            | BuiltinId::Invlogit
+            | BuiltinId::Isfinite
+            | BuiltinId::Iszero
+            | BuiltinId::Land
+            | BuiltinId::Lnot
+            | BuiltinId::Log
+            | BuiltinId::Log1p
+            | BuiltinId::Log1mexp
+            | BuiltinId::Logaddexp
+            | BuiltinId::Logit
+            | BuiltinId::Lor
+            | BuiltinId::Max
+            | BuiltinId::Min
+            | BuiltinId::Mul
+            | BuiltinId::Neg
+            | BuiltinId::Pow
+            | BuiltinId::Sin
+            | BuiltinId::Softplus
+            | BuiltinId::Sqrt
+            | BuiltinId::Sub
+            | BuiltinId::Tan
+            | BuiltinId::Tanh
     )
 }
 
@@ -2244,7 +2311,7 @@ fn expand(module: &mut Module, cell: Cell, shape: &[Dim], elem: &Type) -> Option
             Dim::Dynamic => None,
         })
         .collect::<Option<_>>()?;
-    let size = build_call(module, "vector", &dims);
+    let size = graph::call(module, BuiltinId::Vector, &dims);
     let zero = match elem {
         Type::Scalar(ScalarType::Real) => Scalar::Real(0.0),
         Type::Scalar(ScalarType::Integer) => Scalar::Int(0),
@@ -2252,9 +2319,9 @@ fn expand(module: &mut Module, cell: Cell, shape: &[Dim], elem: &Type) -> Option
         _ => return None,
     };
     let zero = module.alloc(Node::Lit(zero));
-    let frame = build_call(module, "fill", &[zero, size]);
+    let frame = graph::call(module, BuiltinId::Fill, &[zero, size]);
     let yes = module.alloc(Node::Lit(Scalar::Bool(true)));
-    let value = tensor::broadcast(module, "ifelse", &[yes, cell.value, frame]);
+    let value = tensor::broadcast(module, BuiltinId::Ifelse, &[yes, cell.value, frame]);
     Some(Cell {
         value,
         shape: shape.to_vec(),

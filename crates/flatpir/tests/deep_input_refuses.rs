@@ -13,7 +13,7 @@ fn deep_annotated_graph_writes_on_a_small_stack() {
 
     let mut module = flatppl_flatpir::read("(%module (%public x) (%bind x 1))").unwrap();
     let (binding, mut rhs) = module.bindings().map(|(id, b)| (id, b.rhs)).next().unwrap();
-    let neg = module.intern("neg");
+    let neg = flatppl_core::BuiltinId::Neg;
     let depth = 4000;
     for _ in 0..depth {
         rhs = module.alloc(Node::Call(Call {

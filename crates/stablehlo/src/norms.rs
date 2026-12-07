@@ -423,7 +423,7 @@ pub(crate) fn lower_cumulative(
     if n == 0 {
         return Ok(xs);
     }
-    if e.restrict_enzyme_compatible() && which == Cumulative::Prod && xs.elem == ElemKind::Complex {
+    if e.refuse_for_enzyme() && which == Cumulative::Prod && xs.elem == ElemKind::Complex {
         return Err(EmitError::at(
             id,
             "complex cumprod has no qualified Enzyme derivative lowering",

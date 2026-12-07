@@ -23,6 +23,7 @@ fn convert(json: &str) -> String {
 fn single_axis_unbinned_embeds_table_domain_and_observes_column() {
     let text = convert(
         r#"{
+            "metadata":{"hs3_version":"0.2"},
             "distributions":[{"name":"g","type":"gaussian_dist","mean":"mu","sigma":"s","x":"m"}],
             "data":[{"name":"obs","type":"unbinned",
                      "axes":[{"name":"m","min":-3.0,"max":3.0}],
@@ -52,6 +53,7 @@ fn single_axis_unbinned_embeds_table_domain_and_observes_column() {
 fn multi_axis_unbinned_embeds_multicolumn_table_and_observes_table() {
     let text = convert(
         r#"{
+            "metadata":{"hs3_version":"0.2"},
             "distributions":[
                 {"name":"prod","type":"product_dist","factors":["gx","gy"]},
                 {"name":"gx","type":"gaussian_dist","mean":"mux","sigma":"sx","x":"x"},
@@ -88,6 +90,7 @@ fn multi_axis_unbinned_embeds_multicolumn_table_and_observes_table() {
 fn axisless_multidim_unbinned_synthesizes_columns() {
     let text = convert(
         r#"{
+            "metadata":{"hs3_version":"0.2"},
             "distributions":[{"name":"g","type":"gaussian_dist","mean":"mu","sigma":"s","x":"gx"}],
             "data":[{"name":"obs","type":"unbinned","entries":[[1.0,2.0]]}],
             "parameter_points":[{"name":"n","entries":[
@@ -108,7 +111,7 @@ fn axisless_multidim_unbinned_synthesizes_columns() {
 // observed without an iid plate (HS3 §2.3 "point" data).
 #[test]
 fn point_datum_scalar_observation() {
-    let json = r#"{"distributions":[{"name":"g","type":"gaussian_dist","mean":"mu","sigma":"s","x":"x"}],
+    let json = r#"{"metadata":{"hs3_version":"0.2"},"distributions":[{"name":"g","type":"gaussian_dist","mean":"mu","sigma":"s","x":"x"}],
         "data":[{"name":"d","type":"point","value":1.27}],
         "likelihoods":[{"name":"L","distributions":["g"],"data":["d"]}],
         "parameter_points":[]}"#;
@@ -130,6 +133,7 @@ fn point_datum_scalar_observation() {
 fn binned_data_embeds_counts_table_and_domain() {
     let text = convert(
         r#"{
+            "metadata":{"hs3_version":"0.2"},
             "data":[{"name":"bd","type":"binned",
                      "axes":[{"name":"obs","min":0.0,"max":10.0}],
                      "contents":[5.0,7.0,3.0]}],

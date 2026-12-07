@@ -181,8 +181,31 @@ impl Interner {
         sym
     }
 
+    /// The symbol of `name` if it is interned. Never interns.
+    pub fn lookup(&self, name: &str) -> Option<Symbol> {
+        self.lookup.get(name).copied()
+    }
+
     /// Resolve a symbol back to its name. Panics on a symbol from another interner.
     pub fn resolve(&self, sym: Symbol) -> &str {
         &self.names[sym.index()]
+    }
+}
+
+/// A name a [`Module`](crate::Module) can spell: an interned [`Symbol`], or a
+/// built-in id whose spelling is static.
+pub trait Spelled: Copy {
+    fn spelling(self, interner: &Interner) -> &str;
+}
+
+impl Spelled for Symbol {
+    fn spelling(self, interner: &Interner) -> &str {
+        interner.resolve(self)
+    }
+}
+
+impl Spelled for crate::BuiltinId {
+    fn spelling(self, _: &Interner) -> &str {
+        self.name()
     }
 }

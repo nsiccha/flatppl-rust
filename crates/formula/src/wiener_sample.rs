@@ -279,7 +279,7 @@ fn function<const N: usize>(
     });
     let args = refs.map(|reference| b.m.alloc(Node::Ref(reference)));
     let result = body(b, args);
-    let head = b.sym("functionof");
+    let head = flatppl_core::BuiltinId::Functionof;
     let inputs = names
         .map(|name| b.sym(name))
         .into_iter()

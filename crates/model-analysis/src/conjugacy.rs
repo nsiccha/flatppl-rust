@@ -3,7 +3,17 @@
 use crate::{AnalysisError, references_latent};
 use flatppl_core::graph::{confirmed_non_scalar, expect_builtin_call, is_input_ref, resolve_ref};
 use flatppl_core::{Module, NodeId, Symbol};
-use flatppl_infer::constructors::{find_parameter, split_kernel_constructor};
+use flatppl_infer::constructors::find_parameter;
+
+/// The constructor's spelling and its bound arguments. The conjugate rows here
+/// still match on the spelling.
+pub(crate) fn split_kernel_constructor(
+    m: &mut Module,
+    node: NodeId,
+) -> Option<(Symbol, Vec<(Symbol, NodeId)>)> {
+    let (id, args) = flatppl_infer::constructors::split_kernel_constructor(m, node)?;
+    Some((m.intern(id.name()), args))
+}
 
 /// How the latent reaches the conjugating parameter. Normal takes a standard
 /// deviation, so a prior on its variance must reach `sigma` through `sqrt`.

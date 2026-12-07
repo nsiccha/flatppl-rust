@@ -1101,10 +1101,7 @@ impl<'m> Lowerer<'m> {
     }
 
     fn head_name(&self, call: &Call) -> Option<&'m str> {
-        match call.head {
-            CallHead::Builtin(sym) => Some(self.m.resolve(sym)),
-            CallHead::User(_) => None,
-        }
+        call.head.bare_name(self.m)
     }
 
     fn head_is(&self, call: &Call, name: &str) -> bool {

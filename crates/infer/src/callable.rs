@@ -1,5 +1,6 @@
 //! Ordinary call interfaces, independent of argument domains.
 
+use flatppl_core::BuiltinId;
 use flatppl_core::{CallHead, Inputs, Node, NodeId, RefNs, Scalar, Type};
 
 use crate::catalogue::{Arity, Sig, builtin, sig_arity, sig_param_names};
@@ -62,7 +63,9 @@ pub(crate) fn interface(inf: &Inferencer<'_, '_>, mut node: NodeId) -> Option<In
                 });
             }
             Node::Call(call) => {
-                if let Some(inputs) = &call.inputs {
+                if call.is_reification()
+                    && let Some(inputs) = &call.inputs
+                {
                     let (entries, ordered) = match inputs {
                         Inputs::Spec(entries) => (entries.as_ref(), true),
                         Inputs::Auto => (inf.auto_inputs_of(node)?, false),
@@ -101,10 +104,10 @@ pub(crate) fn interface(inf: &Inferencer<'_, '_>, mut node: NodeId) -> Option<In
                         let Node::Lit(Scalar::Int(index)) = m.node(*call.args.get(1)?) else {
                             return None;
                         };
-                        let index = index.checked_sub(i64::from(m.resolve(head) == "get"))?;
-                        if m.resolve(op) == "tuple" {
+                        let index = index.checked_sub(i64::from(head == BuiltinId::Get))?;
+                        if op == BuiltinId::Tuple {
                             node = *value.args.get(usize::try_from(index).ok()?)?;
-                        } else if m.resolve(op) == "disintegrate" && index == 0 {
+                        } else if op == BuiltinId::Disintegrate && index == 0 {
                             let Type::Kernel { inputs, .. } = inf.lookup_type(node)? else {
                                 return None;
                             };

@@ -41,7 +41,7 @@ and cached URLs use the existing file-access and bundle rules.
 The separate [`flatppl-python-api`](../python-api) crate maps this API into PyO3 classes for the [Python package](https://github.com/flatppl/flatppl-python).
 
 `Context::import_pyhf(json, options, name, source_path)` converts a pyhf model or
-workspace using `flatppl-hs3` and returns an ordinary context-owned module. The host
+workspace using `flatppl-pyhf` and returns an ordinary context-owned module. The host
 supplies JSON text and handles any file IO. `LoadedModule::source()` exposes the
 generated FlatPPL. Register the module and write explicit queries for its expected
 counts or likelihood. Model-only documents expose observations as external inputs.

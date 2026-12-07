@@ -25,8 +25,7 @@ impl Emitter<'_> {
             }
             _ => return None,
         };
-        let (module, member) = flatppl_determinizer::standard_function(self.m, callee)?;
-        (module == "ext-linear-algebra" && member == "eigen").then_some((args, broadcast))
+        (self.member(callee)? == MemberId::ExtLinearAlgebra(La::Eigen)).then_some((args, broadcast))
     }
 
     pub(super) fn lower_eigen_record(
@@ -67,8 +66,8 @@ impl Emitter<'_> {
         args: &[NodeId],
         broadcast: bool,
     ) -> Option<Result<Value, EmitError>> {
-        let (module, member) = flatppl_determinizer::standard_function(self.m, callee)?;
-        if module != "ext-linear-algebra" || !matches!(member.as_str(), "eigmax" | "eigmin") {
+        let member = self.member(callee)?;
+        if !matches!(member, MemberId::ExtLinearAlgebra(La::Eigmax | La::Eigmin)) {
             return None;
         }
         Some((|| {
@@ -86,7 +85,7 @@ impl Emitter<'_> {
                     },
                 );
             }
-            let value = if member == "eigmax" {
+            let value = if member == MemberId::ExtLinearAlgebra(La::Eigmax) {
                 self.reduce_max(&values)
             } else {
                 self.reduce_min(&values)

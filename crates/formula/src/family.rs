@@ -405,7 +405,7 @@ impl Family {
                 },
                 true,
             );
-            let head = b.sym("functionof");
+            let head = flatppl_core::BuiltinId::Functionof;
             let kernel = b.m.alloc(Node::Call(Call {
                 head: CallHead::Builtin(head),
                 args: vec![law].into(),

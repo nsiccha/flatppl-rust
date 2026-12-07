@@ -165,7 +165,7 @@ pub(crate) fn law(b: &mut Builder<'_>, mu: NodeId, forecast: bool) -> NodeId {
     };
     let center = conditional_mean(b, mu, previous_mu, phi, y);
     let normal = b.call("Normal", &[center, sd]);
-    let head = b.sym("functionof");
+    let head = flatppl_core::BuiltinId::Functionof;
     let state_argument = b.sym("previous_y");
     let row_argument = b.sym("row");
     let step = b.m.alloc(Node::Call(Call {
@@ -208,7 +208,7 @@ pub(crate) fn pointwise(b: &mut Builder<'_>, mu: NodeId, forecast: bool) -> Node
     let [observed, loc, scale] = [value, center_ref, sd_ref].map(|r| b.m.alloc(Node::Ref(r)));
     let normal = b.call("Normal", &[loc, scale]);
     let score = b.call("logdensityof", &[normal, observed]);
-    let head = b.sym("functionof");
+    let head = flatppl_core::BuiltinId::Functionof;
     let score = b.m.alloc(Node::Call(Call {
         head: CallHead::Builtin(head),
         args: Box::new([score]),

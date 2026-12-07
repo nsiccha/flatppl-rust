@@ -5,7 +5,8 @@ use std::mem::{Discriminant, discriminant};
 
 use flatppl_core::graph::{build_call, fold_add};
 use flatppl_core::{
-    Call, CallHead, Dim, Idx, Module, NamedKind, Node, NodeId, Scalar, ScalarType, Symbol, Type,
+    BuiltinId, Call, CallHead, Dim, Idx, Module, NamedKind, Node, NodeId, Scalar, ScalarType,
+    Symbol, Type,
 };
 
 /// Only inspect scoring operations created by the partition. User expressions
@@ -13,7 +14,7 @@ use flatppl_core::{
 enum Column<'a> {
     Scalar(ScalarType),
     Cell(NodeId, NodeId),
-    Apply(Symbol, &'a Call),
+    Apply(BuiltinId, &'a Call),
     Constant(Symbol),
     Whole(NodeId),
 }
@@ -70,7 +71,7 @@ fn column(m: &Module, id: NodeId, original_nodes: usize) -> Column<'_> {
 enum Shape {
     Scalar(Discriminant<ScalarType>),
     Cells(NodeId),
-    Call(Symbol, Vec<usize>, Vec<Symbol>),
+    Call(BuiltinId, Vec<usize>, Vec<Symbol>),
     Constant(Symbol),
     Whole(NodeId),
 }
@@ -203,6 +204,7 @@ impl Stacks {
                 if operands.iter().all(|(_, varies)| !varies) {
                     return Some((first, false));
                 }
+                let op = m.intern(op.name());
                 let mut args = vec![m.alloc(Node::Const(op))];
                 for (index, (value, varies)) in operands.into_iter().enumerate() {
                     if !varies
@@ -221,7 +223,7 @@ impl Stacks {
                         arg.value = value;
                     }
                 }
-                broadcast.head = CallHead::Builtin(m.intern("broadcast"));
+                broadcast.head = CallHead::Builtin(flatppl_core::BuiltinId::Broadcast);
                 broadcast.args = args.into();
                 m.alloc(Node::Call(broadcast))
             }

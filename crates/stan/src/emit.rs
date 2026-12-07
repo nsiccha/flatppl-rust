@@ -272,6 +272,8 @@ pub(crate) struct Emitter<'m> {
     flat: Option<Flat>,
     /// Restrict law rows to each law's general pattern (a `joint`'s parts).
     general_rows: bool,
+    /// A truncated law needs a Stan distribution with a CDF.
+    needs_cdf: bool,
     /// Set while printing an observed value: `splitblocks(A, [1, n])` is
     /// then A, its rows in order.
     rows_ok: bool,
@@ -302,7 +304,9 @@ pub(crate) struct Emitter<'m> {
     /// A copy of the module for instantiating function bodies.
     scratch: Option<Module>,
     /// (function, argument types) → Stan function and its captured names.
-    fn_memo: HashMap<(NodeId, String), (String, Vec<String>)>,
+    fn_memo: HashMap<(NodeId, String), functions::FnInstance>,
+    /// Module-level result types resolved while specializing callbacks.
+    emitted_types: HashMap<NodeId, Type>,
     /// Function text (name left out) → its Stan name.
     fn_texts: HashMap<String, String>,
     /// Function parameters lifted over whole arrays (see `aggregate::lift`).
@@ -494,6 +498,7 @@ impl<'m> Emitter<'m> {
             owner: None,
             flat: None,
             general_rows: false,
+            needs_cdf: false,
             rows_ok: false,
             selects: HashMap::new(),
             filter_counts: HashMap::new(),
@@ -507,6 +512,7 @@ impl<'m> Emitter<'m> {
             scans: HashMap::new(),
             scratch: None,
             fn_memo: HashMap::new(),
+            emitted_types: HashMap::new(),
             fn_texts: HashMap::new(),
             vlocals: None,
             sizes,
@@ -537,6 +543,7 @@ impl<'m> Emitter<'m> {
             .last()
             .and_then(|s| s.get(&id).cloned())
             .or_else(|| self.fctx.as_ref().and_then(|c| c.scoped.get(&id).cloned()))
+            .or_else(|| self.emitted_types.get(&id).cloned())
             .or_else(|| self.m.type_of(id).cloned())
     }
 
@@ -594,10 +601,7 @@ impl<'m> Emitter<'m> {
 
     fn head(&self, id: NodeId) -> Option<&'m str> {
         match self.m.node(id) {
-            Node::Call(c) => match c.head {
-                CallHead::Builtin(h) => Some(self.m.resolve(h)),
-                CallHead::User(_) => Some("%call"),
-            },
+            Node::Call(c) => Some(c.head.bare_name(self.m).unwrap_or("%call")),
             _ => None,
         }
     }
@@ -1394,6 +1398,9 @@ impl<'m> Emitter<'m> {
     }
 
     fn expr(&mut self, id: NodeId) -> Result<Ex> {
+        if let Some(functions::InlineArg::Value(e)) = self.bound_object(id) {
+            return Ok(e);
+        }
         if let Some(e) = self.fctx.as_ref().and_then(|c| c.lifted.get(&id)) {
             return Ok(e.clone());
         }
@@ -1548,13 +1555,18 @@ impl<'m> Emitter<'m> {
                 self.outer_size_at(*i, entry)
             }
             ("get", [x, sel @ ..]) => self.get(id, *x, sel),
+            ("sum", [x]) if self.shape(*x).is_some_and(|s| s.int && s.rank > 1) => {
+                let values = self.expr(*x)?;
+                Ok(Ex::atom(format!("sum(to_array_1d({}))", values.s)))
+            }
             ("vector", elems) => self.vector(id, elems),
             ("ones" | "zeros", [n])
                 if self.shape(id)
                     == Some(Shape {
                         rank: 1,
                         int: false,
-                    }) =>
+                    })
+                    && self.shape(*n).is_some_and(|s| s.rank == 0) =>
             {
                 let size = self.expr(*n)?;
                 self.table_fn(id, head, None, vec![size])
@@ -1566,15 +1578,6 @@ impl<'m> Emitter<'m> {
                     return Err(Refusal::not_yet(Some(id), "a `fill` of a row vector"));
                 }
                 let v = self.expr(*x)?;
-                // `fill(x, k)` of a real vector is k copies of x (§07), typed
-                // as an array of vectors: `rep_matrix(x, k)` would give k
-                // columns of x.
-                if self.shape(*x).is_some_and(|s| s.rank == 1 && !s.int)
-                    && self.shape(*n).is_some_and(|s| s.rank == 0)
-                {
-                    let k = self.expr(*n)?;
-                    return Ok(Ex::atom(format!("rep_array({}, {})", v.s, k.s)));
-                }
                 self.filled(id, &v.at(P_ATOM), *n)
             }
             ("array", [v, size, order]) => self.rank3_array(id, *v, *size, *order),
@@ -1605,6 +1608,7 @@ impl<'m> Emitter<'m> {
             }
             ("colstack", [cols]) => self.stack(id, *cols, "append_col", false),
             ("rowstack", [rows]) => self.stack(id, *rows, "append_row", true),
+            ("joinblocks", [blocks]) => self.join_vector_blocks(id, *blocks),
             ("%call", _) => match self.is_user_call(id) {
                 Some(fun) => self.user_call(id, fun, &args),
                 None => self.module_call(id),
@@ -2191,9 +2195,45 @@ impl<'m> Emitter<'m> {
                 .iter()
                 .map(|&i| self.expr(i).map(|e| e.s))
                 .collect::<Result<_>>()?
+        } else if let Some(Type::Array { shape, .. }) = self.ty(n) {
+            let [Dim::Static(rank)] = &*shape else {
+                return Err(Refusal::not_yet(
+                    Some(n),
+                    "a fill with a runtime number of axes",
+                ));
+            };
+            if *rank > 5 {
+                return Err(Refusal::not_yet(Some(id), "a filled array of this rank"));
+            }
+            if self.head(r) == Some("sizeof")
+                && let [of] = self.call(r).unwrap().args[..]
+            {
+                let start = self.sizeof_form(of).map_or(0, |(_, from)| from);
+                let x = self.expr(of)?;
+                (1..=*rank as usize)
+                    .map(|i| format!("dims({})[{}]", x.s, start + i))
+                    .collect()
+            } else {
+                let sizes = self.expr(n)?.at(P_ATOM);
+                (1..=*rank).map(|i| format!("{sizes}[{i}]")).collect()
+            }
         } else {
             vec![self.expr(n)?.s]
         };
+        if matches!(self.ty(id), Some(Type::Array { elem, .. }) if matches!(*elem, Type::Array { .. }))
+        {
+            // §07 copies the whole value into each cell, including a vector-valued cell.
+            if !(1..=3).contains(&extents.len()) {
+                return Err(Refusal::not_yet(
+                    Some(id),
+                    "an array-valued fill of this rank",
+                ));
+            }
+            return Ok(Ex::atom(format!(
+                "rep_array({value}, {})",
+                extents.join(", ")
+            )));
+        }
         // An integer literal under a real result reads as a real literal.
         let value = if !sh.int && value.parse::<i64>().is_ok() {
             format!("{value}.0")
@@ -2201,15 +2241,24 @@ impl<'m> Emitter<'m> {
             value.to_string()
         };
         // Rank 3 is `array[S] matrix[K, B]`, as `array(v, [S, K, B])` is.
-        if let (3, false, [s, k, b]) = (sh.rank, sh.int, extents.as_slice()) {
+        if let (false, [s, k, b]) = (sh.int, extents.as_slice()) {
             return Ok(Ex::atom(format!(
                 "rep_array(rep_matrix({value}, {k}, {b}), {s})"
             )));
         }
-        let f = match (sh.rank, sh.int) {
+        let f = match (extents.len(), sh.int) {
             (1, false) => "rep_vector",
             (2, false) => "rep_matrix",
-            (_, true) => "rep_array",
+            (1..=3, true) => "rep_array",
+            (4 | 5, true) => {
+                // Stan's rep_array takes up to three extents or an existing array.
+                let (outer, inner) = extents.split_at(3);
+                return Ok(Ex::atom(format!(
+                    "rep_array(rep_array({value}, {}), {})",
+                    inner.join(", "),
+                    outer.join(", ")
+                )));
+            }
             _ => return Err(Refusal::not_yet(Some(id), "a filled array of this rank")),
         };
         Ok(Ex::atom(format!("{f}({value}, {})", extents.join(", "))))
@@ -2225,16 +2274,14 @@ impl<'m> Emitter<'m> {
                 None => "stacked".to_string(),
             };
             let refused = Refusal::not_yet(Some(id), "a stacked array");
-            if matches!(&self.owner, Some((_, root)) if *root == id) {
-                return Err(refused);
-            }
             // A declared `array[K] vector[M]`: one row (column) per step.
-            if let Ok(e) = self.expr(original)
+            if let e = self.expr(original)?
                 && let Some(t) = self.decls.get(&e.s).cloned()
                 && t.array.len() == 1
                 && matches!(t.base, "vector" | "complex_vector")
                 && t.dims.len() == 1
             {
+                self.refresh_type(id);
                 let fixed = self.m.phase_of(id) == Some(Phase::Fixed);
                 let stan = self.fresh(&base);
                 let decl = self.declare(id, None, false, &stan, &[])?;
@@ -2337,6 +2384,12 @@ impl<'m> Emitter<'m> {
             {
                 let f = f.to_string();
                 let cols = self.scan_table(scan)?;
+                if !self.ty(id).as_ref().is_some_and(functions::concrete)
+                    && let Some(ty) = self.scan_column_type(scan, &f)
+                    && let Some(ctx) = &mut self.fctx
+                {
+                    ctx.scoped.insert(id, ty);
+                }
                 return cols
                     .get(&f)
                     .map(|s| Ex::atom(s.clone()))

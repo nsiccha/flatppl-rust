@@ -44,7 +44,7 @@ fn shared_node_visited_once() {
     // against re-visiting it (the arena is a DAG).
     let mut m = Module::new();
     let lit = m.alloc(Node::Lit(Scalar::Real(1.0)));
-    let add = m.intern("add");
+    let add = flatppl_core::BuiltinId::Add;
     let call = m.alloc(Node::Call(Call {
         head: CallHead::Builtin(add),
         args: Box::new([lit, lit]),
@@ -79,7 +79,7 @@ fn auto_inputs_boundary_ref_counts_as_use() {
     });
 
     let body = m.alloc(Node::Lit(Scalar::Real(0.0)));
-    let functionof = m.intern("functionof");
+    let functionof = flatppl_core::BuiltinId::Functionof;
     let f_call = m.alloc(Node::Call(Call {
         head: CallHead::Builtin(functionof),
         args: Box::new([body]),

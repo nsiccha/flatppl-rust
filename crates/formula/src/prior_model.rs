@@ -120,7 +120,7 @@ fn record_kernel(b: &mut Builder<'_>, measure: NodeId, preceding: &[String]) -> 
     };
     let value = b.m.alloc(Node::Ref(point));
     let body = read_fields(b, measure, preceding, value, &mut HashMap::new());
-    let head = b.sym("functionof");
+    let head = flatppl_core::BuiltinId::Functionof;
     let label = b.sym("point");
     b.m.alloc(Node::Call(Call {
         head: CallHead::Builtin(head),

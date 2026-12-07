@@ -3,16 +3,16 @@
 //! `bandedmat`), "Membership, filtering, and bin selection" (`selectbins`,
 //! `filter`) and "Binning" (`bincounts`).
 //!
-//! StableHLO shapes are static, so every size these heads read must be written
-//! as a literal or be a static operand extent. An array of arrays (§03 "Vectors
-//! of vectors are not interpreted as matrices") lowers to the same tensor as a
-//! matrix, so its nesting is read from the inferred type.
+//! StableHLO shapes are static, so these operations need fixed sizes.
+//! An array of arrays (§03 "Vectors of vectors are not interpreted as matrices")
+//! lowers to the same tensor as a matrix, so its nesting is read from the inferred type.
 
+use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{CallHead, Node, NodeId, Scalar, Type};
 
 use crate::emitter::{Axes, Emitter};
 use crate::mlir::{ElemKind, MlirTy, Value};
-use crate::ops::{args_exact, get_literal_value, linspace_points};
+use crate::ops::{args_exact, get_literal_value, linspace_points, static_length};
 use crate::refuse::EmitError;
 
 fn unbatched(e: &Emitter, id: NodeId, v: &Value, head: &str) -> Result<(), EmitError> {
@@ -44,28 +44,82 @@ fn static_dims(id: NodeId, ty: MlirTy, head: &str) -> Result<Vec<u64>, EmitError
     }
 }
 
-/// A positive size written as an integer literal or a vector of them.
-fn written_sizes(e: &Emitter, id: NodeId, node: NodeId, head: &str) -> Result<Vec<u64>, EmitError> {
-    let one = |n: NodeId| match e.node(n) {
-        Node::Lit(Scalar::Int(k)) if *k > 0 => u64::try_from(*k).ok(),
-        _ => None,
-    };
-    let sizes = match e.node(node) {
-        Node::Call(c) if matches!(c.head, CallHead::Builtin(h) if e.resolve(h) == "vector") => {
-            c.args.iter().map(|&a| one(a)).collect::<Option<Vec<_>>>()
+fn written_zero(e: &Emitter, node: NodeId) -> bool {
+    matches!(e.node(e.resolve_ref_one(node)), Node::Lit(Scalar::Int(0)))
+}
+
+/// Read a scalar extent as shape metadata. Written sizes are positive, and
+/// an extent computed from data may be zero.
+pub(crate) fn fixed_extent(e: &mut Emitter, node: NodeId, head: &str) -> Result<u64, EmitError> {
+    let extent = match e.unbound_node(node) {
+        Some(Node::Lit(Scalar::Int(n))) => u64::try_from(*n).ok(),
+        Some(Node::Call(c))
+            if c.head == CallHead::Builtin(BuiltinId::Lengthof) && c.named.is_empty() =>
+        {
+            let [value] = args_exact(node, &c.args)?;
+            Some(static_length(e, node, value)?)
         }
-        Node::Packed(flatppl_core::Packed::Int(v)) => v
-            .iter()
-            .map(|&k| (k > 0).then(|| u64::try_from(k).ok()).flatten())
-            .collect::<Option<Vec<_>>>(),
-        _ => one(node).map(|k| vec![k]),
-    };
-    sizes.ok_or_else(|| {
+        _ => {
+            let value = e.lower_node(node)?;
+            e.constant_extent(&value)
+        }
+    }
+    .ok_or_else(|| {
         EmitError::at(
-            id,
-            format!("`{head}` needs its size written as positive integer literals (StableHLO shapes are static)"),
+            node,
+            format!("`{head}` requires a statically known integer size"),
         )
-    })
+    })?;
+    if extent == 0 && written_zero(e, node) {
+        return Err(EmitError::at(
+            node,
+            format!("a written `{head}` size must be positive"),
+        ));
+    }
+    Ok(extent)
+}
+
+fn fixed_sizes(e: &mut Emitter, node: NodeId, head: &str) -> Result<Vec<u64>, EmitError> {
+    if matches!(e.type_of(node), Some(Type::Scalar(_))) {
+        return Ok(vec![fixed_extent(e, node, head)?]);
+    }
+    if let Some(Node::Call(c)) = e.unbound_node(node)
+        && c.head == CallHead::Builtin(BuiltinId::Vector)
+        && c.named.is_empty()
+    {
+        return c
+            .args
+            .iter()
+            .map(|&axis| fixed_extent(e, axis, head))
+            .collect();
+    }
+    let value = e.lower_node(node)?;
+    let axes = e.constant_integer_vector(&value).ok_or_else(|| {
+        EmitError::at(
+            node,
+            format!("`{head}` requires statically known integer sizes"),
+        )
+    })?;
+    // An earlier output can have materialized the written size vector.
+    if axes.contains(&0)
+        && let Node::Call(c) = e.node(e.resolve_ref_one(node))
+        && c.head == CallHead::Builtin(BuiltinId::Vector)
+        && axes
+            .iter()
+            .zip(&c.args)
+            .any(|(&n, &axis)| n == 0 && written_zero(e, axis))
+    {
+        return Err(EmitError::at(
+            node,
+            format!("a written `{head}` size must be positive"),
+        ));
+    }
+    axes.into_iter()
+        .map(|n| {
+            u64::try_from(n)
+                .map_err(|_| EmitError::at(node, format!("`{head}` size cannot be negative")))
+        })
+        .collect()
 }
 
 /// The outer and inner ranks of an operand's inferred type: `(rank, 0)` for a plain
@@ -114,9 +168,13 @@ pub(crate) fn lower_onehot(
     args: &[NodeId],
 ) -> Result<Value, EmitError> {
     let [i, n] = args_exact(id, args)?;
-    let [n] = written_sizes(e, id, n, "onehot")?[..] else {
-        return Err(EmitError::at(id, "`onehot` takes a scalar length"));
-    };
+    let n = fixed_extent(e, n, "onehot")?;
+    if n == 0 {
+        return Err(EmitError::at(
+            id,
+            "onehot: an empty vector has no valid basis index",
+        ));
+    }
     let i = e.lower_node(i)?;
     unbatched(e, id, &i, "onehot")?;
     if e.cell_ty(&i) != MlirTy::Scalar {
@@ -164,7 +222,7 @@ pub(crate) fn lower_tile(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result
     let [a, size] = args_exact(id, args)?;
     let v = e.lower_node(a)?;
     let d = dims(e, id, &v, "tile")?;
-    let n = written_sizes(e, id, size, "tile")?;
+    let n = fixed_sizes(e, size, "tile")?;
     plain(e, id, a, "tile")?;
     if d.is_empty() || n.len() != d.len() {
         return Err(EmitError::at(
@@ -189,7 +247,7 @@ pub(crate) fn lower_splitblocks(
     let [a, blocks] = args_exact(id, args)?;
     let v = e.lower_node(a)?;
     let d = dims(e, id, &v, "splitblocks")?;
-    let b = written_sizes(e, id, blocks, "splitblocks")?;
+    let b = fixed_sizes(e, blocks, "splitblocks")?;
     plain(e, id, a, "splitblocks")?;
     if d.is_empty() || b.len() != d.len() {
         return Err(EmitError::at(
@@ -197,7 +255,7 @@ pub(crate) fn lower_splitblocks(
             "`splitblocks` needs one block size per axis of an array",
         ));
     }
-    if d.iter().zip(&b).any(|(m, k)| m % k != 0) {
+    if d.iter().zip(&b).any(|(m, k)| *k == 0 || m % k != 0) {
         return Err(EmitError::at(
             id,
             "splitblocks: each axis must be divisible by its block size (spec §07)",
@@ -280,10 +338,10 @@ pub(crate) fn lower_partition(
         return Err(EmitError::at(id, "`partition` splits a vector"));
     };
     plain(e, id, xs, "partition")?;
-    let sizes = written_sizes(e, id, spec, "partition")?;
-    let n = sizes[0];
-    let k = if sizes.len() == 1 {
-        if len % n != 0 {
+    let sizes = fixed_sizes(e, spec, "partition")?;
+    let n = sizes.first().copied().unwrap_or(0);
+    let k = if e.node_ty(spec)?.0 == MlirTy::Scalar {
+        if n == 0 || len % n != 0 {
             return Err(EmitError::at(
                 id,
                 format!(
@@ -397,9 +455,11 @@ pub(crate) fn lower_bandedmat(
     let [k] = dims(e, id, &v, "bandedmat")?[..] else {
         return Err(EmitError::at(id, "`bandedmat` takes a vector (spec §07)"));
     };
-    let [m] = written_sizes(e, id, rows, "bandedmat")?[..] else {
-        return Err(EmitError::at(id, "`bandedmat` takes a scalar row count"));
-    };
+    let m = fixed_extent(e, rows, "bandedmat")?;
+    if m == 0 {
+        let empty = e.slice(&v, &[0], &[0], &[1]);
+        return Ok(e.reshape(&empty, tensor(&[0, k.saturating_sub(1)])));
+    }
     let row = e.reshape(&v, tensor(&[1, k]));
     let mut acc: Option<Value> = None;
     for i in 0..m {
@@ -562,10 +622,7 @@ fn fixed_reals(e: &mut Emitter, node: NodeId) -> Option<Vec<f64>> {
     };
     let head = match e.node(node).clone() {
         Node::Const(s) => Some((e.resolve(s).to_owned(), Vec::new())),
-        Node::Call(c) => match c.head {
-            CallHead::Builtin(h) => Some((e.resolve(h).to_owned(), c.args.to_vec())),
-            CallHead::User(_) => None,
-        },
+        Node::Call(c) => e.head_name(c.head).map(|h| (h.to_owned(), c.args.to_vec())),
         _ => None,
     };
     match head.as_ref().map(|(h, a)| (h.as_str(), &a[..])) {
@@ -573,7 +630,7 @@ fn fixed_reals(e: &mut Emitter, node: NodeId) -> Option<Vec<f64>> {
         Some(("neg", &[x])) => return scalar(e, x).map(|x| vec![-x]),
         Some(("vector", args)) => return args.iter().map(|&a| scalar(e, a)).collect(),
         Some(("extlinspace", args)) => {
-            let points = linspace_points(e, node, args, true).ok()?;
+            let points = linspace_points(e, node, args).ok()?;
             let mut edges = vec![f64::NEG_INFINITY];
             edges.extend(e.constant_reals(&points)?);
             edges.push(f64::INFINITY);
@@ -602,14 +659,19 @@ fn region_bounds(
     };
     let resolved = e.resolve_ref_one(region);
     match e.node(resolved).clone() {
-        Node::Const(s) => match e.resolve(s) {
-            "reals" => Ok((f64::NEG_INFINITY, false, f64::INFINITY)),
-            "posreals" => Ok((0.0, true, f64::INFINITY)),
-            "nonnegreals" => Ok((0.0, false, f64::INFINITY)),
-            "unitinterval" => Ok((0.0, false, 1.0)),
-            other => Err(EmitError::at(
+        Node::Const(s) => match e.const_ref(resolved) {
+            Some(ConstRef::Builtin(BuiltinId::Reals)) => {
+                Ok((f64::NEG_INFINITY, false, f64::INFINITY))
+            }
+            Some(ConstRef::Builtin(BuiltinId::Posreals)) => Ok((0.0, true, f64::INFINITY)),
+            Some(ConstRef::Builtin(BuiltinId::Nonnegreals)) => Ok((0.0, false, f64::INFINITY)),
+            Some(ConstRef::Builtin(BuiltinId::Unitinterval)) => Ok((0.0, false, 1.0)),
+            _ => Err(EmitError::at(
                 id,
-                format!("selectbins: region `{other}` is not an interval of reals"),
+                format!(
+                    "selectbins: region `{}` is not an interval of reals",
+                    e.resolve(s)
+                ),
             )),
         },
         Node::Call(c)

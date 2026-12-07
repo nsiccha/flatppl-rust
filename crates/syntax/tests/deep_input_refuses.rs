@@ -58,7 +58,9 @@ fn nested_expression_productions_use_a_bounded_native_stack() {
                     panic!("missing wrapper {i}")
                 };
                 match call.head {
-                    CallHead::Builtin(sym) => assert_eq!(module.resolve(sym), expected),
+                    CallHead::Builtin(id) => assert_eq!(id.name(), expected),
+                    CallHead::Member(member) => assert_eq!(member.member(), expected),
+                    CallHead::Unresolved(sym) => assert_eq!(module.resolve(sym), expected),
                     CallHead::User(_) => assert_eq!(expected, "%call"),
                 }
                 id = if expected == "record" {

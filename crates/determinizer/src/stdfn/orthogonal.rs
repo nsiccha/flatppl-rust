@@ -1,6 +1,8 @@
 //! Three-term recurrence for the §09 orthogonal polynomials.
 
+use flatppl_core::BuiltinId;
 use flatppl_core::ScalarType;
+use flatppl_core::graph;
 use flatppl_core::graph::build_record;
 
 use super::*;
@@ -59,7 +61,7 @@ pub(super) fn lower(m: &mut Module, name: &str, degree: NodeId, x: NodeId) -> Op
         };
         (reference.name, *reference)
     });
-    let function = m.intern("functionof");
+    let function = flatppl_core::BuiltinId::Functionof;
     let callback = m.alloc(Node::Call(Call {
         head: CallHead::Builtin(function),
         args: Box::new([body]),
@@ -68,31 +70,31 @@ pub(super) fn lower(m: &mut Module, name: &str, degree: NodeId, x: NodeId) -> Op
     }));
     let count = n.unwrap_or(MAX_DEGREE) - 1;
     let indices: Vec<_> = (1..=count).map(|k| lit(m, k as f64)).collect();
-    let sequence = build_call(m, "vector", &indices);
-    let scan = build_call(m, "scan", &[callback, start, sequence, x]);
+    let sequence = graph::call(m, BuiltinId::Vector, &indices);
+    let scan = graph::call(m, BuiltinId::Scan, &[callback, start, sequence, x]);
     let column = field(m, scan, curr_name);
     if n.is_some() {
         let last = integer(m, count);
-        return Some(build_call(m, "get", &[column, last]));
+        return Some(graph::call(m, BuiltinId::Get, &[column, last]));
     }
 
     let zero = integer(m, 0);
     let one = integer(m, 1);
     let two = integer(m, 2);
     let max = integer(m, MAX_DEGREE);
-    let in_domain = build_call(m, "ge", &[degree, zero]);
-    let bounded = build_call(m, "le", &[degree, max]);
-    let valid = build_call(m, "land", &[in_domain, bounded]);
-    let capped = build_call(m, "min", &[degree, max]);
-    let safe = build_call(m, "max", &[capped, two]);
-    let index = build_call(m, "sub", &[safe, one]);
-    let result = build_call(m, "get", &[column, index]);
-    let positive = build_call(m, "gt", &[degree, zero]);
-    let initial = build_call(m, "ifelse", &[positive, first_degree, zero_degree]);
-    let recurrence = build_call(m, "ge", &[degree, two]);
-    let value = build_call(m, "ifelse", &[recurrence, result, initial]);
+    let in_domain = graph::call(m, BuiltinId::Ge, &[degree, zero]);
+    let bounded = graph::call(m, BuiltinId::Le, &[degree, max]);
+    let valid = graph::call(m, BuiltinId::Land, &[in_domain, bounded]);
+    let capped = graph::call(m, BuiltinId::Min, &[degree, max]);
+    let safe = graph::call(m, BuiltinId::Max, &[capped, two]);
+    let index = graph::call(m, BuiltinId::Sub, &[safe, one]);
+    let result = graph::call(m, BuiltinId::Get, &[column, index]);
+    let positive = graph::call(m, BuiltinId::Gt, &[degree, zero]);
+    let initial = graph::call(m, BuiltinId::Ifelse, &[positive, first_degree, zero_degree]);
+    let recurrence = graph::call(m, BuiltinId::Ge, &[degree, two]);
+    let value = graph::call(m, BuiltinId::Ifelse, &[recurrence, result, initial]);
     let nan = lit(m, f64::NAN);
-    Some(build_call(m, "ifelse", &[valid, value, nan]))
+    Some(graph::call(m, BuiltinId::Ifelse, &[valid, value, nan]))
 }
 
 fn step(m: &mut Module, name: &str, k: NodeId, x: NodeId, prev: NodeId, curr: NodeId) -> NodeId {
@@ -127,7 +129,7 @@ fn local(m: &mut Module, name: &str) -> NodeId {
 
 fn field(m: &mut Module, record: NodeId, name: flatppl_core::Symbol) -> NodeId {
     let key = m.alloc(Node::Lit(Scalar::Str(m.resolve(name).into())));
-    build_call(m, "get", &[record, key])
+    graph::call(m, BuiltinId::Get, &[record, key])
 }
 
 fn integer(m: &mut Module, value: i64) -> NodeId {

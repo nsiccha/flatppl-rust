@@ -1,11 +1,11 @@
 //! Expose small, fixed recurrences and record scan projections to the AD graph.
 
+use flatppl_core::BuiltinId;
+use flatppl_core::graph;
 use std::collections::{HashMap, HashSet};
 
 use flatppl_core::calling::reified_inputs;
-use flatppl_core::graph::{
-    build_call, build_record, expect_builtin_call, rebuild_with_children, resolve_ref_one,
-};
+use flatppl_core::graph::{build_record, rebuild_with_children, resolve_ref_one};
 use flatppl_core::{
     Binding, BindingId, DEFAULT_MAX_DEPTH, Dim, Module, Node, NodeId, Phase, Ref, RefNs, Scalar,
     Symbol, Type,
@@ -28,13 +28,13 @@ pub(super) fn lower(
         return Some(expansion);
     }
     let (function, initial, sequence, params) =
-        if let Some(call) = expect_builtin_call(module, node, "reduce") {
+        if let Some(call) = graph::expect_call(module, node, BuiltinId::Reduce) {
             let [function, sequence, params @ ..] = call.args.as_ref() else {
                 return None;
             };
             (*function, None, *sequence, params)
         } else {
-            let call = expect_builtin_call(module, node, "scan")?;
+            let call = graph::expect_call(module, node, BuiltinId::Scan)?;
             let [function, initial, sequence, params @ ..] = call.args.as_ref() else {
                 return None;
             };
@@ -69,7 +69,7 @@ pub(super) fn lower(
         states.push(state);
     }
     let result = if initial.is_some() {
-        build_call(module, "vector", &states)
+        graph::call(module, BuiltinId::Vector, &states)
     } else {
         state
     };
@@ -97,7 +97,7 @@ fn projected_scan(
     inputs: &HashSet<BindingId>,
     node: NodeId,
 ) -> Option<NodeId> {
-    let call = expect_builtin_call(module, node, "broadcast")?;
+    let call = graph::expect_call(module, node, BuiltinId::Broadcast)?;
     let &[project, scan] = call.args.as_ref() else {
         return None;
     };
@@ -126,7 +126,10 @@ fn projected_scan(
     let [formal] = projected.as_slice() else {
         return None;
     };
-    let [receiver, selector] = *expect_builtin_call(module, access, "get")?.args.as_ref() else {
+    let [receiver, selector] = *graph::expect_call(module, access, BuiltinId::Get)?
+        .args
+        .as_ref()
+    else {
         return None;
     };
     let Node::Ref(receiver) = module.node(receiver) else {
@@ -147,7 +150,7 @@ fn projected_scan(
     let scan = FixedScan::read(module, inputs, scan, length, expected)?;
     let mut staged = module.clone();
     let fields = scan.project(&mut staged, inputs, name)?;
-    let result = build_call(&mut staged, "vector", &fields);
+    let result = graph::call(&mut staged, BuiltinId::Vector, &fields);
     staged.set_type(result, output);
     *module = staged;
     Some(result)
@@ -158,7 +161,10 @@ fn indexed_record_scan(
     inputs: &HashSet<BindingId>,
     node: NodeId,
 ) -> Option<NodeId> {
-    let [row, selector] = *expect_builtin_call(module, node, "get")?.args.as_ref() else {
+    let [row, selector] = *graph::expect_call(module, node, BuiltinId::Get)?
+        .args
+        .as_ref()
+    else {
         return None;
     };
     let Node::Lit(Scalar::Str(field)) = module.node(selector) else {
@@ -166,17 +172,21 @@ fn indexed_record_scan(
     };
     let field = field.clone();
     let row = resolve_unpromoted(module, inputs, row)?;
-    let (table, index, get, base) = if let Some(call) = expect_builtin_call(module, row, "get") {
-        let [table, index] = *call.args.as_ref() else {
-            return None;
+    let (table, index, get, base) =
+        if let Some(call) = graph::expect_call(module, row, BuiltinId::Get) {
+            let [table, index] = *call.args.as_ref() else {
+                return None;
+            };
+            (table, index, BuiltinId::Get, 1)
+        } else {
+            let [table, index] = *graph::expect_call(module, row, BuiltinId::Get0)?
+                .args
+                .as_ref()
+            else {
+                return None;
+            };
+            (table, index, BuiltinId::Get0, 0)
         };
-        (table, index, "get", 1)
-    } else {
-        let [table, index] = *expect_builtin_call(module, row, "get0")?.args.as_ref() else {
-            return None;
-        };
-        (table, index, "get0", 0)
-    };
     let table = resolve_unpromoted(module, inputs, table)?;
     let table_type = module.type_of(table)?.clone();
     let Type::Table {
@@ -212,8 +222,8 @@ fn indexed_record_scan(
         *fields.last()?
     } else {
         let select = |module: &mut Module, values: &[NodeId]| {
-            let sequence = build_call(module, "vector", values);
-            build_call(module, get, &[sequence, index])
+            let sequence = graph::call(module, BuiltinId::Vector, values);
+            graph::call(module, get, &[sequence, index])
         };
         let result = match tensor::real_shape_of(&field_type)? {
             [] => select(&mut staged, &fields),
@@ -229,8 +239,8 @@ fn indexed_record_scan(
                         select(&mut staged, &values)
                     })
                     .collect();
-                let rows = build_call(&mut staged, "vector", &rows);
-                build_call(&mut staged, "rowstack", &[rows])
+                let rows = graph::call(&mut staged, BuiltinId::Vector, &rows);
+                graph::call(&mut staged, BuiltinId::Rowstack, &[rows])
             }
             _ => return None,
         };
@@ -254,6 +264,9 @@ fn array_scan(module: &mut Module, inputs: &HashSet<BindingId>, node: NodeId) ->
     if length == 0 || length > MAX_ARRAY_SCAN_STEPS {
         return None;
     }
+    if crate::companion_scan::operands(module, inputs, node).is_some() {
+        return None;
+    }
     let scan = FixedScan::read(module, inputs, node, length, elem.as_ref().clone())?;
     let output = module.type_of(node)?.clone();
     let mut staged = module.clone();
@@ -266,7 +279,7 @@ fn array_scan(module: &mut Module, inputs: &HashSet<BindingId>, node: NodeId) ->
         seeds = vec![(state, scan.state_type.clone())];
         states.push(state);
     }
-    let result = build_call(&mut staged, "vector", &states);
+    let result = graph::call(&mut staged, BuiltinId::Vector, &states);
     staged.set_type(result, output);
     *module = staged;
     Some(result)
@@ -290,7 +303,7 @@ impl FixedScan {
         length: u32,
         state_type: Type,
     ) -> Option<Self> {
-        let call = expect_builtin_call(module, node, "scan")?;
+        let call = graph::expect_call(module, node, BuiltinId::Scan)?;
         let [step, initial, sequence, params @ ..] = call.args.as_ref() else {
             return None;
         };
@@ -304,7 +317,7 @@ impl FixedScan {
             return None;
         }
         if matches!(state_type, Type::Record(_)) {
-            expect_builtin_call(module, body, "record")?;
+            graph::expect_call(module, body, BuiltinId::Record)?;
         }
         Some(Self {
             body,
@@ -348,7 +361,7 @@ impl FixedScan {
         let mut output = Vec::with_capacity(self.length as usize);
         for index in 1..=self.length {
             let next = self.step(module, inputs, state, index, &seeds)?;
-            let record = expect_builtin_call(module, next, "record")?;
+            let record = graph::expect_call(module, next, BuiltinId::Record)?;
             let fields = columns
                 .iter()
                 .map(|(name, _)| {
@@ -437,7 +450,7 @@ pub(super) fn callback(
     function: NodeId,
 ) -> Option<(NodeId, Vec<Ref>)> {
     let function = resolve_unpromoted(module, inputs, function)?;
-    let callable = expect_builtin_call(module, function, "functionof")?;
+    let callable = graph::expect_call(module, function, BuiltinId::Functionof)?;
     let [body] = *callable.args.as_ref() else {
         return None;
     };
@@ -448,7 +461,7 @@ pub(super) fn callback(
 
 fn element(module: &mut Module, vector: NodeId, index: u32) -> NodeId {
     let index = tensor::int(module, i64::from(index));
-    build_call(module, "get", &[vector, index])
+    graph::call(module, BuiltinId::Get, &[vector, index])
 }
 
 pub(super) fn substitute(
@@ -488,7 +501,7 @@ pub(super) fn substitute(
                 .iter()
                 .map(|&child| substitute(module, inputs, child, bindings, memo, depth + 1))
                 .collect::<Option<_>>()?;
-            if expect_builtin_call(module, node, "get").is_some()
+            if graph::expect_call(module, node, BuiltinId::Get).is_some()
                 && let [receiver, selector] = *args.as_slice()
                 && let Some(field) = record_field(module, inputs, receiver, selector)
             {
@@ -512,7 +525,7 @@ fn record_field(
         return None;
     };
     let receiver = resolve_unpromoted(module, inputs, receiver)?;
-    let record = expect_builtin_call(module, receiver, "record")?;
+    let record = graph::expect_call(module, receiver, BuiltinId::Record)?;
     record
         .named
         .iter()
