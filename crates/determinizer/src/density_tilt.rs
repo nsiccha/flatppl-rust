@@ -1,4 +1,5 @@
-//! Closed normalizers on ordered and zero-sum sets. Other bases retain the
+//! Closed normalizers on ordered and zero-sum sets, for `tilt` and for an iid
+//! law restricted to `ordered(n)` and normalized. Other bases retain the
 //! ordinary normalize/logweighted path.
 
 use super::*;
@@ -32,6 +33,9 @@ pub(crate) enum SetLaw {
 }
 
 pub(crate) fn on_set(m: &mut Module, node: NodeId) -> Result<Option<SetLaw>, RefuseError> {
+    if let Some(law) = ordered_restriction(m, node) {
+        return Ok(Some(law));
+    }
     let Some(call) = graph::expect_call(m, node, BuiltinId::Tilt) else {
         return Ok(None);
     };
@@ -58,19 +62,9 @@ pub(crate) fn on_set(m: &mut Module, node: NodeId) -> Result<Option<SetLaw>, Ref
             "tilt on ordered/zerosum requires a positive static size",
         )
     })?;
-    let (mut source, _) = resolve_ref_chain(m, source);
-    if let Some(law) = graph::expect_call(m, source, BuiltinId::Lawof) {
-        let Some(&value) = law.args.first() else {
-            return Ok(None);
-        };
-        source = resolve_ref_chain(m, value).0;
-        if let Some(measure) = draw_argument(m, source) {
-            source = resolve_ref_chain(m, measure).0;
-        }
-        if measure_reaches_draw(m, source, &[]) {
-            return Ok(None);
-        }
-    }
+    let Some(source) = drawn_source(m, source) else {
+        return Ok(None);
+    };
     if iid_static_size(m, source) != Some(n) {
         return Err(refuse(
             node,
@@ -78,38 +72,8 @@ pub(crate) fn on_set(m: &mut Module, node: NodeId) -> Result<Option<SetLaw>, Ref
             "tilt source must have the same static vector size as its base",
         ));
     }
-    let inner = graph::expect_call(m, source, BuiltinId::Iid)
-        .and_then(|c| c.args.first())
-        .copied();
-    if let Some(inner) = inner {
-        if let Some((_, parameters)) = normal_ctor(m, inner)
-            && let (Some(mu), Some(sigma)) = (
-                find_kwarg(m, &parameters, "mu"),
-                find_kwarg(m, &parameters, "sigma"),
-            )
-        {
-            return Ok(Some(SetLaw::IidNormal(NormalOnSet {
-                kind,
-                n,
-                mu,
-                sigma,
-                support,
-            })));
-        }
-        let (inner, _) = resolve_ref_chain(m, inner);
-        if matches!(kind, NormalSet::Ordered)
-            && matches!(m.type_of(inner), Some(Type::Measure { domain, mass: Mass::Normalized })
-                if matches!(domain.as_ref(), Type::Scalar(ScalarType::Real)))
-            && superposition_reference(m, inner, &mut Vec::new())
-                == Some(SuperpositionReference::Lebesgue)
-        {
-            return Ok(Some(SetLaw::OrderedIid {
-                source,
-                kernel: inner,
-                n,
-                support,
-            }));
-        }
+    if let Some(law) = iid_law(m, kind, source, n, support) {
+        return Ok(Some(law));
     }
     if matches!(kind, NormalSet::ZeroSum)
         && let Some((mu, sigma)) = broadcast_normal(m, source)
@@ -122,9 +86,9 @@ pub(crate) fn on_set(m: &mut Module, node: NodeId) -> Result<Option<SetLaw>, Ref
             support,
         })));
     }
-    let law = inner
-        .map(|inner| resolve_ref_chain(m, inner).0)
-        .unwrap_or(source);
+    let law = graph::expect_call(m, source, BuiltinId::Iid)
+        .and_then(|c| c.args.first())
+        .map_or(source, |&inner| resolve_ref_chain(m, inner).0);
     let law = builtin_op(m, law).map_or("source measure", BuiltinId::name);
     let reason = match kind {
         NormalSet::Ordered => {
@@ -135,6 +99,81 @@ pub(crate) fn on_set(m: &mut Module, node: NodeId) -> Result<Option<SetLaw>, Ref
         ),
     };
     Err(refuse(node, m, &reason))
+}
+
+/// `normalize(truncate(iid(D, n), ordered(n)))` for a continuous scalar `D`.
+/// The draws are exchangeable and tie with probability 0, so every strict
+/// ordering has mass `1/n!`. `None` without that proof.
+fn ordered_restriction(m: &mut Module, node: NodeId) -> Option<SetLaw> {
+    let [inner] = *graph::expect_call(m, node, BuiltinId::Normalize)?.args else {
+        return None;
+    };
+    let (inner, _) = resolve_ref_chain(m, inner);
+    let [source, support] = *graph::expect_call(m, inner, BuiltinId::Truncate)?.args else {
+        return None;
+    };
+    let (set, _) = resolve_ref_chain(m, support);
+    let [size] = *graph::expect_call(m, set, BuiltinId::Ordered)?.args else {
+        return None;
+    };
+    let source = drawn_source(m, source)?;
+    let n = iid_static_size(m, source).filter(|&n| n > 0)?;
+    if flatppl_infer::fixed_int_value(m, size) != i64::try_from(n).ok() {
+        return None;
+    }
+    iid_law(m, NormalSet::Ordered, source, n, support)
+}
+
+/// The measure that `source` names. A `lawof` is read through to the measure of
+/// its draw, unless that measure depends on another draw.
+fn drawn_source(m: &mut Module, source: NodeId) -> Option<NodeId> {
+    let (source, _) = resolve_ref_chain(m, source);
+    let Some(law) = graph::expect_call(m, source, BuiltinId::Lawof) else {
+        return Some(source);
+    };
+    let (mut source, _) = resolve_ref_chain(m, *law.args.first()?);
+    if let Some(measure) = draw_argument(m, source) {
+        source = resolve_ref_chain(m, measure).0;
+    }
+    (!measure_reaches_draw(m, source, &[])).then_some(source)
+}
+
+fn iid_law(
+    m: &mut Module,
+    kind: NormalSet,
+    source: NodeId,
+    n: usize,
+    support: NodeId,
+) -> Option<SetLaw> {
+    let &inner = graph::expect_call(m, source, BuiltinId::Iid)?
+        .args
+        .first()?;
+    if let Some((_, parameters)) = normal_ctor(m, inner)
+        && let (Some(mu), Some(sigma)) = (
+            find_kwarg(m, &parameters, "mu"),
+            find_kwarg(m, &parameters, "sigma"),
+        )
+    {
+        return Some(SetLaw::IidNormal(NormalOnSet {
+            kind,
+            n,
+            mu,
+            sigma,
+            support,
+        }));
+    }
+    let (inner, _) = resolve_ref_chain(m, inner);
+    (matches!(kind, NormalSet::Ordered)
+        && matches!(m.type_of(inner), Some(Type::Measure { domain, mass: Mass::Normalized })
+            if matches!(domain.as_ref(), Type::Scalar(ScalarType::Real)))
+        && superposition_reference(m, inner, &mut Vec::new())
+            == Some(SuperpositionReference::Lebesgue))
+    .then_some(SetLaw::OrderedIid {
+        source,
+        kernel: inner,
+        n,
+        support,
+    })
 }
 
 fn broadcast_normal(m: &mut Module, source: NodeId) -> Option<(NodeId, NodeId)> {
@@ -158,20 +197,7 @@ pub(super) fn lower_density(
         return exponential_tilt::density(m, law, point);
     }
     if let Some(law) = on_set(m, node)? {
-        return match law {
-            SetLaw::IidNormal(normal) => Ok(normal_density(m, normal, point)),
-            SetLaw::ZeroSumNormals(normal) => Ok(zerosum_density(m, normal, point)),
-            SetLaw::OrderedIid {
-                source, n, support, ..
-            } => {
-                let density = lower_measure_density(m, source, point)?;
-                let n = m.alloc(Node::Lit(Scalar::Real(n as f64 + 1.0)));
-                let constant = graph::call(m, BuiltinId::Loggamma, &[n]);
-                let density = graph::call(m, BuiltinId::Add, &[density, constant]);
-                let support = graph::call(m, BuiltinId::In, &[point, support]);
-                Ok(gate_density(m, support, density))
-            }
-        };
+        return set_law_density(m, law, point);
     }
     let call = graph::expect_call(m, node, BuiltinId::Tilt)
         .ok_or_else(|| refuse(node, m, "expected tilt"))?;
@@ -205,6 +231,27 @@ pub(super) fn lower_density(
     );
     let normalized = graph::call(m, BuiltinId::Normalize, &[weighted]);
     lower_normalize(m, normalized, point, &[])
+}
+
+pub(super) fn set_law_density(
+    m: &mut Module,
+    law: SetLaw,
+    point: NodeId,
+) -> Result<NodeId, RefuseError> {
+    match law {
+        SetLaw::IidNormal(normal) => Ok(normal_density(m, normal, point)),
+        SetLaw::ZeroSumNormals(normal) => Ok(zerosum_density(m, normal, point)),
+        SetLaw::OrderedIid {
+            source, n, support, ..
+        } => {
+            let density = lower_measure_density(m, source, point)?;
+            let n = m.alloc(Node::Lit(Scalar::Real(n as f64 + 1.0)));
+            let constant = graph::call(m, BuiltinId::Loggamma, &[n]);
+            let density = graph::call(m, BuiltinId::Add, &[density, constant]);
+            let support = graph::call(m, BuiltinId::In, &[point, support]);
+            Ok(gate_density(m, support, density))
+        }
+    }
 }
 
 fn normal_density(m: &mut Module, normal: NormalOnSet, point: NodeId) -> NodeId {

@@ -530,6 +530,9 @@ fn lower_normalized_weight_sample(
     if let Some(sample) = lower_normalized_superpose_sample(m, measure, rng) {
         return sample;
     }
+    if let Some(law) = crate::density::tilt::on_set(m, measure)? {
+        return sample_set_law(m, law, rng, sample_name);
+    }
     let (base, valid) = normalized_sample_base(m, measure)?;
     let (value, next) = if sample_name.is_some() {
         let draw = graph::call(m, BuiltinId::Draw, &[base]);
@@ -1062,8 +1065,6 @@ fn lower_draw(
     Ok(build_sample_term(m, ctor, kernel_input, rng, sample_name))
 }
 
-/// Sort iid samples for an ordered law, or project independent Normals onto
-/// zero sum. Each rule retains the primitive sample's successor state.
 fn lower_tilt_sample(
     m: &mut Module,
     measure: NodeId,
@@ -1073,15 +1074,26 @@ fn lower_tilt_sample(
     if let Some(law) = crate::density::exponential_tilt::recognize(m, measure) {
         return sample_exponential_tilt(m, law, rng, sample_name);
     }
-    use crate::density::tilt::{SetLaw, elementwise, normal_parameters, on_set, project_sum};
-
-    let law = on_set(m, measure)?.ok_or_else(|| {
+    let law = crate::density::tilt::on_set(m, measure)?.ok_or_else(|| {
         refuse(
             measure,
             m,
             "tilt sampling requires a supported closed law on Lebesgue(ordered(n)) or Lebesgue(zerosum(n))",
         )
     })?;
+    sample_set_law(m, law, rng, sample_name)
+}
+
+/// Sort iid samples for an ordered law, or project independent Normals onto
+/// zero sum. Each rule retains the primitive sample's successor state.
+fn sample_set_law(
+    m: &mut Module,
+    law: crate::density::tilt::SetLaw,
+    rng: NodeId,
+    sample_name: Option<Symbol>,
+) -> Result<(NodeId, NodeId), RefuseError> {
+    use crate::density::tilt::{SetLaw, elementwise, normal_parameters, project_sum};
+
     match law {
         SetLaw::IidNormal(normal) => Ok(lower_iid_normal_on_set(m, normal, rng, sample_name)),
         SetLaw::OrderedIid { source, kernel, .. } => {

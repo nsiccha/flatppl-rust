@@ -154,6 +154,11 @@ Positive-count `Poisson` and `NegativeBinomial` laws expressed as
 including live parameter gradients. Sampling these truncated laws is not yet
 implemented and is explicitly refused.
 
+`normalize(truncate(iid(D, n), ordered(n)))` lowers like
+`tilt(iid(D, n), Lebesgue(ordered(n)))` for a continuous scalar `D` and a static
+`n`: the density gains `log(n!)`, and sampling sorts the draws. `truncate` alone
+keeps its mass.
+
 StableHLO emission restricts lowering to avoid known Enzyme limitations by
 default. This mode preserves zero-factor product and cumulative product derivatives and avoids known
 selection-adjoint failures. It retains source tensor operations but skips

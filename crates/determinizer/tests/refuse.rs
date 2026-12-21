@@ -32,6 +32,31 @@ fn tilt_refuses_nonexchangeable_ordering_and_unknown_sum_laws() {
     }
 }
 
+/// Mass `1/n!` needs exchangeable draws without ties on a cone of their own
+/// length. Every other restriction keeps the refusal.
+#[test]
+fn normalized_ordered_restriction_without_equal_orderings_refuses() {
+    for (source, set) in [
+        ("Normal.([1, 2, 3], 1)", "ordered(3)"),
+        ("iid(Dirac(1.0), 3)", "ordered(3)"),
+        ("iid(Poisson(2.0), 3)", "ordered(3)"),
+        ("iid(Normal(0, 1), 3)", "ordered(4)"),
+        (
+            "iid(truncate(Normal(0, 1), interval(0, 1)), 3)",
+            "ordered(3)",
+        ),
+        ("iid(Normal(0, 1), 3)", "zerosum(3)"),
+        ("MvNormal([0.0, 0.0, 0.0], eye(3))", "ordered(3)"),
+    ] {
+        for query in ["logdensityof(q, [-1, 0, 1])", "rand(q, rnginit(0))"] {
+            let model = parse_infer(&format!(
+                "q = normalize(truncate({source}, {set}))\nresult = {query}"
+            ));
+            determinize(&model).expect_err(&format!("{source} on {set}: {query}"));
+        }
+    }
+}
+
 // Note: `rand` no longer refuses unconditionally — a single-draw
 // `rand(lawof(record(x = draw(M))), rng)` now lowers to `builtin_sample`
 // (`tests/sample_golden.rs::single_draw_samples_via_builtin_sample`). The

@@ -2966,3 +2966,29 @@ fn score_reused_as_an_observation_stays_shared() {
     let outer = graph::expect_call(&out, sum.args[1], BuiltinId::BuiltinLogdensityof).unwrap();
     assert_eq!(sum.args[0], outer.args[2]);
 }
+
+/// Truncation keeps the iid mass on `ordered(n)`. Only `normalize` divides by
+/// the cone's mass `1/n!`.
+#[test]
+fn only_a_normalized_ordered_restriction_adds_the_factorial() {
+    for (law, normalizers) in [
+        ("truncate(iid(Normal(0.0, 1.0), 3), ordered(3))", 0),
+        (
+            "normalize(truncate(iid(Normal(0.0, 1.0), 3), ordered(3)))",
+            1,
+        ),
+        (
+            "normalize(truncate(iid(Exponential(1.0), 3), ordered(3)))",
+            1,
+        ),
+    ] {
+        let pir = flatppl_flatpir::write(&determinize_src(&format!(
+            "lp = logdensityof({law}, [0.1, 0.5, 2.0])"
+        )));
+        assert_eq!(
+            pir.matches("loggamma").count(),
+            normalizers,
+            "{law}:\n{pir}"
+        );
+    }
+}

@@ -5931,6 +5931,10 @@ fn check_weights(m: &mut Module, law: NodeId) -> Result<bool, RefuseError> {
 ///     kernel, has no defined `touniform` head — it refuses with its OWN
 ///     leaf-constructor message ([`base_is_measure_combinator`]).
 ///
+/// * If `M = truncate(iid(D, n), ordered(n))` with a continuous scalar `D`, then
+///   `Z = 1/n!`: the draws are exchangeable and tie with probability 0
+///   ([`tilt::on_set`], shared with `tilt(iid(D, n), Lebesgue(ordered(n)))`).
+///
 /// * If `M = logweighted(x → logdensityof(g2, x), g1)` is a POINTWISE PRODUCT OF
 ///   TWO GAUSSIANS (`g1`, `g2` both `Normal`), the normalizer is the Gaussian
 ///   overlap integral — itself a Gaussian (§08 Normal):
@@ -6064,9 +6068,9 @@ fn lower_normalize(
     // node, but `set` is not a literal `interval(lo, hi)` call" (e.g. a named set
     // like `posreals`/`nonnegreals`) from "the outer node is not a `truncate` at
     // all" — the former gets its OWN refuse message below (closed-form Z is only
-    // implemented for a literal interval bound), rather than falling through to
-    // the generic unnormalized-measure message, which would misleadingly imply
-    // the base itself is the problem.
+    // implemented for a literal interval bound and for iid draws on `ordered(n)`),
+    // rather than falling through to the generic unnormalized-measure message,
+    // which would misleadingly imply the base itself is the problem.
     let mut non_interval_truncation_set = false;
     let truncate_shape: Option<(NodeId, NodeId, NodeId)> = {
         if let Some(tc) = graph::expect_call(m, m_inner_resolved, BuiltinId::Truncate) {
@@ -6110,11 +6114,16 @@ fn lower_normalize(
     }
 
     if non_interval_truncation_set {
+        if let Some(law) = tilt::on_set(m, node)? {
+            return tilt::set_law_density(m, law, v);
+        }
         return Err(RefuseError {
             node,
             construct: "normalize".to_string(),
             reason: "normalize(truncate): closed-form Z is only implemented for an \
-                     `interval(lo, hi)` truncation set; a named/other set is not yet supported"
+                     `interval(lo, hi)` truncation set, or for `iid(D, n)` of a continuous \
+                     scalar law on `ordered(n)` with a static n; another set or base is not \
+                     yet supported"
                 .to_string(),
         });
     }
