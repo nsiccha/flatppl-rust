@@ -19,6 +19,7 @@ mod inspect;
 mod normal_coordinates;
 mod posterior;
 mod readers;
+mod supports;
 mod transforms;
 
 pub use analysis::QueryAnalysis;

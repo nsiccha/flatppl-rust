@@ -32,6 +32,10 @@ refuses only when the declared set selects it. The declared set selects fields a
 and validates their values. Relative sources resolve beside the declaring
 module, including imports; inline code supplies `source_path`. Compilation
 reads only data reached by the query and retains its bytes in the context.
+`LoadedModule::bindings` and `Context::transform` also read the data that a fixed
+interval endpoint depends on, so that a support such as
+`interval(data.lo, 2.0 * data.hi)` reports its endpoints and selects their
+coordinates. An endpoint they cannot resolve keeps the wider inferred set.
 Use a new context to reload changed data. A `load_data` binding listed in
 `inputs` remains a runtime argument, so its source need not exist. Local files
 and cached URLs use the existing file-access and bundle rules.

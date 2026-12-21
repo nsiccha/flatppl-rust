@@ -12286,7 +12286,11 @@ fn set_call_valueset_at(
                 .unwrap_or(ValueSet::Unknown)
         }
         "interval" => {
-            let bound = |node: Option<&NodeId>| node.and_then(|&node| written_scalar(inf, node));
+            let bound = |node: Option<&NodeId>| {
+                node.and_then(|&node| {
+                    written_scalar(inf, node).or_else(|| crate::consteval::fixed_real(inf, node))
+                })
+            };
             match (bound(c.args.first()), bound(c.args.get(1))) {
                 (Some(lo), Some(hi)) => ValueSet::Interval(lo, hi),
                 _ => ValueSet::Unknown,

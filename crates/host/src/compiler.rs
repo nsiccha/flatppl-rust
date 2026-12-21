@@ -138,6 +138,8 @@ pub struct LoadedModule {
     owner: Arc<()>,
     definition: Arc<Definition>,
     typed: Module,
+    /// `typed` with fixed interval endpoints resolved, on first use.
+    supports: OnceLock<Option<Module>>,
     bundle: ModuleBundle,
     data: Arc<Mutex<HashMap<String, DataSource>>>,
     shared_normal_scale_score: Option<Arc<LoadedModule>>,
@@ -209,8 +211,22 @@ impl LoadedModule {
         &self.definition.label
     }
 
+    /// The module to read value sets from. Its bindings keep the ids of
+    /// `typed`, but its nodes do not index the source.
+    fn supports(&self) -> &Module {
+        self.supports
+            .get_or_init(|| {
+                crate::supports::resolve(&self.typed, &self.bundle, |source| self.read_data(source))
+            })
+            .as_ref()
+            .unwrap_or(&self.typed)
+    }
+
+    /// The public bindings. A domain includes interval endpoints computed from
+    /// fixed data, which reads the `load_data` sources they depend on.
     pub fn bindings(&self) -> Vec<BindingInfo> {
         let module = &self.typed;
+        let supports = self.supports();
         let text = self.source();
         module
             .public_bindings()
@@ -218,6 +234,7 @@ impl LoadedModule {
                 let span = module.span_of(b.rhs).map(|s| (s.start, s.end));
                 let position = span.and_then(|(start, _)| inspect::locate(text, start));
                 let ty = module.type_of(b.rhs);
+                let support = supports.binding(id).rhs;
                 BindingInfo {
                     name: module.resolve(b.name).into(),
                     kind: inspect::kind(module, b.rhs),
@@ -225,9 +242,9 @@ impl LoadedModule {
                     phase: module
                         .phase_of(b.rhs)
                         .map(|p| format!("{p:?}").to_lowercase()),
-                    domain: module
-                        .valueset_of(b.rhs)
-                        .map(|s| inspect::typed_domain(module, s, ty)),
+                    domain: supports
+                        .valueset_of(support)
+                        .map(|s| inspect::typed_domain(supports, s, ty)),
                     shape: ty.and_then(inspect::shape),
                     size: ty.and_then(inspect::size),
                     span,
@@ -237,7 +254,7 @@ impl LoadedModule {
                     line: position.as_ref().map(|p| p.0),
                     column: position.as_ref().map(|p| p.1),
                     dependencies: inspect::dependencies(module, id),
-                    inputs: inspect::inputs(module, b.rhs),
+                    inputs: inspect::inputs(supports, support),
                 }
             })
             .collect()
@@ -1117,14 +1134,16 @@ impl Context {
                 "a log-density transform requires one real scalar output".into(),
             ));
         }
-        let domain = typed
-            .valueset_of(rhs)
+        let supports = module.supports();
+        let domain = supports
+            .binding_by_name(reference.name)
+            .and_then(|id| supports.valueset_of(supports.binding(id).rhs))
             .ok_or_else(|| fail("the input has no known domain".into()))?;
         let ty = typed
             .type_of(rhs)
             .ok_or_else(|| fail("the input has no inferred type".into()))?;
         let domain =
-            crate::transforms::nest(&Domain::of(typed, domain), ty, typed).map_err(fail)?;
+            crate::transforms::nest(&Domain::of(supports, domain), ty, typed).map_err(fail)?;
         let chart = domain
             .chart_with_correlation_factors("point", correlation_factors)
             .map_err(fail)?;
@@ -1454,6 +1473,7 @@ impl Context {
             owner: self.owner.clone(),
             definition,
             typed,
+            supports: OnceLock::new(),
             bundle,
             data: self.data.clone(),
             shared_normal_scale_score: None,

@@ -316,3 +316,45 @@ fn a_posterior_keeps_its_broadcast_prior_support() {
         }
     }
 }
+
+#[test]
+fn truncate_reads_fixed_endpoints_through_their_containers() {
+    for (data, set) in [
+        (
+            "limits = record(lo = 1.0, hi = 2.5)",
+            "interval(limits.lo, limits.hi)",
+        ),
+        (
+            "limits = record(lo = 1.0, hi = 2.5)\nleft = limits.lo\nright = limits.hi",
+            "interval(left, right)",
+        ),
+        ("limits = [1.0, 2.5]", "interval(limits[1], limits[2])"),
+        (
+            "limits = record(ends = [-2.5, -1.0])",
+            "interval(-limits.ends[2], -limits.ends[1])",
+        ),
+    ] {
+        let mut module = infer(&format!(
+            "{data}\nm ~ normalize(truncate(Normal(0.0, 2.0), {set}))\nprior = lawof(record(m = m))"
+        ));
+        assert_eq!(
+            support(&mut module, "prior"),
+            "cartprod(m = interval(1, 2.5))",
+            "{data}"
+        );
+    }
+}
+
+#[test]
+fn truncate_keeps_the_base_support_for_endpoints_that_vary() {
+    for source in [
+        "lo = elementof(reals)\nm ~ normalize(truncate(Normal(0.0, 2.0), interval(lo, 2.5)))",
+        "limits = external(cartprod(lo = reals, hi = reals))\n\
+         m ~ normalize(truncate(Normal(0.0, 2.0), interval(limits.lo, limits.hi)))",
+        // The query replaces the authored value.
+        "limits = record(lo = 1.0, hi = 2.5)\n\
+         m ~ normalize(truncate(Normal(0.0, 2.0), interval(limits.lo, limits.hi)))\ninputs = limits",
+    ] {
+        assert_eq!(support(&mut infer(source), "m"), "reals", "{source}");
+    }
+}

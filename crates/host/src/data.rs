@@ -543,7 +543,7 @@ fn signature(module: &Module, node: NodeId) -> Vec<NodeId> {
     }
 }
 
-fn rewrite(
+pub(crate) fn rewrite(
     module: &mut Module,
     replace: &mut impl FnMut(&mut Module, NodeId) -> Result<Option<NodeId>, String>,
 ) -> Result<(), String> {

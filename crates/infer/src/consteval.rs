@@ -503,6 +503,16 @@ pub(crate) fn fixed_selectbins_count(
     (selected == count32).then_some(selected)
 }
 
+/// The value of a fixed real scalar, read through literal containers, record
+/// projections and indexing. `None` for a runtime input or a value that this
+/// reader does not fold.
+pub(crate) fn fixed_real(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<f64> {
+    if inf.level < Level::Shape {
+        return None;
+    }
+    as_real(&Filter::new(inf).number(node, None, 0)?)
+}
+
 /// The `filter` call behind `node`, through refs to fixed bindings.
 fn fixed_filter_call(inf: &mut Inferencer<'_, '_>, node: NodeId, depth: u32) -> Option<Call> {
     if depth > 64 {
