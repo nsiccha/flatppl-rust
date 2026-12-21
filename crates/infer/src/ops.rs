@@ -11822,11 +11822,14 @@ pub(crate) fn call_valueset(
             .first()
             .map(|(head, ..)| kernel_support(inf, *head))
             .unwrap_or(ValueSet::Unknown),
-        // `broadcast(head, data…)` over a user callable: the cell value-set is
-        // the substituted body's set (per-cell arg sets bound to the head's
-        // parameters), lifted into a `CartPow` over the result array. So
-        // `broadcast(f, v)` with `f(x) = sqrt(x)` is `cartpow(nonnegreals, n)`.
-        // Other heads (built-ins / §09 modules) fall back to the natural set.
+        // `broadcast(head, data…)`: the set of one cell, lifted into a `CartPow`
+        // over the result array. Over a user callable the cell value-set is the
+        // substituted body's set (per-cell arg sets bound to the head's
+        // parameters), so `broadcast(f, v)` with `f(x) = sqrt(x)` is
+        // `cartpow(nonnegreals, n)`. Over a bare distribution constructor it is
+        // the constructor's support, so `Exponential.(v)` has the support of
+        // `broadcast(r -> Exponential(r), v)`. Deterministic built-in and §09
+        // heads fall back to the natural set.
         BuiltinId::Broadcast => {
             let Some((head_node, _, _)) = args.first() else {
                 return Ready(ValueSet::Unknown);
@@ -11847,12 +11850,26 @@ pub(crate) fn call_valueset(
                 .map(|(s, n, t, p)| (*s, *n, cell(t), *p))
                 .collect();
             let dim = result_array_dim(ty);
-            let step = substituted_result(inf, head_node, &cell_args, &cell_named, targets, false);
-            return step.map(inf, move |_, sub| match (sub, dim) {
-                (Some((_, cell_vs)), Some(dim)) if cell_vs != ValueSet::Unknown => {
+            let lift = move |cell_vs: ValueSet| match dim {
+                Some(dim) if cell_vs != ValueSet::Unknown => {
                     ValueSet::CartPow(Box::new(cell_vs), dim)
                 }
                 _ => ValueSet::Unknown,
+            };
+            if matches!(ty, Type::Measure { .. })
+                && let Some(constructor) = ksuperpose_constructor(inf, head_node)
+            {
+                return Ready(lift(match constructor {
+                    CatalogueId::Base(op) => distribution_support(inf, op, &cell_args, &cell_named),
+                    CatalogueId::Member(_) => {
+                        let head_node = resolve_binding_refs(inf, head_node);
+                        catalogue_call_valueset(inf, head_node, &cell_args)
+                    }
+                }));
+            }
+            let step = substituted_result(inf, head_node, &cell_args, &cell_named, targets, false);
+            return step.map(inf, move |_, sub| {
+                sub.map_or(ValueSet::Unknown, |(_, cell_vs)| lift(cell_vs))
             });
         }
         // `load_data`'s value lies in the declared `valueset` itself (spec §07:
