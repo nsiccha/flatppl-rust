@@ -136,12 +136,9 @@ fn eval(m: &Module, id: NodeId, boundary: &HashSet<Symbol>, depth: usize) -> Opt
         // A packed vector reads as its `vector` call of literals.
         Node::Packed(packed) => {
             return packed
+                .numbers()?
                 .iter()
-                .map(|value| match value {
-                    Scalar::Real(x) => checked(x),
-                    Scalar::Int(x) => checked(x as f64),
-                    _ => None,
-                })
+                .map(|&x| checked(x))
                 .collect::<Option<Vec<_>>>()
                 .map(FixedValues::vector);
         }

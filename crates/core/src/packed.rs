@@ -1,10 +1,14 @@
 //! Packed literal vectors: fixed data held as one typed buffer.
 //!
 //! A [`Node::Packed`](crate::Node::Packed) has the value of `(vector lit_1 … lit_n)`
-//! over its elements, so every reader treats the two spellings alike through
-//! [`Module::literals`](crate::Module::literals). Fixed `load_data` arrays take the
-//! packed form: an array costs one node plus eight bytes per element instead of
-//! one literal node, its side-table entries, and its emitted copies per element.
+//! over its elements. Fixed `load_data` arrays take the packed form: an array costs
+//! one node plus eight bytes per element instead of one literal node, its side-table
+//! entries, and its emitted copies per element.
+//!
+//! A pass that reads a `vector` call of literals must read a packed vector the same
+//! way: one that matches the call only misses loaded data. How the elements convert
+//! is decided here ([`Packed::reals`], [`Packed::numbers`], [`Packed::select`]), and
+//! so is which vectors are packed ([`Module::alloc_packed`](crate::Module::alloc_packed)).
 
 use std::sync::Arc;
 
@@ -95,6 +99,22 @@ impl Packed {
         (0..self.len()).map(|i| self.get(i).expect("index below len"))
     }
 
+    /// Every element as a real number: integers and booleans convert. Reals share
+    /// the buffer.
+    pub fn reals(&self) -> Arc<[f64]> {
+        match self {
+            Self::Real(v) => v.clone(),
+            Self::Int(v) => v.iter().map(|&n| n as f64).collect(),
+            Self::Bool(v) => v.iter().map(|&b| f64::from(b)).collect(),
+        }
+    }
+
+    /// [`Packed::reals`] for a reader that takes real and integer literals only:
+    /// `None` for booleans.
+    pub fn numbers(&self) -> Option<Arc<[f64]>> {
+        (!matches!(self, Self::Bool(_))).then(|| self.reals())
+    }
+
     /// The elements at `indices` (zero-based), in that order. `None` when an
     /// index is out of range or the selection is empty.
     pub fn select(&self, indices: impl IntoIterator<Item = usize>) -> Option<Self> {
@@ -139,118 +159,12 @@ impl PartialEq for Packed {
     }
 }
 
-/// The elements of a literal vector in either spelling: a `vector` call whose
-/// arguments are all literal nodes, or a packed vector.
-#[derive(Clone, Copy, Debug)]
-pub enum Literals<'a> {
-    /// `(vector lit …)`; every argument is a [`Node::Lit`].
-    Nodes(&'a Module, &'a [NodeId]),
-    Packed(&'a Packed),
-}
-
-impl<'a> Literals<'a> {
-    pub fn len(&self) -> usize {
-        match self {
-            Self::Nodes(_, args) => args.len(),
-            Self::Packed(p) => p.len(),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Element `i` (zero-based).
-    pub fn get(&self, i: usize) -> Option<Scalar> {
-        match self {
-            Self::Nodes(m, args) => match m.node(*args.get(i)?) {
-                Node::Lit(s) => Some(s.clone()),
-                _ => None,
-            },
-            Self::Packed(p) => p.get(i),
-        }
-    }
-
-    /// Every element in order.
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = Scalar> + 'a {
-        let this = *self;
-        (0..this.len()).map(move |i| this.get(i).expect("literal element"))
-    }
-
-    /// Every element as an integer, or `None` if one is not an integer literal.
-    pub fn ints(&self) -> Option<Vec<i64>> {
-        match self {
-            Self::Packed(Packed::Int(v)) => Some(v.to_vec()),
-            Self::Packed(_) => None,
-            Self::Nodes(..) => self
-                .iter()
-                .map(|s| match s {
-                    Scalar::Int(i) => Some(i),
-                    _ => None,
-                })
-                .collect(),
-        }
-    }
-
-    /// Every element as a real number: integer and boolean literals convert.
-    /// `None` if one is a string.
-    pub fn reals(&self) -> Option<Vec<f64>> {
-        match self {
-            Self::Packed(Packed::Real(v)) => Some(v.to_vec()),
-            _ => self
-                .iter()
-                .map(|s| match s {
-                    Scalar::Real(x) => Some(x),
-                    Scalar::Int(i) => Some(i as f64),
-                    Scalar::Bool(b) => Some(f64::from(u8::from(b))),
-                    Scalar::Str(_) => None,
-                })
-                .collect(),
-        }
-    }
-
-    /// The element kind every entry shares, if any.
-    pub fn scalar_type(&self) -> Option<ScalarType> {
-        match self {
-            Self::Packed(p) => Some(p.scalar_type()),
-            Self::Nodes(..) => {
-                let mut kinds = self.iter().map(|s| match s {
-                    Scalar::Real(_) => Some(ScalarType::Real),
-                    Scalar::Int(_) => Some(ScalarType::Integer),
-                    Scalar::Bool(_) => Some(ScalarType::Boolean),
-                    Scalar::Str(_) => None,
-                });
-                let first = kinds.next()??;
-                kinds.all(|k| k == Some(first)).then_some(first)
-            }
-        }
-    }
-}
-
 impl Module {
-    /// The elements of `id` when it is a literal vector in either spelling: a
-    /// packed vector, or a `vector` call whose arguments are all literal
-    /// nodes. References are not followed.
-    pub fn literals(&self, id: NodeId) -> Option<Literals<'_>> {
-        match self.node(id) {
-            Node::Packed(p) => Some(Literals::Packed(p)),
-            Node::Call(c)
-                if c.inputs.is_none()
-                    && c.named.is_empty()
-                    && c.head == crate::CallHead::Builtin(crate::BuiltinId::Vector)
-                    && c.args.iter().all(|&a| matches!(self.node(a), Node::Lit(_))) =>
-            {
-                Some(Literals::Nodes(self, &c.args))
-            }
-            _ => None,
-        }
-    }
-
-    /// The node for element `i` (zero-based) of a literal vector: the literal
-    /// argument itself, or for a packed vector a new literal annotated as
-    /// inference annotates one. For passes that rebuild an expression from a
-    /// few selected elements; never call it per element of a large vector.
-    pub fn literal_element(&mut self, vector: NodeId, i: usize) -> Option<NodeId> {
+    /// The node for element `i` (zero-based) of a `vector` call, or for a packed
+    /// vector a new literal annotated as inference annotates one. For passes that
+    /// rebuild an expression from a few selected elements; never call it per
+    /// element of a large vector.
+    pub fn vector_element(&mut self, vector: NodeId, i: usize) -> Option<NodeId> {
         match self.node(vector) {
             Node::Packed(p) => {
                 let value = p.get(i)?;
@@ -262,19 +176,21 @@ impl Module {
                 self.set_valueset(id, set);
                 Some(id)
             }
-            Node::Call(c) => c.args.get(i).copied(),
+            Node::Call(c) if c.head == crate::CallHead::Builtin(crate::BuiltinId::Vector) => {
+                c.args.get(i).copied()
+            }
             _ => None,
         }
     }
 
     /// Every element node of a `vector` call, or of a packed vector through
-    /// [`Module::literal_element`]. For short structural vectors: bin edges,
+    /// [`Module::vector_element`]. For short structural vectors: bin edges,
     /// coefficients, selectors.
     pub fn vector_elements(&mut self, vector: NodeId) -> Option<Vec<NodeId>> {
         match self.node(vector) {
             Node::Packed(p) => {
                 let n = p.len();
-                (0..n).map(|i| self.literal_element(vector, i)).collect()
+                (0..n).map(|i| self.vector_element(vector, i)).collect()
             }
             Node::Call(c) if c.head == crate::CallHead::Builtin(crate::BuiltinId::Vector) => {
                 Some(c.args.to_vec())
@@ -292,20 +208,22 @@ impl Module {
         let mut packed = 0;
         for i in 0..self.node_count() {
             let id = NodeId::from_usize(i);
-            let Some(Literals::Nodes(_, args)) = self.literals(id) else {
+            let Node::Call(c) = self.node(id) else {
                 continue;
             };
-            if args.len() < Packed::MIN_LEN {
+            if c.head != crate::CallHead::Builtin(crate::BuiltinId::Vector)
+                || !c.named.is_empty()
+                || c.inputs.is_some()
+                || c.args.len() < Packed::MIN_LEN
+            {
                 continue;
             }
-            let Node::Call(c) = self.node(id) else {
-                unreachable!()
-            };
             let values = c.args.iter().map(|&a| match self.node(a) {
-                Node::Lit(s) => s,
-                _ => unreachable!(),
+                Node::Lit(s) => Some(s),
+                _ => None,
             });
-            if let Some(p) = Packed::from_scalars(values) {
+            let values: Option<Vec<&Scalar>> = values.collect();
+            if let Some(p) = values.and_then(Packed::from_scalars) {
                 self.respell_node(id, Node::Packed(p));
                 packed += 1;
             }
@@ -313,29 +231,19 @@ impl Module {
         packed
     }
 
-    /// A literal vector of `values`: packed when there are at least
-    /// [`Packed::MIN_LEN`] of one numeric or boolean kind, else a `vector`
-    /// call of literal nodes. `None` when empty.
-    pub fn alloc_literals(&mut self, values: &[Scalar]) -> Option<NodeId> {
-        if values.is_empty() {
-            return None;
+    /// The literal vector of `values`: one packed node, or below
+    /// [`Packed::MIN_LEN`] a `vector` call of literal nodes.
+    pub fn alloc_packed(&mut self, values: Packed) -> NodeId {
+        if values.len() >= Packed::MIN_LEN {
+            return self.alloc(Node::Packed(values));
         }
-        if values.len() >= Packed::MIN_LEN
-            && let Some(packed) = Packed::from_scalars(values)
-        {
-            return Some(self.alloc(Node::Packed(packed)));
-        }
-        let args: Box<[NodeId]> = values
-            .iter()
-            .map(|v| self.alloc(Node::Lit(v.clone())))
-            .collect();
-        let head = crate::CallHead::Builtin(crate::BuiltinId::Vector);
-        Some(self.alloc(Node::Call(crate::Call {
-            head,
+        let args: Box<[NodeId]> = values.iter().map(|v| self.alloc(Node::Lit(v))).collect();
+        self.alloc(Node::Call(crate::Call {
+            head: crate::CallHead::Builtin(crate::BuiltinId::Vector),
             args,
             named: Box::new([]),
             inputs: None,
-        })))
+        }))
     }
 }
 
@@ -356,29 +264,35 @@ mod tests {
     }
 
     #[test]
-    fn both_spellings_read_the_same_elements() {
+    fn elements_convert_by_kind() {
+        let ints = Packed::Int(Arc::from([3, 0]));
+        assert_eq!(*ints.reals(), [3.0, 0.0]);
+        assert_eq!(ints.numbers(), Some(ints.reals()));
+        let bools = Packed::Bool(Arc::from([true, false]));
+        assert_eq!(*bools.reals(), [1.0, 0.0]);
+        assert_eq!(bools.numbers(), None);
+    }
+
+    #[test]
+    fn both_spellings_give_their_elements() {
         let mut m = Module::default();
-        let values = [Scalar::Int(3), Scalar::Int(1), Scalar::Int(2)];
-        let packed = m.alloc_literals(&values).unwrap();
-        let args: Box<[NodeId]> = values
-            .iter()
-            .map(|v| m.alloc(Node::Lit(v.clone())))
-            .collect();
-        let head = crate::CallHead::Builtin(crate::BuiltinId::Vector);
-        let call = m.alloc(Node::Call(crate::Call {
-            head,
-            args,
+        let packed = m.alloc_packed(Packed::Int(Arc::from([3, 1])));
+        assert!(matches!(m.node(packed), Node::Packed(_)));
+        let single = m.alloc_packed(Packed::Int(Arc::from([1])));
+        assert!(matches!(m.node(single), Node::Call(_)));
+        for (vector, i) in [(packed, 1), (single, 0)] {
+            let element = m.vector_element(vector, i).unwrap();
+            assert_eq!(*m.node(element), Node::Lit(Scalar::Int(1)));
+            assert_eq!(m.vector_element(vector, i + 1), None);
+        }
+        // Another call's argument is not an element.
+        let transposed = m.alloc(Node::Call(crate::Call {
+            head: crate::CallHead::Builtin(crate::BuiltinId::Transpose),
+            args: Box::new([packed]),
             named: Box::new([]),
             inputs: None,
         }));
-        for id in [packed, call] {
-            let lits = m.literals(id).unwrap();
-            assert_eq!(lits.len(), 3);
-            assert_eq!(lits.ints(), Some(vec![3, 1, 2]));
-            assert_eq!(lits.reals(), Some(vec![3.0, 1.0, 2.0]));
-            assert_eq!(lits.scalar_type(), Some(ScalarType::Integer));
-            assert_eq!(lits.iter().collect::<Vec<_>>(), values.to_vec());
-        }
+        assert_eq!(m.vector_element(transposed, 0), None);
     }
 
     #[test]

@@ -8556,20 +8556,8 @@ fn written_size_check(
     }
     // A written size vector contributes one axis per element; a scalar size is
     // the single axis. Either way the elements are read as written.
-    // A packed element has no node of its own, so the vector carries its blame.
-    let axes: Vec<(NodeId, Option<i64>)> = match inf.module.node(size_node).clone() {
-        Node::Call(c) if matches!(c.head, CallHead::Builtin(BuiltinId::Vector)) => {
-            c.args.iter().map(|&a| (a, written_int(inf, a))).collect()
-        }
-        Node::Packed(p) => p
-            .iter()
-            .map(|s| match s {
-                Scalar::Int(n) => (size_node, Some(n)),
-                _ => (size_node, None),
-            })
-            .collect(),
-        _ => vec![(size_node, written_int(inf, size_node))],
-    };
+    let axes = written_ints(inf, size_node)
+        .unwrap_or_else(|| vec![(size_node, written_int(inf, size_node))]);
     let multi = axes.len() > 1;
     let mut refused = false;
     for (i, (axis, n)) in axes.iter().enumerate() {
@@ -8680,19 +8668,11 @@ fn non_increasing_written_edges(
             let binding = inf.module.binding_by_name(r.name)?;
             non_increasing_written_edges(inf, inf.module.binding(binding).rhs, hops + 1)
         }
-        Node::Packed(p) => {
-            let values = p.iter().map(|s| match s {
-                Scalar::Real(x) => Some(x),
-                Scalar::Int(n) => Some(n as f64),
-                Scalar::Bool(b) => Some(f64::from(b)),
-                Scalar::Str(_) => None,
-            });
-            let values: Vec<Option<f64>> = values.collect();
-            values
-                .windows(2)
-                .any(|pair| matches!(pair, [Some(lo), Some(hi)] if hi <= lo))
-                .then_some(node)
-        }
+        Node::Packed(p) => p
+            .reals()
+            .windows(2)
+            .any(|pair| pair[1] <= pair[0])
+            .then_some(node),
         Node::Call(c) => {
             let CallHead::Builtin(op) = c.head else {
                 return None;
@@ -8743,6 +8723,26 @@ fn written_int(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<i64> {
                 _ => None,
             }
         }
+        _ => None,
+    }
+}
+
+/// [`written_int`] of each element of a written vector, beside the node a diagnostic
+/// blames for it. A packed element has no node of its own, so the vector carries its
+/// blame.
+fn written_ints(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<Vec<(NodeId, Option<i64>)>> {
+    match inf.module.node(node) {
+        Node::Call(c) if matches!(c.head, CallHead::Builtin(BuiltinId::Vector)) => {
+            Some(c.args.iter().map(|&a| (a, written_int(inf, a))).collect())
+        }
+        Node::Packed(p) => Some(
+            p.iter()
+                .map(|s| match s {
+                    Scalar::Int(n) => (node, Some(n)),
+                    _ => (node, None),
+                })
+                .collect(),
+        ),
         _ => None,
     }
 }
@@ -9958,28 +9958,9 @@ fn refuse_bad_rng_seed(
         // A written byte vector is checked element by element; any other vector
         // is a run-time value this pass cannot read.
         let literal = resolve_binding_refs(inf, *node);
-        if let Node::Packed(p) = inf.module.node(literal)
-            && let Some(byte) = p.iter().find_map(|s| match s {
-                Scalar::Int(n) if !(0..=255).contains(&n) => Some(n),
-                _ => None,
-            })
-        {
-            inf.diags.push(crate::Diagnostic::error_at(
-                literal,
-                format!(
-                    "`rnginit` byte-vector seed has element {byte}, outside 0..255: spec \
-                     §07 `rnginit` states that a byte-vector seed contains integers in \
-                     $\\{{0, \\ldots, 255\\}}$"
-                ),
-            ));
-            return Some(Type::Failed("rnginit: seed byte out of range".into()));
-        }
-        if let Node::Call(call) = inf.module.node(literal)
-            && matches!(call.head, CallHead::Builtin(BuiltinId::Vector))
-        {
-            let elements = call.args.to_vec();
-            for element in elements {
-                if let Some(byte) = written_int(inf, element)
+        if let Some(elements) = written_ints(inf, literal) {
+            for (element, byte) in elements {
+                if let Some(byte) = byte
                     && !(0..=255).contains(&byte)
                 {
                     inf.diags.push(crate::Diagnostic::error_at(

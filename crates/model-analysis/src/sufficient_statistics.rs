@@ -9,7 +9,7 @@ use std::{
 };
 
 use flatppl_core::{
-    Binding, Call, CallHead, Dim, Idx, Inputs, Module, Node, NodeId, Ref, RefNs, Scalar,
+    Binding, Call, CallHead, Dim, Idx, Inputs, Module, Node, NodeId, Packed, Ref, RefNs, Scalar,
     ScalarType, Symbol, Type, ValueSet,
 };
 use flatppl_core::{BuiltinId, ConstRef};
@@ -370,6 +370,41 @@ fn call<'a>(m: &'a Module, id: NodeId, name: &str) -> Option<&'a Call> {
         Node::Call(c) if matches!(c.head, CallHead::Builtin(h) if m.resolve(h) == name) => Some(c),
         _ => None,
     }
+}
+
+/// The cells of a fixed vector in either spelling: the element nodes of a `vector`
+/// call, or a packed buffer, whose cells have no nodes.
+enum Cells {
+    Nodes(Vec<NodeId>),
+    Packed(Packed),
+}
+
+impl Cells {
+    fn of(m: &Module, id: NodeId) -> Option<Self> {
+        match m.node(id) {
+            Node::Packed(p) => Some(Self::Packed(p.clone())),
+            _ => call(m, id, "vector").map(|c| Self::Nodes(c.args.to_vec())),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Nodes(nodes) => nodes.len(),
+            Self::Packed(p) => p.len(),
+        }
+    }
+}
+
+/// The packed cells at `rows` as a new literal vector, promoted for a `real` column
+/// as `real(cell)` would be.
+fn select_packed(m: &mut Module, cells: &Packed, rows: &[usize], real: bool) -> Option<NodeId> {
+    let cells = cells.select(rows.iter().copied())?;
+    let cells = if real {
+        Packed::Real(cells.reals())
+    } else {
+        cells
+    };
+    Some(m.alloc_packed(cells))
 }
 
 fn resolve(m: &Module, mut id: NodeId, boundary: &HashSet<Symbol>) -> NodeId {
@@ -1612,15 +1647,7 @@ fn weighted_bernoulli(m: &mut Module, p_name: Symbol, p: Expr, count: Expr, succ
 fn fixed_values(m: &Module, root: NodeId, boundary: &HashSet<Symbol>) -> Option<Vec<f64>> {
     let id = resolve(m, root, boundary);
     if let Node::Packed(p) = m.node(id) {
-        return p
-            .iter()
-            .map(|s| match s {
-                Scalar::Real(x) => Some(x),
-                Scalar::Int(x) => Some(x as f64),
-                Scalar::Bool(x) => Some(if x { 1.0 } else { 0.0 }),
-                Scalar::Str(_) => None,
-            })
-            .collect();
+        return Some(p.reals().to_vec());
     }
     let c = call(m, id, "vector")?;
     c.args
