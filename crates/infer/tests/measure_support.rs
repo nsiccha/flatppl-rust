@@ -166,3 +166,58 @@ fn truncate_intersects_interval_supports() {
     assert_eq!(support(&mut module, "above"), "interval(0, inf)");
     assert_eq!(support(&mut module, "vector"), "cartpow(interval(0, 3), 2)");
 }
+
+const MATRICES: &str = r#"
+n = 2
+lengths ~ iid(LogNormal(-1.0, 0.75), 2)
+column ~ iid(LogNormal(-1.0, 0.75), [2])
+lognormal ~ iid(LogNormal(-1.0, 0.75), [2, 1])
+exponential ~ iid(Exponential(1.0), [2, 3])
+beta ~ iid(Beta(2.0, 3.0), [n, 3])
+cube ~ iid(Beta(2.0, 3.0), [2, 3, 4])
+normal ~ iid(Normal(0.0, 1.0), [2, 1])
+nested ~ iid(iid(LogNormal(-1.0, 0.75), 1), 2)
+simplices ~ iid(Dirichlet([1.0, 1.0, 1.0]), [2, 4])
+rows = iid(joint(a = Normal(0.0, 1.0), b = Beta(1.0, 1.0)), [2, 3])
+truncated = truncate(iid(Exponential(1.0), [2, 3]), cartpow(interval(-1.0, 3.0), [2, 3]))
+y ~ Normal(0.0, 1.0)
+prior = lawof(record(lognormal = lognormal, normal = normal))
+forward = kernelof(record(y = y), lognormal = lognormal, normal = normal)
+posterior = bayesupdate(likelihoodof(forward, record(y = 0.3)), prior)
+"#;
+
+#[test]
+fn iid_repeats_its_element_support_over_every_axis() {
+    let mut module = infer(MATRICES);
+    for (name, expected) in [
+        ("lengths", "cartpow(posreals, 2)"),
+        ("column", "cartpow(posreals, 2)"),
+        ("lognormal", "cartpow(cartpow(posreals, 1), 2)"),
+        ("exponential", "cartpow(cartpow(nonnegreals, 3), 2)"),
+        ("beta", "cartpow(cartpow(unitinterval, 3), 2)"),
+        ("cube", "cartpow(cartpow(cartpow(unitinterval, 4), 3), 2)"),
+        ("normal", "cartpow(cartpow(reals, 1), 2)"),
+        ("nested", "cartpow(cartpow(posreals, 1), 2)"),
+        ("simplices", "cartpow(cartpow(stdsimplex(3), 4), 2)"),
+        (
+            "rows",
+            "cartpow(cartpow(cartprod(a = reals, b = unitinterval), 3), 2)",
+        ),
+        ("truncated", "cartpow(cartpow(interval(0, 3), 3), 2)"),
+    ] {
+        assert_eq!(support(&mut module, name), expected, "{name}");
+    }
+}
+
+#[test]
+fn a_posterior_keeps_its_matrix_prior_support() {
+    let mut module = infer(MATRICES);
+    for name in ["prior", "posterior"] {
+        assert_eq!(
+            support(&mut module, name),
+            "cartprod(lognormal = cartpow(cartpow(posreals, 1), 2), \
+             normal = cartpow(cartpow(reals, 1), 2))",
+            "{name}"
+        );
+    }
+}
