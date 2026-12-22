@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 
 use super::{
-    Expr, Factor, Reducer, call, map, materialize, op, per_cell, resolve, resolve_record_field,
+    Cells, Expr, Factor, Reducer, call, map, materialize, op, per_cell, resolve,
+    resolve_record_field, select_packed,
 };
 use flatppl_core::{Dim, Module, Node, NodeId, Scalar, ScalarType, Type, ValueSet};
 
@@ -22,17 +23,16 @@ enum Plan {
 }
 
 struct Column {
-    /// The literal cells: element nodes, or a packed vector's buffer.
-    values: Result<Vec<NodeId>, flatppl_core::Packed>,
+    values: Cells,
     keys: Vec<Atom>,
     real: bool,
 }
 
-fn packed_atom(value: Scalar) -> Option<Atom> {
+fn literal_atom(value: &Scalar) -> Option<Atom> {
     match value {
-        Scalar::Int(value) => Some(Atom::Integer(value)),
+        Scalar::Int(value) => Some(Atom::Integer(*value)),
         Scalar::Real(value) if value.is_finite() => Some(Atom::Real(value.to_bits())),
-        Scalar::Bool(value) => Some(Atom::Boolean(value)),
+        Scalar::Bool(value) => Some(Atom::Boolean(*value)),
         _ => None,
     }
 }
@@ -43,9 +43,7 @@ fn atom(m: &Module, r: &Reducer, id: NodeId, depth: usize) -> Option<Atom> {
     }
     let id = resolve(m, id, &r.boundary);
     match m.node(id) {
-        Node::Lit(Scalar::Int(value)) => Some(Atom::Integer(*value)),
-        Node::Lit(Scalar::Real(value)) if value.is_finite() => Some(Atom::Real(value.to_bits())),
-        Node::Lit(Scalar::Bool(value)) => Some(Atom::Boolean(*value)),
+        Node::Lit(value) => literal_atom(value),
         _ => {
             let c = call(m, id, "neg")?;
             let [value] = *c.args else { return None };
@@ -108,36 +106,26 @@ impl Predictor {
             .filter(|&id| matches!(m.type_of(id), Some(Type::Scalar(_))))
         {
             Plan::Scalar(scalar)
-        } else if let Node::Packed(p) = m.node(id) {
+        } else if let Some(values) = Cells::of(m, id) {
             let Type::Array { shape, elem } = m.type_of(id)? else {
                 return None;
             };
-            if shape.as_ref() != [Dim::Static(count)] || p.len() != count as usize {
+            if shape.as_ref() != [Dim::Static(count)] || values.len() != count as usize {
                 return None;
             }
-            let keys = p.iter().map(packed_atom).collect::<Option<Vec<_>>>()?;
-            let column = self.columns.len();
-            self.columns.push(Column {
-                values: Err(p.clone()),
-                keys,
-                real: **elem == Type::Scalar(ScalarType::Real),
-            });
-            Plan::Column(column)
-        } else if let Some(c) = call(m, id, "vector") {
-            let Type::Array { shape, elem } = m.type_of(id)? else {
-                return None;
+            let keys = match &values {
+                Cells::Nodes(nodes) => nodes
+                    .iter()
+                    .map(|&value| atom(m, r, value, 0))
+                    .collect::<Option<Vec<_>>>()?,
+                Cells::Packed(p) => p
+                    .iter()
+                    .map(|value| literal_atom(&value))
+                    .collect::<Option<Vec<_>>>()?,
             };
-            if shape.as_ref() != [Dim::Static(count)] || c.args.len() != count as usize {
-                return None;
-            }
-            let keys = c
-                .args
-                .iter()
-                .map(|&value| atom(m, r, value, 0))
-                .collect::<Option<Vec<_>>>()?;
             let column = self.columns.len();
             self.columns.push(Column {
-                values: Ok(c.args.to_vec()),
+                values,
                 keys,
                 real: **elem == Type::Scalar(ScalarType::Real),
             });
@@ -202,22 +190,15 @@ impl Predictor {
             Plan::Column(column) => {
                 let column = &self.columns[*column];
                 match &column.values {
-                    Ok(nodes) => {
+                    Cells::Nodes(nodes) => {
                         let values = rows.iter().map(|&i| match column.keys[i] {
                             Atom::Integer(value) if column.real => Expr::Number(value as f64),
                             _ => Expr::Node(nodes[i]),
                         });
                         materialize(m, op("vector", values))
                     }
-                    Err(packed) => {
-                        let values = rows
-                            .iter()
-                            .map(|&i| match packed.get(i).expect("row within the column") {
-                                Scalar::Int(value) if column.real => Scalar::Real(value as f64),
-                                value => value,
-                            })
-                            .collect::<Vec<_>>();
-                        m.alloc_literals(&values).expect("a row is selected")
+                    Cells::Packed(packed) => {
+                        select_packed(m, packed, rows, column.real).expect("rows of the column")
                     }
                 }
             }
@@ -274,11 +255,7 @@ pub(super) fn reduce(r: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Node
         && f.parameters
             .iter()
             .any(|&(name, value)| m.resolve(name) == "sigma" && r.scalar(m, value).is_some())
-        && {
-            // Fixed observations in either literal spelling.
-            let observed = resolve_record_field(m, f.observed, &r.boundary);
-            call(m, observed, "vector").is_some() || matches!(m.node(observed), Node::Packed(_))
-        }
+        && Cells::of(m, resolve_record_field(m, f.observed, &r.boundary)).is_some()
         && r.fixed(m, f.observed);
     let max_groups = if fixed_normal {
         (count as usize / 4).clamp(64, 4096)

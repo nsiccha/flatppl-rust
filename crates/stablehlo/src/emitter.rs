@@ -5664,13 +5664,6 @@ impl<'m> Emitter<'m> {
         result
     }
 
-    /// The uncached half of [`Emitter::lower_node`]'s dispatch: every FlatPDL
-    /// leaf/call kind that can reach this emitter, matched once. `self.m` is
-    /// read out as a plain `&'m Module` up front — an ordinary reference
-    /// value copied out of the field, not a borrow of `self` — so the match
-    /// arms below stay free to call back into `&mut self` (e.g. `self.add`,
-    /// `self.lower_node`) while still holding a node/child reference derived
-    /// from it.
     /// A scalar literal; `id` is blamed for one without a tensor form.
     pub(crate) fn lower_literal(&mut self, id: NodeId, value: &Scalar) -> Result<Value, EmitError> {
         match value {
@@ -5682,6 +5675,13 @@ impl<'m> Emitter<'m> {
         }
     }
 
+    /// The uncached half of [`Emitter::lower_node`]'s dispatch: every FlatPDL
+    /// leaf/call kind that can reach this emitter, matched once. `self.m` is
+    /// read out as a plain `&'m Module` up front — an ordinary reference
+    /// value copied out of the field, not a borrow of `self` — so the match
+    /// arms below stay free to call back into `&mut self` (e.g. `self.add`,
+    /// `self.lower_node`) while still holding a node/child reference derived
+    /// from it.
     fn lower_node_uncached(&mut self, id: NodeId) -> Result<Value, EmitError> {
         let m: &'m Module = self.m;
         if let Some(i) = self.negated_wide_literal(id) {

@@ -193,8 +193,8 @@ fn literal_zero_weights(m: &Module, weights: NodeId) -> bool {
     let resolved = resolve_ref_chain(m, weights).0;
     if let Node::Packed(p) = m.node(resolved) {
         return p
-            .iter()
-            .all(|w| matches!(w, Scalar::Real(x) if x == 0.0) || w == Scalar::Int(0));
+            .numbers()
+            .is_some_and(|weights| weights.iter().all(|&w| w == 0.0));
     }
     match graph::expect_call(m, resolved, BuiltinId::Vector) {
         Some(c) => c.args.iter().all(|&x| zero(x)),

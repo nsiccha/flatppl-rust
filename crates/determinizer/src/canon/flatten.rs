@@ -140,7 +140,7 @@ fn project_packed(m: &mut Module, id: NodeId, promoted: &HashSet<Symbol>) -> Opt
     if !matches!(m.node(container), Node::Packed(_)) {
         return None;
     }
-    m.literal_element(container, usize::try_from(index).ok()?)
+    m.vector_element(container, usize::try_from(index).ok()?)
 }
 
 /// Resolve a compile-time object tuple without changing canonical RNG tuple

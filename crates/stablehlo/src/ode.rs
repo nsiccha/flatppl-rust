@@ -48,10 +48,11 @@
 //!
 //! One `stablehlo.while` of steps per output time is nested in a counted loop
 //! over `ts`. The step loop's trip count depends on the inputs, so it is not a
-//! counted loop. Enzyme-JAX's reverse mode refuses it today ("WhileOp does not
-//! have known iteration count for cache removal"), while its forward mode
-//! differentiates it. That is a limitation to lift in Enzyme-JAX; the loop is
-//! deliberately not reshaped into a fixed trip count around it.
+//! counted loop. Enzyme-JAX's forward mode differentiates it. Its reverse mode
+//! needs a build that reverses such loops, as the wheels flatppl-python
+//! declares do; others refuse it ("WhileOp does not have known iteration count
+//! for cache removal"). The loop is deliberately not reshaped into a fixed trip
+//! count around them.
 //!
 //! [`crate::EmitOptions::ode_sensitivity_control`] reproduces Stan's two
 //! answers instead. Stan's `log_density` takes the value-only steps above,
@@ -92,7 +93,7 @@ use super::*;
 
 /// Dormand–Prince 5(4) tableau: nodes, stage coefficients, and the error
 /// weights `b - b*` (the 5th-order weights are the last stage row).
-const C: [f64; 6] = [1.0 / 5.0, 3.0 / 10.0, 4.0 / 5.0, 8.0 / 9.0, 1.0, 1.0];
+const C: [f64; 5] = [1.0 / 5.0, 3.0 / 10.0, 4.0 / 5.0, 8.0 / 9.0, 1.0];
 const A: [&[f64]; 6] = [
     &[1.0 / 5.0],
     &[3.0 / 40.0, 9.0 / 40.0],
@@ -757,14 +758,13 @@ impl Emitter<'_> {
         let h = self.sub(&step.t, &step.t_old);
         let offset = self.sub(t_out, &step.t_old);
         let theta = self.div(&offset, &h);
-        let c = |e: &mut Self, x: f64| e.scalar(x);
-        let one = c(self, 1.0);
+        let one = self.scalar(1.0);
         let theta_m_1 = self.sub(&theta, &one);
         let theta_sq = self.mul(&theta, &theta);
         // A = θ²(3 - 2θ), B = θ²(θ-1), C = θ²(θ-1)², D = θ(θ-1)².
         let a = {
-            let two = c(self, 2.0);
-            let three = c(self, 3.0);
+            let two = self.scalar(2.0);
+            let three = self.scalar(3.0);
             let two_theta = self.mul(&two, &theta);
             let f = self.sub(&three, &two_theta);
             self.mul(&theta_sq, &f)
@@ -877,21 +877,21 @@ impl Emitter<'_> {
                 let inside = e.compare("LE", &past, limits.eps);
                 let to_last = e.sub(limits.last, t);
                 let h = e.select(&inside, h, &to_last);
-                // Stages k2..k6, then the 5th-order solution and k7 = f(t+h, y5).
-                // The sensitivities take the same stages, with slopes from `f`'s
-                // Jacobian-vector products at each stage's state.
+                // Stages k2..k6, then the 5th-order solution at `t + h` and its
+                // slope k7. The sensitivities take the same stages, with slopes
+                // from `f`'s Jacobian-vector products at each stage's state.
                 let mut ks = vec![k.clone()];
                 let mut sks: Vec<Value> = sensitivities
                     .iter()
                     .map(|(_, [_, slope])| slope.clone())
                     .collect();
-                let mut s_new = None;
-                for (row, (&node, coefficients)) in C.iter().zip(A.iter()).enumerate() {
+                let mut end = None;
+                for (row, coefficients) in A.iter().enumerate() {
                     let mut x = y.clone();
                     let mut sx = sensitivities.as_ref().map(|(_, [s, _])| s.clone());
                     for (j, &a) in coefficients.iter().enumerate() {
-                        if row == 5 && j == 1 {
-                            continue; // b2 = 0 in the solution row.
+                        if a == 0.0 {
+                            continue; // Boost omits zero weights.
                         }
                         let a = e.scalar(a);
                         let ha = e.mul(&h, &a);
@@ -902,53 +902,27 @@ impl Emitter<'_> {
                             *sum = e.add(sum, &term);
                         }
                     }
-                    if row == 5 {
-                        let t_new = e.add(t, &h);
-                        let k7 = e.ode_rhs(id, rhs, &t_new, &x)?;
-                        if let (Some((directions, _)), Some(sx)) = (&sensitivities, sx) {
-                            sks.push(e.ode_jvp(directions, rhs, &t_new, &x, &sx));
-                            s_new = Some(sx);
+                    let t_stage = match C.get(row) {
+                        Some(&c) => {
+                            let c = e.scalar(c);
+                            let hc = e.mul(&h, &c);
+                            e.add(t, &hc)
                         }
-                        ks.push(k7);
-                        ks.push(x);
-                        ks.push(t_new);
-                        break;
-                    }
-                    let c = e.scalar(node);
-                    let hc = e.mul(&h, &c);
-                    let t_stage = e.add(t, &hc);
+                        None => e.add(t, &h),
+                    };
                     let kn = e.ode_rhs(id, rhs, &t_stage, &x)?;
                     if let (Some((directions, _)), Some(sx)) = (&sensitivities, &sx) {
                         sks.push(e.ode_jvp(directions, rhs, &t_stage, &x, sx));
                     }
                     ks.push(kn);
+                    end = Some((t_stage, x, sx));
                 }
-                let t_new = ks.pop().expect("end time");
-                let y_new = ks.pop().expect("5th-order state");
-                // ks = k1..k7. Error estimate in Boost's order.
-                let error = e.ode_error_estimate(&h, &ks);
-                let y_abs = e.abs(y);
-                let k_abs = e.abs(k);
-                let h_abs = e.abs(&h);
-                let slope = e.mul(&h_abs, &k_abs);
-                let scale = e.add(&y_abs, &slope);
-                let scale = e.mul(limits.rtol, &scale);
-                let scale = e.add(limits.atol, &scale);
-                let ratio = e.div(&error, &scale);
-                let (ratio, _) = e.broadcast_pair(&ratio, y);
-                let mut err = e.reduce_max(&ratio);
+                let (t_new, y_new, s_new) = end.expect("the solution row");
                 // The coupled norm runs over the sensitivities too, each scaled
                 // by its own magnitude and slope, as Boost scales any state.
-                if let Some((_, [s, s_slope])) = &sensitivities {
-                    let error = e.ode_error_estimate(&h, &sks);
-                    let s_abs = e.abs(s);
-                    let slope_abs = e.abs(s_slope);
-                    let slope = e.mul(&h_abs, &slope_abs);
-                    let scale = e.add(&s_abs, &slope);
-                    let scale = e.mul(limits.rtol, &scale);
-                    let scale = e.add(limits.atol, &scale);
-                    let ratio = e.div(&error, &scale);
-                    let s_err = e.reduce_max(&ratio);
+                let mut err = e.ode_error_norm(&h, y, &ks, limits);
+                if let Some((_, [s, _])) = &sensitivities {
+                    let s_err = e.ode_error_norm(&h, s, &sks, limits);
                     err = e.max(&err, &s_err);
                 }
                 let err = e.without_derivative(&err);
@@ -1014,6 +988,27 @@ impl Emitter<'_> {
             },
         )?;
         Ok(Step::from_values(&results[..len], coupled))
+    }
+
+    /// Boost's `default_error_checker` norm of a step from `x` with stages
+    /// `k1..k7`: `max_i |err_i| / (atol + rtol (|x_i| + |h| |k1_i|))`.
+    fn ode_error_norm(
+        &mut self,
+        h: &Value,
+        x: &Value,
+        stages: &[Value],
+        limits: &Limits<'_>,
+    ) -> Value {
+        let error = self.ode_error_estimate(h, stages);
+        let x_abs = self.abs(x);
+        let slope_abs = self.abs(&stages[0]);
+        let h_abs = self.abs(h);
+        let slope = self.mul(&h_abs, &slope_abs);
+        let scale = self.add(&x_abs, &slope);
+        let scale = self.mul(limits.rtol, &scale);
+        let scale = self.add(limits.atol, &scale);
+        let ratio = self.div(&error, &scale);
+        self.reduce_max(&ratio)
     }
 
     /// Componentwise local-error magnitudes for either the state or its

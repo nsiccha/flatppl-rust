@@ -5,18 +5,13 @@ mod common_normal;
 use std::collections::HashMap;
 
 use super::{
-    Expr, Factor, Reducer, call, map, materialize, op, per_cell, resolve, resolve_record_field,
+    Cells, Expr, Factor, Reducer, call, map, materialize, op, per_cell, resolve,
+    resolve_record_field, select_packed,
 };
 use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{
     Call, CallHead, Dim, Inputs, Module, Node, NodeId, Ref, Scalar, ScalarType, Type, ValueSet,
 };
-
-/// Fixed observations in either literal spelling.
-enum Observed {
-    Nodes(Vec<NodeId>),
-    Packed(flatppl_core::Packed),
-}
 
 // A small selector evaluator. It never follows a promoted query input's RHS.
 pub(super) fn fixed_indices(m: &Module, id: NodeId, r: &Reducer) -> Option<Vec<i64>> {
@@ -412,10 +407,7 @@ pub(super) fn reduce_factor(r: &mut Reducer, m: &mut Module, f: &Factor) -> Opti
         return None;
     }
     let root = resolve_record_field(m, f.observed, &r.boundary);
-    let literal = match m.node(root) {
-        Node::Packed(p) => Some(Observed::Packed(p.clone())),
-        _ => call(m, root, "vector").map(|c| Observed::Nodes(c.args.to_vec())),
-    };
+    let literal = Cells::of(m, root);
     r.fallback = "parameters need shared scalars or fixed, in-range gather selectors";
     // A gather-shaped parameter makes this grouping's factor, in range or not.
     r.grouped_claim = f
@@ -502,21 +494,10 @@ pub(super) fn reduce_factor(r: &mut Reducer, m: &mut Module, f: &Factor) -> Opti
                     } => {
                         let index = key.next()?;
                         let resolved = resolve(&candidate, *array, &reducer.boundary);
-                        if let Some(c) = call(&candidate, resolved, "vector") {
-                            let value = c.args[usize::try_from(index - 1).ok()?];
-                            if candidate.type_of(value) == Some(elem) {
-                                return Some((*name, value));
-                            }
-                        }
-                        // The packed spelling's element, typed as its literal would be.
-                        if let Node::Packed(p) = candidate.node(resolved)
-                            && let Some(value) = p.get(usize::try_from(index - 1).ok()?)
-                            && Type::Scalar(p.scalar_type()) == *elem
+                        let position = usize::try_from(index - 1).ok()?;
+                        if let Some(value) = candidate.vector_element(resolved, position)
+                            && candidate.type_of(value) == Some(elem)
                         {
-                            let set = ValueSet::of_literal(&value);
-                            let value = candidate.alloc(Node::Lit(value));
-                            candidate.set_type(value, elem.clone());
-                            candidate.set_valueset(value, set);
                             return Some((*name, value));
                         }
                         let value = materialize(
@@ -531,20 +512,10 @@ pub(super) fn reduce_factor(r: &mut Reducer, m: &mut Module, f: &Factor) -> Opti
                 Some((*name, value))
             })
             .collect::<Option<Vec<_>>>()?;
-        let observed = if let Some(Observed::Packed(p)) = &literal {
-            // Select the group's cells into a new buffer, promoted to the
-            // observed element type as `real(cell)` would be.
+        let observed = if let Some(Cells::Packed(p)) = &literal {
             let real = matches!(elem.as_ref(), Type::Scalar(ScalarType::Real));
-            let selected = positions
-                .iter()
-                .map(|&i| match p.get(i)? {
-                    Scalar::Int(n) if real => Some(Scalar::Real(n as f64)),
-                    Scalar::Bool(b) if real => Some(Scalar::Real(f64::from(u8::from(b)))),
-                    value => Some(value),
-                })
-                .collect::<Option<Vec<_>>>()?;
-            candidate.alloc_literals(&selected)?
-        } else if let Some(Observed::Nodes(items)) = &literal {
+            select_packed(&mut candidate, p, &positions, real)?
+        } else if let Some(Cells::Nodes(items)) = &literal {
             let items = positions
                 .iter()
                 .map(|&i| {

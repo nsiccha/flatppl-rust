@@ -18,10 +18,10 @@ fn infer(source: &str, pack: bool) -> Module {
     module
 }
 
-fn lower(mut module: Module) -> Module {
+fn try_lower(module: &mut Module) -> Result<Module, flatppl_determinizer::RefuseError> {
     let roots = [module.intern("inputs"), module.intern("outputs")];
     flatppl_determinizer::determinize_with_options(
-        &module,
+        module,
         &Default::default(),
         Some(&roots),
         &flatppl_determinizer::LoweringOptions {
@@ -29,7 +29,10 @@ fn lower(mut module: Module) -> Module {
             ..Default::default()
         },
     )
-    .unwrap()
+}
+
+fn lower(mut module: Module) -> Module {
+    try_lower(&mut module).unwrap()
 }
 
 fn emit(module: &Module) -> String {
@@ -256,6 +259,70 @@ fn loaded_observations_take_the_rules_of_written_ones() -> Result<(), Box<dyn st
     }
     std::fs::remove_file(path)?;
     Ok(())
+}
+
+/// Why inference or lowering refuses `source`, or `None` when both accept it.
+fn refusal(source: &str, pack: bool) -> Option<String> {
+    let mut module = flatppl_syntax::parse(source).unwrap();
+    if pack {
+        assert!(module.pack_literal_vectors() > 0, "nothing to pack");
+    }
+    let errors: Vec<_> = flatppl_infer::infer(&mut module)
+        .iter()
+        .filter(|d| d.severity == flatppl_infer::Severity::Error)
+        .map(|d| d.message.to_string())
+        .collect();
+    if errors.is_empty() {
+        try_lower(&mut module).err().map(|e| e.reason)
+    } else {
+        Some(errors.join("\n"))
+    }
+}
+
+/// A check that reads written entries reads packed ones, reals and integers
+/// alike, and refuses with the same words. The last case of each is accepted.
+#[test]
+fn packed_entries_are_refused_as_written_ones() {
+    let scaled = |scale: &str| {
+        format!(
+            "t = elementof(reals)\na = {scale}\n\
+             d = pushfwd(x -> x .* a, iid(Normal(mu = 0.0, sigma = 1.0), 3))\n\
+             inputs = t\noutputs = t + logdensityof(d, [0.7, -1.2, 2.5])"
+        )
+    };
+    let mixture = |weights: &str| {
+        format!(
+            "s = rnginit(0)\nw = {weights}\n\
+             d = normalize(ksuperpose(Normal, w, mu = [0.5, 1.5], sigma = 1.0))\n\
+             inputs = s\noutputs = rand(d, s)"
+        )
+    };
+    let seeded = |seed: &str| {
+        format!(
+            "t = elementof(reals)\ns = rnginit({seed})\n\
+             inputs = t\noutputs = rand(Normal(mu = t, sigma = 1.0), s)"
+        )
+    };
+    for (source, expected) in [
+        (scaled("[2.0, 0.0, 1.5]"), Some("zero scale entry")),
+        (scaled("[2, 0, 1]"), Some("zero scale entry")),
+        (scaled("[2.0, 1.0, 1.5]"), None),
+        (mixture("[0.0, 0.0]"), Some("all-zero weights")),
+        (mixture("[0, 0]"), Some("all-zero weights")),
+        (mixture("[0.0, 1.0]"), None),
+        (
+            seeded("[42, 256, 0]"),
+            Some("has element 256, outside 0..255"),
+        ),
+        (seeded("[42, 255, 0]"), None),
+    ] {
+        let written = refusal(&source, false);
+        assert_eq!(refusal(&source, true), written, "{source}");
+        match (&written, expected) {
+            (Some(reason), Some(text)) => assert!(reason.contains(text), "{source}: {reason}"),
+            (reason, expected) => assert_eq!(reason.as_deref(), expected, "{source}"),
+        }
+    }
 }
 
 #[test]

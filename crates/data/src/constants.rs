@@ -527,8 +527,8 @@ impl Constant {
                     }
                     ArrayData::Complex(_) | ArrayData::Values(_) => None,
                 };
-                let values = match packed.filter(|p| p.len() >= Packed::MIN_LEN) {
-                    Some(packed) => module.alloc(Node::Packed(packed)),
+                let values = match packed {
+                    Some(packed) => module.alloc_packed(packed),
                     None => {
                         let values = data
                             .iter()

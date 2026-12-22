@@ -33,8 +33,8 @@ pub enum Node {
     Call(Call),
     /// A literal vector held as one typed buffer: the value of
     /// `(vector lit_1 … lit_n)` over its elements, with no child nodes. Fixed
-    /// data takes this form; read either spelling through
-    /// [`Module::literals`](crate::Module::literals).
+    /// data takes this form, so a pass that reads literal `vector` calls reads
+    /// this node too.
     Packed(crate::Packed),
 }
 
