@@ -11755,6 +11755,8 @@ pub(crate) fn call_valueset(
         BuiltinId::Draw => args
             .first()
             .map_or(ValueSet::Unknown, |(n, _, _)| inf.lookup_valueset(*n)),
+        // §06: independent draws, one per position, so the operand's support is
+        // repeated over every axis of the size.
         BuiltinId::Iid => {
             let inner = args
                 .first()
@@ -11762,9 +11764,7 @@ pub(crate) fn call_valueset(
             match (inner, ty) {
                 (ValueSet::Unknown, _) => ValueSet::Unknown,
                 (inner, Type::Measure { domain, .. }) => match domain.as_ref() {
-                    Type::Array { shape, .. } if shape.len() == 1 => {
-                        ValueSet::CartPow(Box::new(inner), shape[0])
-                    }
+                    Type::Array { shape, .. } => flatppl_core::ty::cartpow_over(inner, shape),
                     Type::Table { nrows, .. } => ValueSet::CartPow(Box::new(inner), *nrows),
                     _ => ValueSet::Unknown,
                 },

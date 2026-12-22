@@ -126,6 +126,27 @@ fn nested_arrays_keep_their_nesting_in_domains() -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
+/// A host picks a parameter's free coordinates from its reported domain, so a
+/// matrix of positive draws has to report a positive element set.
+#[test]
+fn matrix_draws_report_their_element_support() -> Result<(), Box<dyn std::error::Error>> {
+    let rows = bindings(
+        "b ~ iid(LogNormal(-1.0, 0.75), [2, 1])\nd ~ iid(Normal(0.0, 1.0), [2, 1])\n\
+         prior = lawof(record(b = b, d = d))\n",
+    )?;
+    let matrix = |set: &str| json!({"set": "cartpow", "of": {"set": set}, "shape": [2, 1]});
+    assert_eq!(rows["b"]["domain"], matrix("posreals"));
+    assert_eq!(rows["d"]["domain"], matrix("reals"));
+    assert_eq!(
+        rows["prior"]["domain"],
+        json!({"set": "record", "fields": [
+            {"name": "b", "set": matrix("posreals")},
+            {"name": "d", "set": matrix("reals")},
+        ]})
+    );
+    Ok(())
+}
+
 #[test]
 fn corrcholesky_domains_report_their_matrix_shape() -> Result<(), Box<dyn std::error::Error>> {
     let rows = bindings("L = elementof(corrcholesky(3))\nM ~ LKJCholesky(2, 4.0)\n")?;
