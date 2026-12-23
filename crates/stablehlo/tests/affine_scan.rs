@@ -148,7 +148,7 @@ fn gpu_non_affine_integer_steps_keep_the_loop() {
 #[test]
 fn small_nonlinear_gpu_scans_write_ordered_blocks_and_an_exact_tail() {
     for dtype in [Dtype::F32, Dtype::F64] {
-        for n in [1, 31, 32, 33, 34, 35] {
+        for n in [1, 9, 31, 32, 33, 34, 35] {
             let prefix = format!(
                 "y = elementof(cartpow(reals,{n}))\n\
                  seed = elementof(reals)\n\
@@ -159,6 +159,12 @@ fn small_nonlinear_gpu_scans_write_ordered_blocks_and_an_exact_tail() {
                 let source = format!("{prefix}outputs = {result}");
                 for target in [Target::Cpu, Target::Gpu] {
                     let ir = emit_with_dtype(&source, target, dtype);
+                    if target == Target::Cpu && n <= 8 {
+                        // A short CPU scan runs its steps straight-line.
+                        assert!(!ir.contains("stablehlo.while"), "{ir}");
+                        assert_eq!(ir.matches("stablehlo.tanh").count(), n, "{ir}");
+                        continue;
+                    }
                     let stepped = target == Target::Gpu && n >= 32;
                     let expected = if stepped { 4 + n % 4 } else { 1 };
                     assert_eq!(ir.matches("stablehlo.tanh").count(), expected, "{ir}");

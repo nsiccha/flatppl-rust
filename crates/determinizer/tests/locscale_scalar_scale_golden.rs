@@ -20,7 +20,7 @@ const TWO_LOG_2: f64 = 1.386_294_361_119_890_6;
 /// 2·log 3, mpmath 1.4.1 at 50 digits: 2.1972245773362193828.
 const TWO_LOG_3: f64 = 2.197_224_577_336_219_4;
 
-const LOWER_DIMENSIONAL: &str = "the image of a law on a lower-dimensional support has no density";
+const LOWER_DIMENSIONAL: &str = "unsupported map on a lower-dimensional support";
 
 fn module(src: &str) -> flatppl_core::Module {
     let mut m = flatppl_syntax::parse(src).unwrap();
@@ -198,20 +198,49 @@ fn shapes_without_a_density_refuse() {
             "[1.0, 1.0, 1.0]",
             "zero scale entry",
         ),
-        // A matrix scale over a chart, and any map of a correlation law.
         (
-            "locscale(Dirichlet(alpha = [2.0, 3.0, 4.0]), [1.0, 1.0, 1.0], \
-             rowstack([[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]]))",
-            "[1.4, 1.6, 2.0]",
-            LOWER_DIMENSIONAL,
-        ),
-        (
-            "locscale(LKJ(2, 1.0), rowstack([[0.0, 0.0], [0.0, 0.0]]), 2.0)",
-            "rowstack([[2.0, 0.6], [0.6, 2.0]])",
+            "locscale(Dirichlet([2.0,3.0,4.0]),[1.0,1.0,1.0],rowstack([[2.0,1.0,0.0],[0.0,2.0,0.0],[0.0,0.0,2.0]]))",
+            "[1.4,1.6,2.0]",
             LOWER_DIMENSIONAL,
         ),
     ] {
         let got = refusal(&format!("d = {measure}\nlp = logdensityof(d, {point})"));
         assert!(got.contains(reason), "`{measure}`: {got}");
     }
+}
+
+#[test]
+fn scalar_multiples_of_the_identity_scale_only_free_coordinates() {
+    for (m, point, n) in [
+        (
+            "locscale(Dirichlet([2.0,3.0,4.0]),[1.0,1.0,1.0],rowstack([[2.0,0.0,0.0],[0.0,2.0,0.0],[0.0,0.0,2.0]]))",
+            "[1.4,1.6,2.0]",
+            2,
+        ),
+        (
+            "locscale(Uniform(stdsimplex(2)),[0.0,0.0],2.0 .* eye(2))",
+            "[0.5,1.5]",
+            1,
+        ),
+        (
+            "locscale(LKJ(2,1.0),rowstack([[0.0,0.0],[0.0,0.0]]),2.0)",
+            "rowstack([[2.0,0.6],[0.6,2.0]])",
+            1,
+        ),
+    ] {
+        let out = lp(&format!(
+            "d={m}
+lp=logdensityof(d,{point})"
+        ));
+        let volume = eval(&call_arg(&out, "sub", 1));
+        assert!(
+            (volume - f64::from(n) * std::f64::consts::LN_2).abs() < 1e-14,
+            "{out}"
+        );
+    }
+    let out = lp(
+        "d=locscale(Uniform(stdsimplex(2)),[0.0,0.0],rowstack([[0.0,1.0],[1.0,0.0]]))
+lp=logdensityof(d,[0.25,0.75])",
+    );
+    assert_eq!(eval(&call_arg(&out, "sub", 1)), 0.0);
 }

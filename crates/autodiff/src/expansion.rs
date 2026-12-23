@@ -88,8 +88,13 @@ pub fn expand_graph_requests(
         &Default::default(),
     )
     .map_err(|error| Error::new(Some(error.node), error.reason))?;
-    let mut expanded = expressions::lower_requests(&prepared, true)
-        .map_err(|error| source_error(module, &work, &prepared, &requests, &selected, error))?;
+    let mut expanded = expressions::lower_requests(
+        &prepared,
+        true,
+        &LoweringOptions::default(),
+        &Default::default(),
+    )
+    .map_err(|error| source_error(module, &work, &prepared, &requests, &selected, error))?;
     let mut point_names = HashMap::new();
     let retained: Vec<_> = expanded.bindings().map(|(id, b)| (id, b.clone())).collect();
     let mut points = Vec::new();

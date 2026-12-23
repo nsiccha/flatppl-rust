@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use flatppl_core::{Module, Node};
 
 use crate::{
-    ast::{Math, Sym},
+    ast::{Math, Rel, Sym},
     lower::apply_builtin,
 };
 
@@ -103,6 +103,15 @@ pub fn entries(module: &Module, rows: &[crate::render::BindingRender]) -> Vec<No
         module.for_each_child(id, |c| stack.push(c));
     }
     let mut entries: Vec<NotationEntry> = names.into_iter().map(entry).collect();
+    if rows.iter().any(|b| contains(&b.statement.rhs, |m| {
+        matches!(m, Math::Apply { head, .. } if matches!(&**head, Math::Text(t) if t == "Mix"))
+    })) {
+        entries.push(NotationEntry {
+            form: Math::text("Mix"),
+            name: "Mix".into(),
+            note: vec![text("Normalised sum of the weighted measures.")],
+        });
+    }
     // A marked equality (`=ᵍ`) is a symbol of ours; one entry per metric.
     let mut seen: Vec<String> = Vec::new();
     for b in rows {
@@ -114,6 +123,14 @@ pub fn entries(module: &Module, rows: &[crate::render::BindingRender]) -> Vec<No
             continue;
         }
         seen.push(key);
+        if b.statement.rel == Rel::Sim {
+            entries.push(NotationEntry {
+                form: b.statement.relation_form(),
+                name: "iid".into(),
+                note: vec![text("Independent and identically distributed draws.")],
+            });
+            continue;
+        }
         entries.push(NotationEntry {
             form: b.statement.relation_form(),
             name: "metric-equality".to_string(),
@@ -129,9 +146,13 @@ pub fn entries(module: &Module, rows: &[crate::render::BindingRender]) -> Vec<No
 
 /// Whether `m` holds the symbol `sym` anywhere.
 fn contains_sym(m: &Math, sym: Sym) -> bool {
+    contains(m, |n| matches!(n, Math::Sym(s) if *s == sym))
+}
+
+fn contains(m: &Math, matches: impl Fn(&Math) -> bool) -> bool {
     let mut stack = vec![m];
     while let Some(n) = stack.pop() {
-        if matches!(n, Math::Sym(s) if *s == sym) {
+        if matches(n) {
             return true;
         }
         stack.extend(n.children());

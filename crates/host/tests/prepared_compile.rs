@@ -47,6 +47,78 @@ fn main_arguments(source: &str) -> usize {
 }
 
 #[test]
+fn authored_qr_prepares_only_the_projections_used_by_the_score()
+-> Result<(), Box<dyn std::error::Error>> {
+    let query = Context::default().parse(
+        "t=[0.0,1.0,2.0,3.0,4.0,5.0]\nX=colstack([ones(6),t])\ny=[2.0,2.1,3.0,4.5,4.1,5.0]\n\
+         a=qr(X)\nv=transpose(a.Q)*y\nr=sum((y-a.Q*v).^2)\nb=elementof(cartpow(reals,2))\n\
+         inputs=b\noutputs=r+sum((v-a.R*b).^2)",
+        None,
+        None,
+    )?;
+    for dtype in [Dtype::F32, Dtype::F64] {
+        let options = EmitOptions {
+            dtype,
+            ..Default::default()
+        };
+        let plain = query.compile(&options)?;
+        let score = query.compile_prepared(&options)?;
+        let setup = score.preparation.as_deref().expect("fixed QR preparation");
+        assert!(plain.stablehlo.contains("tensor<6x2x"));
+        assert!(setup.stablehlo.contains("tensor<6x2x"));
+        assert_eq!(main_arguments(&setup.stablehlo), 0);
+        assert_eq!(summary_count(setup), 3);
+        assert_eq!(main_arguments(&score.stablehlo), 4);
+        assert!(!score.stablehlo.contains("tensor<6x"));
+    }
+    Ok(())
+}
+
+#[test]
+fn fixed_qr_respects_promoted_inputs_and_conditional_execution()
+-> Result<(), Box<dyn std::error::Error>> {
+    let options = EmitOptions::default();
+    for signature in [
+        "inputs=(X,b)\noutputs=sum(qr(X).R*b)",
+        "inputs=b\noutputs=ifelse(b[1]>0.0,sum(qr(X).R*b),0.0)",
+    ] {
+        let query = Context::default().parse(
+            &format!("X=colstack([ones(4),[0.0,1.0,2.0,3.0]])\nb=elementof(cartpow(reals,2))\n{signature}"),
+            None, None,
+        )?;
+        assert!(query.compile_prepared(&options)?.preparation.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn tuple_projections_and_static_shapes_do_not_prepare_unused_solves()
+-> Result<(), Box<dyn std::error::Error>> {
+    let options = EmitOptions::default();
+    for output in [
+        "(b, sum(R))[1]",
+        "sizeof(B + R)",
+        "lengthof(B*b + R*[1.0,2.0])",
+    ] {
+        let query = Context::default().parse(
+            &format!(
+                "A=rowstack([[1.0,1.0],[1.0,1.0]])\n\
+                 R=qr(colstack([linsolve(A,[2.0,1.0]),[1.0,2.0]])).R\n\
+                 b=elementof(cartpow(reals,2))\nB=elementof(cartpow(reals,[2,2]))\n\
+                 inputs=(B,b)\noutputs={output}"
+            ),
+            None,
+            None,
+        )?;
+        assert!(
+            query.compile_prepared(&options)?.preparation.is_none(),
+            "{output}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn fixed_regression_uses_fewer_qr_levels_in_double_precision()
 -> Result<(), Box<dyn std::error::Error>> {
     let values = (0..257)

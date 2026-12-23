@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-type Objects = BTreeMap<String, Value>;
+type Objects<'a> = BTreeMap<String, &'a Value>;
 type Point = BTreeMap<String, (Value, bool)>;
 
 #[derive(Default, Clone, PartialEq)]
@@ -18,12 +18,16 @@ pub(super) struct Context {
     pub(super) fixed: BTreeMap<String, Value>,
 }
 
-pub(super) struct Workspace {
+pub(super) struct Workspace<'a> {
+    channels: histfactory::Channels<'a>,
+    binned_ids: BTreeMap<&'a str, usize>,
+    pub(super) root: bool,
+    pub(super) clip_shapes: bool,
     leaves_cache: RefCell<BTreeMap<String, BTreeSet<String>>>,
-    pub(super) distributions: Objects,
-    pub(super) functions: Objects,
-    pub(super) likelihoods: Objects,
-    pub(super) analyses: Vec<Value>,
+    pub(super) distributions: Objects<'a>,
+    pub(super) functions: Objects<'a>,
+    pub(super) likelihoods: Objects<'a>,
+    pub(super) analyses: &'a [Value],
     pub(super) datasets: BTreeMap<String, Dataset>,
     pub(super) domains: BTreeMap<String, Axes>,
     pub(super) points: BTreeMap<String, Point>,
@@ -36,10 +40,10 @@ fn entries<'a>(doc: &'a Value, block: &str) -> Result<&'a [Value]> {
         array(doc, block)
     }
 }
-fn collect<T>(
-    doc: &Value,
+fn collect<'a, T>(
+    doc: &'a Value,
     block: &str,
-    f: impl Fn(&Value) -> Result<T>,
+    f: impl Fn(&'a Value) -> Result<T>,
 ) -> Result<BTreeMap<String, T>> {
     entries(doc, block)?
         .iter()
@@ -54,15 +58,24 @@ fn optional_names(v: &Value, key: &str) -> Result<Vec<String>> {
     }
 }
 
-impl Workspace {
-    pub(super) fn parse(doc: &Value) -> Result<Self> {
-        let objects = |k| collect(doc, k, |v| Ok(v.clone()));
+impl<'a> Workspace<'a> {
+    pub(super) fn parse(
+        doc: &'a Value,
+        mode: crate::Hs3Mode,
+        channels: histfactory::Channels<'a>,
+    ) -> Result<Self> {
+        let objects = |k| collect(doc, k, Ok);
+        let root = crate::reader::is_root(doc);
         Ok(Self {
+            root,
+            channels,
+            binned_ids: factors::binned_ids(entries(doc, "distributions")?)?,
+            clip_shapes: root && mode == crate::Hs3Mode::RootCompatible,
             leaves_cache: RefCell::default(),
             distributions: objects("distributions")?,
             functions: objects("functions")?,
             likelihoods: objects("likelihoods")?,
-            analyses: entries(doc, "analyses")?.to_vec(),
+            analyses: entries(doc, "analyses")?,
             datasets: collect(doc, "data", Dataset::parse)?,
             domains: collect(doc, "domains", |v| axes::axes(v, Usage::Domain))?,
             points: collect(doc, "parameter_points", |p| {
@@ -79,9 +92,43 @@ impl Workspace {
         })
     }
 
-    pub(super) fn dist(&self, n: &str) -> Result<&Value> {
+    pub(super) fn identity(&self, obj: &Value) -> Result<factors::Identity> {
+        if let Some(n) = obj["name"].as_str()
+            && let Some(&id) = self.binned_ids.get(n)
+        {
+            return Ok(factors::Identity::Binned(id));
+        }
+        factors::identity(obj)
+    }
+
+    pub(super) fn observation_key(
+        &self,
+        obj: &Value,
+        variates: &[String],
+        data: &Dataset,
+    ) -> Result<Value> {
+        let mut used = BTreeSet::new();
+        // Only event data need a projection onto the columns used by this factor.
+        if matches!(data, Dataset::Events { .. }) {
+            used.extend(variates.iter().cloned());
+            for n in self.references(obj)? {
+                used.extend(self.variables_of(&n)?);
+            }
+        }
+        Ok(data.observation_key(variates, &used))
+    }
+
+    pub(super) fn channel(&self, obj: &Value) -> Result<&histfactory::Channel<'a>> {
+        let n = name(obj)?;
+        self.channels
+            .get(n)
+            .ok_or_else(|| Error::UnresolvedRef(n.to_owned()))
+    }
+
+    pub(super) fn dist(&self, n: &str) -> Result<&'a Value> {
         self.distributions
             .get(n)
+            .copied()
             .ok_or_else(|| Error::UnresolvedRef(n.to_owned()))
     }
 
@@ -104,7 +151,7 @@ impl Workspace {
             )));
         }
         let mut result: BTreeSet<_> = variate_labels(obj)?.into_iter().collect();
-        for r in references(obj)? {
+        for r in self.references(obj)? {
             result.extend(self.leaves(&r, path)?);
         }
         if kind(obj)? == "integral" {
@@ -184,6 +231,38 @@ impl Workspace {
         Ok(vars)
     }
 
+    /// RooGaussian may observe its location instead of x. The Gaussian kernel
+    /// is symmetric in these two arguments. Its normalization range belongs
+    /// to the paired data, so never change the shared distribution.
+    pub(super) fn reversed_gaussian(
+        &self,
+        obj: &Value,
+        data: Option<&Dataset>,
+    ) -> Result<Option<Value>> {
+        let Some(data) = data else { return Ok(None) };
+        if !self.root
+            || !crate::reader::observes_mean(obj, |v| data.axes().iter().any(|(n, _)| n == v))
+        {
+            return Ok(None);
+        }
+
+        let mean = string(obj, "mean")?;
+        if self.functions.contains_key(mean) || self.functions.contains_key(string(obj, "x")?) {
+            return Err(invalid(
+                "exchanging Gaussian x and mean requires two direct variables",
+            ));
+        }
+        if let Some(sigma) = obj["sigma"].as_str()
+            && self.variables_of(sigma)?.iter().any(|v| v == mean)
+        {
+            return Err(invalid("the Gaussian width depends on the observed mean"));
+        }
+        let mut reversed = obj.clone();
+        reversed["x"] = obj["mean"].clone();
+        reversed["mean"] = obj["x"].clone();
+        Ok(Some(reversed))
+    }
+
     pub(super) fn parameters(&self, l: &Value) -> Result<BTreeSet<String>> {
         let mut result = BTreeSet::new();
         let data = l["data"].as_array();
@@ -199,7 +278,15 @@ impl Workspace {
             self.pair_parameters(d, datum, 0, &mut result)?;
         }
         for d in optional_names(l, "aux_distributions")? {
-            result.extend(self.variables_of(&d)?);
+            // ROOT can evaluate a constraint at a derived quantity. Its
+            // dependencies are inputs. Paired variates remain data labels.
+            for v in self.variables_of(&d)? {
+                if self.root && self.functions.contains_key(&v) {
+                    result.extend(self.variables_of(&v)?);
+                } else {
+                    result.insert(v);
+                }
+            }
         }
         Ok(result)
     }
@@ -232,7 +319,8 @@ impl Workspace {
                 .flat_map(Dataset::axes)
                 .map(|(n, _)| n.clone())
                 .collect();
-            let vars = self.variates(obj, &observed)?;
+            let reversed = self.reversed_gaussian(obj, datum)?;
+            let vars = self.variates(reversed.as_ref().unwrap_or(obj), &observed)?;
             out.extend(
                 self.variables_of(n)?
                     .into_iter()
@@ -240,6 +328,22 @@ impl Workspace {
             );
         }
         Ok(())
+    }
+
+    pub(super) fn root_event_axes(&self) -> Option<&Axes> {
+        let Dataset::Events { axes, .. } = self.datasets.values().next()? else {
+            return None;
+        };
+        let matches = |other: &Axes| {
+            axes.iter()
+                .all(|(name, axis)| other.iter().any(|(n, a)| n == name && a.same_range(axis)))
+        };
+        if !matches(self.domains.get("default_domain")?) {
+            return None;
+        }
+        self.datasets.values().all(|data| matches!(data,
+            Dataset::Events { axes: other, .. } if other.len() == axes.len() && matches(other)
+        )).then_some(axes)
     }
 
     /// Evaluate only the fixed values in ROOT's unselected default objects. No free
@@ -339,6 +443,17 @@ impl Workspace {
             if let Some((value, source)) = self.root_fixed(p)? {
                 ctx.fixed.insert(p.clone(), value);
                 diagnostics.push(Diagnostic::fallback(path,format!("analysis `{}` omits parameter `{p}`. ROOT compatibility uses its fixed value from `{source}`",name(a)?)));
+            } else if self.root
+                && let Some((value, false)) =
+                    self.points.get("default_values").and_then(|v| v.get(p))
+                && let Some((_, axis @ Axis::Continuous { .. })) = self
+                    .domains
+                    .get("default_domain")
+                    .and_then(|axes| axes.iter().find(|(key, _)| key == p))
+                && axis.accepts(value)
+            {
+                ctx.axes.insert(p.clone(), axis.clone());
+                diagnostics.push(Diagnostic::fallback(path,format!("analysis `{}` omits parameter `{p}`. ROOT compatibility keeps it free over its range in `default_domain`",name(a)?)));
             } else {
                 diagnostics.push(Diagnostic::error(path,format!("analysis `{}` must select a domain or a constant parameter point for `{p}`",name(a)?)));
             }
@@ -427,37 +542,46 @@ fn variate_labels(v: &Value) -> Result<Vec<String>> {
     }
 }
 
-pub(super) fn references(v: &Value) -> Result<Vec<String>> {
-    let k = kind(v)?;
-    let fields: &[&str] = match k {
-        "rate_extended_dist" | "bincounts_extended_dist" => &["rate", "dist"],
-        "rate_density_dist" | "bincounts_density_dist" => &["density"],
-        "density_function_dist" | "log_density_function_dist" => &["function"],
-        "efficiency_product_pdf_dist" => &["eff", "pdf"],
-        "mixture_dist" | "mixture_model" => &["summands", "coefficients"],
-        "product_dist" => &["factors"],
-        "combined_dist" => return Ok(factors::components(v)?.into_values().collect()),
-        "array_dist" => {
-            let mut vars = Vec::new();
-            for c in factors::array_components(v)? {
-                vars.extend(references(&c)?);
+impl Workspace<'_> {
+    pub(super) fn references(&self, v: &Value) -> Result<Vec<String>> {
+        let k = kind(v)?;
+        let fields: &[&str] = match k {
+            "rate_extended_dist" | "bincounts_extended_dist" => &["rate", "dist"],
+            "rate_density_dist" | "bincounts_density_dist" => &["density"],
+            "density_function_dist" | "log_density_function_dist" => &["function"],
+            "efficiency_product_pdf_dist" => &["eff", "pdf"],
+            "mixture_dist" | "mixture_model" => &["summands", "coefficients"],
+            "product_dist" => &["factors"],
+            "combined_dist" => return Ok(factors::components(v)?.into_values().collect()),
+            "array_dist" => {
+                let mut vars = Vec::new();
+                for c in factors::array_components(v)? {
+                    vars.extend(self.references(&c)?);
+                }
+                return Ok(vars);
             }
-            return Ok(vars);
+            "histfactory" | "histfactory_dist" => {
+                let r = &self.channel(v)?.references;
+                return Ok(r
+                    .parameters
+                    .keys()
+                    .chain(&r.custom_functions)
+                    .cloned()
+                    .collect());
+            }
+            _ => return primitives::references(v),
+        };
+        let mut result = Vec::new();
+        for field in fields {
+            match &v[*field] {
+                Value::String(n) => result.push(n.clone()),
+                Value::Number(_) => {}
+                Value::Array(a) => {
+                    result.extend(a.iter().filter_map(Value::as_str).map(str::to_owned))
+                }
+                _ => return Err(invalid(format!("invalid operand `{field}` for {k}"))),
+            }
         }
-        "histfactory" | "histfactory_dist" => {
-            let r = histfactory::references(v)?;
-            return Ok(r.parameters.into_keys().chain(r.custom_functions).collect());
-        }
-        _ => return primitives::references(v),
-    };
-    let mut result = Vec::new();
-    for field in fields {
-        match &v[*field] {
-            Value::String(n) => result.push(n.clone()),
-            Value::Number(_) => {}
-            Value::Array(a) => result.extend(a.iter().filter_map(Value::as_str).map(str::to_owned)),
-            _ => return Err(invalid(format!("invalid operand `{field}` for {k}"))),
-        }
+        Ok(result)
     }
-    Ok(result)
 }

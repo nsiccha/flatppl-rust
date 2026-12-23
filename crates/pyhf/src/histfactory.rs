@@ -4,6 +4,7 @@ use crate::auxiliary::{Constraint, Normal};
 use crate::error::{Error, Result};
 use crate::model::{Modifier, SampleData};
 use flatppl_convert::Builder;
+use flatppl_core::Symbol;
 use flatppl_core::id::NodeId;
 
 /// The sample's nominal data as a FlatPPL array node.
@@ -108,11 +109,7 @@ pub fn emit_shapesys_constraint(
 ) -> Constraint {
     let sigma_elems: Vec<NodeId> = sigma_vals.iter().map(|&v| b.lit_real(v)).collect();
     let sigma_arr = b.array(&sigma_elems);
-    let sigma_name = b.bind_unique_doc(
-        &format!("{param}_sigma"),
-        sigma_arr,
-        "Absolute per-bin uncertainties (pyhf shapesys data).",
-    );
+    let sigma_name = b.bind_unique(&format!("{param}_sigma"), sigma_arr);
     // The `(nominal/sigma)^2` expression reads better, but it cannot express a
     // measurement's `factors` override, and it is infinite on a bin with a
     // non-positive nominal or uncertainty. Pin the vector in either case.
@@ -129,11 +126,7 @@ pub fn emit_shapesys_constraint(
             .collect();
         b.array(&elems)
     };
-    let tau_name = b.bind_unique_doc(
-        &format!("{param}_tau"),
-        t,
-        "Effective event counts (nominal/sigma)^2: the Poisson constraint's rate factor.",
-    );
+    let tau_name = b.bind_unique(&format!("{param}_tau"), t);
     let gamma = b.self_ref(param);
     let tau_ref = b.self_ref(&tau_name);
     let mul = b.call_head("mul");
@@ -141,11 +134,7 @@ pub fn emit_shapesys_constraint(
     let cp = b.module_call("hepphys", "ContinuedPoisson");
     let dist = b.call("broadcast", &[cp, mean]);
     let kernel = b.functionof(dist);
-    let constraint_name = b.bind_unique_doc(
-        &format!("{param}_constraint"),
-        kernel,
-        "Auxiliary Poisson constraint on the nuisance parameter.",
-    );
+    let constraint_name = b.bind_unique(&format!("{param}_constraint"), kernel);
     let constraint_ref = b.self_ref(&constraint_name);
     // pyhf observes the default rate factors unless the measurement sets
     // `auxdata`. A `factors` override moves the rate only.
@@ -160,11 +149,7 @@ pub fn emit_shapesys_constraint(
     };
     let obs = observed_aux(b, ov, derived_obs);
     let term = b.call("likelihoodof", &[constraint_ref, obs]);
-    let term_name = b.bind_unique_doc(
-        &format!("{param}_constraint_likelihood"),
-        term,
-        "shapesys constraint likelihood term.",
-    );
+    let term_name = b.bind_unique(&format!("{param}_constraint_likelihood"), term);
     Constraint {
         likelihood: b.self_ref(&term_name),
         normal: None,
@@ -193,28 +178,21 @@ pub fn emit_normal01_constraint(b: &mut Builder, param: &str, ov: &AuxOverride) 
     let sigma_one = b.lit_real(1.0);
     let normal = b.call_kw("Normal", &[("mu", alpha), ("sigma", sigma_one)]);
     let kernel = b.functionof(normal);
-    let constraint_name = b.bind_unique_doc(
-        &format!("{param}_constraint"),
-        kernel,
-        "Auxiliary Gaussian constraint on the nuisance parameter.",
-    );
+    let constraint_name = b.bind_unique(&format!("{param}_constraint"), kernel);
     let constraint_ref = b.self_ref(&constraint_name);
     // Scalar parameter, so the measurement's `auxdata` is one number.
     let obs_zero = ov
         .centre
         .unwrap_or_else(|| b.lit_real(ov.auxdata.first().copied().unwrap_or(0.0)));
     let term = b.call("likelihoodof", &[constraint_ref, obs_zero]);
-    let term_name = b.bind_unique_doc(
-        &format!("{param}_constraint_likelihood"),
-        term,
-        "Constraint likelihood term (observed at 0).",
-    );
+    let term_name = b.bind_unique(&format!("{param}_constraint_likelihood"), term);
     Constraint {
         likelihood: b.self_ref(&term_name),
         normal: Some(Normal {
             mean: b.array(&[alpha]),
             sigma: b.array(&[sigma_one]),
             observed: b.array(&[obs_zero]),
+            bindings: [constraint_name, term_name],
         }),
     }
 }
@@ -233,25 +211,18 @@ pub fn emit_lumi_constraint(
     let sigma_node = b.lit_real(sigma);
     let normal = b.call_kw("Normal", &[("mu", lam), ("sigma", sigma_node)]);
     let kernel = b.functionof(normal);
-    let constraint_name = b.bind_unique_doc(
-        &format!("{param}_constraint"),
-        kernel,
-        "Auxiliary luminosity constraint.",
-    );
+    let constraint_name = b.bind_unique(&format!("{param}_constraint"), kernel);
     let constraint_ref = b.self_ref(&constraint_name);
     let nom_node = centre.unwrap_or_else(|| b.lit_real(nom));
     let term = b.call("likelihoodof", &[constraint_ref, nom_node]);
-    let term_name = b.bind_unique_doc(
-        &format!("{param}_constraint_likelihood"),
-        term,
-        "Luminosity constraint likelihood term.",
-    );
+    let term_name = b.bind_unique(&format!("{param}_constraint_likelihood"), term);
     Constraint {
         likelihood: b.self_ref(&term_name),
         normal: Some(Normal {
             mean: b.array(&[lam]),
             sigma: b.array(&[sigma_node]),
             observed: b.array(&[nom_node]),
+            bindings: [constraint_name, term_name],
         }),
     }
 }
@@ -281,36 +252,25 @@ pub fn emit_staterror_constraint(
         };
         let delta_elems: Vec<NodeId> = deltas.iter().map(|&v| b.lit_real(v)).collect();
         let delta_arr = b.array(&delta_elems);
-        let delta_name = b.bind_unique_doc(
-            &format!("{param}_delta"),
-            delta_arr,
-            "Relative per-bin MC-stat uncertainty (Gaussian constraint width).",
-        );
+        let delta_name = b.bind_unique(&format!("{param}_delta"), delta_arr);
         let delta_ref = b.self_ref(&delta_name);
         let normal = b.call_head("Normal");
         let model = b.call("broadcast", &[normal, gamma, delta_ref]);
         let kernel = b.functionof(model);
-        let constraint_name = b.bind_unique_doc(
-            &format!("{param}_constraint"),
-            kernel,
-            "Auxiliary Gaussian (MC-stat) constraint on the nuisance parameter.",
-        );
+        let constraint_name = b.bind_unique(&format!("{param}_constraint"), kernel);
         let ones: Vec<NodeId> = sum_nom.iter().map(|_| b.lit_real(1.0)).collect();
         let derived_obs = b.array(&ones);
         let obs = observed_aux(b, ov, derived_obs);
         let constraint_ref = b.self_ref(&constraint_name);
         let term = b.call("likelihoodof", &[constraint_ref, obs]);
-        let term_name = b.bind_unique_doc(
-            &format!("{param}_constraint_likelihood"),
-            term,
-            "staterror constraint likelihood term.",
-        );
+        let term_name = b.bind_unique(&format!("{param}_constraint_likelihood"), term);
         return Constraint {
             likelihood: b.self_ref(&term_name),
             normal: Some(Normal {
                 mean: gamma,
                 sigma: delta_ref,
                 observed: obs,
+                bindings: [constraint_name, term_name],
             }),
         };
     }
@@ -327,31 +287,19 @@ pub fn emit_staterror_constraint(
     };
     let tau_elems: Vec<NodeId> = taus.iter().map(|&v| b.lit_real(v)).collect();
     let tau_arr = b.array(&tau_elems);
-    let tau_name = b.bind_unique_doc(
-        &format!("{param}_tau"),
-        tau_arr,
-        "Effective event counts: the Poisson constraint's observed aux data.",
-    );
+    let tau_name = b.bind_unique(&format!("{param}_tau"), tau_arr);
     let tau_ref = b.self_ref(&tau_name);
     let mul = b.call_head("mul");
     let mean = b.call("broadcast", &[mul, gamma, tau_ref]);
     let cp = b.module_call("hepphys", "ContinuedPoisson");
     let dist = b.call("broadcast", &[cp, mean]);
     let kernel = b.functionof(dist);
-    let constraint_name = b.bind_unique_doc(
-        &format!("{param}_constraint"),
-        kernel,
-        "Auxiliary Poisson (MC-stat) constraint on the nuisance parameter.",
-    );
+    let constraint_name = b.bind_unique(&format!("{param}_constraint"), kernel);
     let constraint_ref = b.self_ref(&constraint_name);
     let tau_ref2 = b.self_ref(&tau_name);
     let obs = observed_aux(b, ov, tau_ref2);
     let term = b.call("likelihoodof", &[constraint_ref, obs]);
-    let term_name = b.bind_unique_doc(
-        &format!("{param}_constraint_likelihood"),
-        term,
-        "staterror constraint likelihood term.",
-    );
+    let term_name = b.bind_unique(&format!("{param}_constraint_likelihood"), term);
     Constraint {
         likelihood: b.self_ref(&term_name),
         normal: None,
@@ -659,16 +607,18 @@ pub struct Interpolation {
     pub function: &'static str,
     pub lo: NodeId,
     pub hi: NodeId,
-    pub alpha: NodeId,
+    pub param: Symbol,
 }
 
 impl Interpolation {
+    pub fn alpha(&self, b: &mut Builder) -> NodeId {
+        crate::alphas::param_ref(b, self.param)
+    }
+
     pub fn apply(&self, b: &mut Builder, nominal: NodeId) -> NodeId {
-        b.module_user_call(
-            "hepphys",
-            self.function,
-            &[self.lo, nominal, self.hi, self.alpha],
-        )
+        let alpha = self.alpha(b);
+        let head = b.module_call("hepphys", self.function);
+        b.call("broadcast", &[head, self.lo, nominal, self.hi, alpha])
     }
 }
 
@@ -753,14 +703,13 @@ pub fn modifier_effect(
         "histosys" => {
             // data = {hi: {contents:[...]}, lo: {contents:[...]}}
             let (lo_arr, hi_arr) = parse_histosys_data(b, m, nom_len)?;
-            let alpha = b.self_ref(&param);
             let fn_name = interp_fn(m.interpolation.as_deref(), INTERP_HISTOSYS_DEFAULT)?;
             Ok((
                 Effect::ReplaceNominal(Interpolation {
                     function: fn_name,
                     lo: lo_arr,
                     hi: hi_arr,
-                    alpha,
+                    param: b.sym(&param),
                 }),
                 Some((param, PendingConstraint::Normal01)),
             ))

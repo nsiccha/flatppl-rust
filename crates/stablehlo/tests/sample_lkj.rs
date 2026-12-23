@@ -24,6 +24,57 @@ fn emit(source: &str) -> String {
 }
 
 #[test]
+fn wishart_samples_keep_matrix_cells_through_iid_and_broadcast() {
+    for ctor in ["Wishart", "InverseWishart"] {
+        let scale = "rowstack([[2.0, 0.3], [0.3, 1.0]])";
+        for (law, axes) in [
+            (format!("{ctor}(1,eye(1))"), "1x1"),
+            (format!("{ctor}(2.5,{scale})"), "2x2"),
+            (format!("iid({ctor}(3.5,{scale}),[2,3])"), "2x3x2x2"),
+            (
+                format!("iid(iid({ctor}(3.5,{scale}),[1,2]),[3,1])"),
+                "3x1x1x2x2x2",
+            ),
+            (format!("{ctor}.([3.5,4.0],[{scale},eye(2)])"), "2x2x2"),
+        ] {
+            let out = emit(&format!(
+                "s=external(integers)\na,r=rand({law},rnginit(s))\nb,t=rand(Normal(0.0,1.0),r)\ninputs=s\noutputs=(a,b,t)"
+            ));
+            let signature = out
+                .lines()
+                .find(|line| line.contains("func.func @sample"))
+                .unwrap();
+            assert!(
+                signature.contains(&format!("tensor<{axes}xf32>")),
+                "{law}: {signature}"
+            );
+            assert_eq!(out.matches("stablehlo.while").count(), 1, "{law}");
+        }
+    }
+}
+
+#[test]
+fn wishart_iid_and_equivalent_broadcast_use_the_same_rng_shapes() {
+    // Threefry may assign different f32 bits to the same lane when the
+    // RNG tensor changes rank. Compare every advance, including the next draw.
+    let stream = |law| {
+        emit(&format!(
+            "s=external(integers)\na,r=rand({law},rnginit(s))\nb,t=rand(Normal(0.0,1.0),r)\ninputs=s\noutputs=(a,b,t)"
+        ))
+        .lines()
+        .filter(|line| line.contains("stablehlo.rng_bit_generator"))
+        .map(|line| line.split_once(" -> ").unwrap().1.to_owned())
+        .collect::<Vec<_>>()
+    };
+    for ctor in ["Wishart", "InverseWishart"] {
+        let direct = stream(format!("iid({ctor}(3.5,eye(2)),[2,3])"));
+        let dotted = stream(format!("{ctor}.(fill(3.5,[2,3]),fill(eye(2),[2,3]))"));
+        assert!(!direct.is_empty());
+        assert_eq!(direct, dotted);
+    }
+}
+
+#[test]
 fn lkj_sampling_matches_cholesky_row_gram_and_successor_state() {
     for n in [1, 3] {
         let prefix = "eta = external(posreals)\n";

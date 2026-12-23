@@ -35,13 +35,14 @@ fn long_terminal_markov_scan_vjp_graph_has_constant_size() {
 }
 
 #[test]
-fn terminal_markov_scan_requires_its_observation_itinerary() {
-    // Both programs define valid output vectors, but have different
-    // observation cotangents than the matched terminal scan.
-    let shifted = model(499, 0, "steps");
-    let interior = model(499, 1, "steps - 1");
-    assert!(vjp(&shifted, INPUTS).is_err());
-    assert!(vjp(&interior, INPUTS).is_err());
+fn a_markov_scan_off_its_itinerary_differentiates_through_the_general_scan() {
+    // The terminal rule needs its observation itinerary. Off it, the general scan rule
+    // differentiates the same recurrence, and its size does not grow with the steps.
+    for (offset, terminal) in [(0, "steps"), (1, "steps - 1")] {
+        let short = vjp(&model(499, offset, terminal), INPUTS).unwrap();
+        let long = vjp(&model(2_000, offset, terminal), INPUTS).unwrap();
+        assert_eq!(short.node_count(), long.node_count());
+    }
 }
 
 fn weighted_shift_model(width: usize, steps: usize, update: &str) -> Module {
@@ -95,13 +96,14 @@ fn weighted_shift_products_keep_the_scan_with_active_inputs() {
 
 #[test]
 fn weighted_shift_preserves_other_updates() {
-    // Both changes require the ordinary per-step array derivative.
+    // Both changes leave the weighted-shift rule; the general scan rule takes them.
     for update in [
         "cat(s[[1,1]], [u * sum(s .* w)])",
         "cat(s[[2,3]], [u * sum(s .* w) + 1.0])",
     ] {
         let m = weighted_shift_model(3, 3, update);
-        let derived = vjp(&m, SHIFT_INPUTS).unwrap();
-        assert!(flatppl_syntax::print(&derived).contains("_ad_state"));
+        let text = flatppl_syntax::print(&vjp(&m, SHIFT_INPUTS).unwrap());
+        assert!(text.matches("scan(").count() >= 2, "{text}");
+        assert!(!text.contains("_ad_state"), "{text}");
     }
 }

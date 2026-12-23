@@ -657,7 +657,11 @@ impl<'b> InferSession<'b> {
             .to_owned();
         // `standard_module(name, version)` carries the requested version as the
         // second positional arg; `load_module(path)` has no version.
-        let version = match call.args.get(1).map(|&a| importer.node(a)) {
+        let version = match call
+            .args
+            .get(1)
+            .map(|&a| importer.node(flatppl_core::graph::resolve_ref(importer, a).0))
+        {
             Some(Node::Lit(Scalar::Str(s))) => Some(s.to_string()),
             _ => None,
         };
@@ -892,7 +896,7 @@ fn resolve_standard(
 
     // Validate the requested version (when the call supplied one).
     if let Some(requested) = &directive.version
-        && requested != known_version
+        && !flatppl_core::member::version_satisfies(known_version, requested)
     {
         return Err(format!(
             "standard module `{path}` has unknown version `{requested}` (catalogue provides `{known_version}`)"

@@ -1,5 +1,7 @@
 //! Preserve auxiliary density blocks across HistFactory conversion.
 
+use std::collections::HashSet;
+
 use flatppl_core::NodeId;
 
 use flatppl_convert::Builder;
@@ -15,6 +17,9 @@ pub(crate) struct Normal {
     pub mean: NodeId,
     pub sigma: NodeId,
     pub observed: NodeId,
+    /// The per-parameter kernel and term bindings. Only a lone Normal term
+    /// reads them, so a shared block drops them.
+    pub bindings: [String; 2],
 }
 
 pub(crate) fn likelihoods(b: &mut Builder, constraints: &[Constraint]) -> Vec<NodeId> {
@@ -52,6 +57,20 @@ pub(crate) fn likelihoods(b: &mut Builder, constraints: &[Constraint]) -> Vec<No
             "Independent auxiliary measurements evaluated as one tensor block.",
         );
         result.push(b.self_ref(&name));
+        let unread: HashSet<_> = normal
+            .iter()
+            .flat_map(|(_, n)| &n.bindings)
+            .filter_map(|name| {
+                let name = b.m.intern(name);
+                b.m.binding_by_name(name)
+            })
+            .collect();
+        let keep: HashSet<_> =
+            b.m.bindings()
+                .map(|(id, _)| id)
+                .filter(|id| !unread.contains(id))
+                .collect();
+        b.m.retain_bindings(&keep);
     }
     // Poisson constraints already have vector blocks. Preserve those partitions
     // instead of forcing all auxiliary densities into one reduction.

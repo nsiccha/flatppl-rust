@@ -15,7 +15,7 @@ use std::collections::HashSet;
 
 use crate::density::{draw_argument, refuse};
 use crate::refuse::RefuseError;
-use flatppl_core::{BindingId, Module, Node, NodeId, Ref, RefNs, Symbol, Type};
+use flatppl_core::{BindingId, Idx, Module, Node, NodeId, Ref, RefNs, Symbol, Type};
 
 /// Refuse a requested output that is itself a measure, a likelihood or a kernel.
 /// A determinized module is measure-free, so it cannot hold that output, and
@@ -54,16 +54,14 @@ pub(crate) fn refuse_measure_roots(
 /// does not enter reified callables: a query inside one is scored at that
 /// callable's inputs, and §04 makes the callable fixed.
 ///
-/// Both walks are iterative and visit each binding once, so a deep chain of
-/// bindings cannot overflow the stack and shared bindings are not re-expanded.
-/// Children are pushed in reverse, so the traversal and hence the reported
-/// draw match a recursive pre-order walk.
+/// The output walk visits each shared node once. Both walks push children
+/// in reverse so the reported draw matches a recursive pre-order walk.
 pub(crate) fn refuse_free_draws(m: &Module, roots: Option<&[Symbol]>) -> Result<(), RefuseError> {
     let starts: Vec<BindingId> = match roots {
         Some(names) => names.iter().filter_map(|&n| m.binding_by_name(n)).collect(),
         None => m.bindings().map(|(bid, _)| bid).collect(),
     };
-    let mut seen = HashSet::new();
+    let mut seen = vec![false; m.node_count()];
     // Bindings a finished query walk proved free of draws. The walk is
     // context-free, so a later query can skip them.
     let mut clean = HashSet::new();
@@ -73,14 +71,14 @@ pub(crate) fn refuse_free_draws(m: &Module, roots: Option<&[Symbol]>) -> Result<
         while let Some(item) = stack.pop() {
             let (node, output) = match item {
                 Item::Binding(bid) => {
-                    if !seen.insert(bid) {
-                        continue;
-                    }
                     let binding = m.binding(bid);
                     (binding.rhs, binding.name)
                 }
                 Item::Node(node, output) => (node, output),
             };
+            if std::mem::replace(&mut seen[node.index()], true) {
+                continue;
+            }
             match m.node(node) {
                 Node::Ref(Ref {
                     ns: RefNs::SelfMod,

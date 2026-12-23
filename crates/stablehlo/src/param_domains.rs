@@ -241,6 +241,29 @@ impl Emitter<'_> {
         })
     }
 
+    /// Cholesky reads only one triangle. Check symmetry and each diagonal
+    /// entry before reduction, since min/max can mask a failed factor's NaN.
+    pub(crate) fn wishart_sample_factor(
+        &mut self,
+        id: NodeId,
+        ctor: &str,
+        scale: &Value,
+    ) -> Result<Value, EmitError> {
+        let pd = self.positive_definite_factor(id, ctor, "scale", scale)?;
+        if pd.pending {
+            let transpose = crate::ops::adjoint_matrix(self, scale);
+            let symmetric = self.compare("EQ", scale, &transpose);
+            self.record_parameter_validity(&symmetric);
+            let zero = self.scalar(0.0);
+            let infinity = self.scalar(f64::INFINITY);
+            let positive = self.compare("GT", &pd.diagonal, &zero);
+            let finite = self.compare("LT", &pd.diagonal, &infinity);
+            let valid = self.and(&positive, &finite);
+            self.record_parameter_validity(&valid);
+        }
+        Ok(pd.factor)
+    }
+
     /// Report a factor whose diagonal is nonpositive or non-finite. A density
     /// passes `sum(log(diagonal))`, which it computes for the log determinant
     /// and which is finite exactly when every diagonal entry is positive and
@@ -709,6 +732,9 @@ fn constant_positive_definite(values: &[f64]) -> bool {
         let d = d.sqrt();
         l[j * n + j] = d;
         for i in j + 1..n {
+            if values[i * n + j] != values[j * n + i] {
+                return false;
+            }
             let mut s = values[i * n + j];
             for k in 0..j {
                 s -= l[i * n + k] * l[j * n + k];

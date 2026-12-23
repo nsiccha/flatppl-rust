@@ -70,9 +70,10 @@
 //! - (`emit_sample_abi`) `outputs` naming other than exactly one output —
 //!   "`outputs` for a sample query must name exactly one output (the sampled
 //!   value)" (`EmitError::whole`)
-//! - (`emit_sample_abi`) the declared sample output reaches no rng source —
-//!   "no rng source to bind to %key: the declared sample output reaches no
-//!   rnginit/external(rngstates) source to thread from"
+//! - (`emit_sample_abi`) the declared sample output reads a draw but reaches no
+//!   rng source — "no rng source to bind to %key: the declared sample output
+//!   reaches no rnginit/external(rngstates) source to thread from". Outputs that
+//!   read no draw return `%key` unchanged.
 //!
 //! (`external`/`load_data` inputs LISTED in `inputs` are supported — they
 //! become function arguments, `load_data` shaped from its declared `valueset`,
@@ -560,12 +561,7 @@
 //! - a registered constructor with no `@sample` builder — "no @sample
 //!   lowering for '...'" — locked by
 //!   `builtin_sample_refuses_registered_ctor_without_sample_builder`
-//!   (`tests/golden.rs`), reached via `VonMises` (needs a dedicated rejection
-//!   sampler not in Task 15's batch; Task 15 gave `Gamma`/`InverseGamma`/
-//!   `ChiSquared`/`Beta`/`StudentT`/`GeneralizedNormal`/`Dirichlet` rejection
-//!   `@sample` builders, so — like `Cauchy`/`Logistic`/`Laplace` after Task
-//!   14 — they no longer exercise this arm). The matrix distributions
-//!   `Wishart`/`InverseWishart`/`LKJ` keep the arm reachable.
+//!   (`tests/golden.rs`), reached via `ContinuedPoisson`.
 //! - `Uniform`'s `support` parameter has no closed-form measurable
 //!   interval/box `ValueSet` (`registry::uniform_bounds` returns `None`) —
 //!   "Uniform logpdf needs a measurable interval/box support" (Task 10).

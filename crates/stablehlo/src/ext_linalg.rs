@@ -159,16 +159,8 @@ impl Emitter<'_> {
         Some(self.emit_factor_solve(id, member.member(), args, broadcast))
     }
 
-    fn fixed_solve_flag(
-        &mut self,
-        id: NodeId,
-        arg: Option<&NodeId>,
-        default: bool,
-    ) -> Result<Value, EmitError> {
-        let Some(arg) = arg else {
-            return Ok(self.bool_value_const(default));
-        };
-        let flag = self.lower_node(*arg)?;
+    fn fixed_solve_flag(&mut self, id: NodeId, arg: NodeId) -> Result<Value, EmitError> {
+        let flag = self.lower_node(arg)?;
         if self.cell_ty(&flag) != MlirTy::Scalar || self.batch_rank(&flag) != 0 {
             return Err(EmitError::at(
                 id,
@@ -204,8 +196,6 @@ impl Emitter<'_> {
         let [a, b, flags @ ..] = args else {
             return Err(EmitError::at(id, "factor solve requires factors and RHS"));
         };
-        let lower = self.fixed_solve_flag(id, flags.first(), true)?;
-        let unit = self.fixed_solve_flag(id, flags.get(1), false)?;
         let mut memo = HashMap::new();
         let mut values = Vec::new();
         if member == "lu_solve" {
@@ -287,6 +277,14 @@ impl Emitter<'_> {
                     self.select(&valid, &x.1, &nan),
                 )
             } else {
+                let &[lower, unit] = flags else {
+                    return Err(EmitError::at(
+                        id,
+                        "solve_triangular requires lower and unit_diagonal",
+                    ));
+                };
+                let lower = self.fixed_solve_flag(id, lower)?;
+                let unit = self.fixed_solve_flag(id, unit)?;
                 self.matrix_factor_solve(id, &a, &b, &lower, &unit)?
             }
         };

@@ -237,6 +237,7 @@ pub use emitter::Emitter;
 pub use flatppl_optimise::{RulePolicy, RuleSelector};
 pub use mlir::{ElemKind, Lowered, MlirTy, Value};
 pub use modes::check_query_inputs;
+pub use modes::signature::{QuerySignature, TensorField};
 pub use refuse::EmitError;
 pub use types::mlir_type_of;
 
@@ -274,6 +275,19 @@ impl Target {
     /// over 200x at 1000.
     pub(crate) fn serial_scans(self) -> bool {
         self == Target::Cpu
+    }
+
+    /// The longest scan that runs as straight-line steps instead of a loop. Measured
+    /// 2026-12-07, f64, CPU: unrolled 3-, 6- and 8-step scans match or beat their loop
+    /// (gradient 7.0 vs 7.9 us at 3 steps, 7.8 vs 9.0 us at 8), while the 32-step loop
+    /// beats its unrolled form (19.9 vs 42.1 us). No measured scan has 9 to 31 steps,
+    /// so the bound stays at the largest supported count. A GPU loop keeps the code
+    /// size of one step.
+    pub(crate) fn unrolled_scan_steps(self) -> u64 {
+        match self {
+            Target::Cpu => 8,
+            Target::Gpu => 0,
+        }
     }
 
     /// Whether Multinomial counts its trials in a `stablehlo.while`.
@@ -342,10 +356,28 @@ impl EmitOptions {
             share_normal_scale: matches!((self.dtype, self.target), (Dtype::F32, Target::Gpu)),
             numerical_integrals: self.integration.is_some(),
             compact_log_cdf_difference: self.target == Target::Cpu,
+            retain_standard_functions: if self.source_derivative {
+                SOURCE_DERIVATIVE_RETAINED
+            } else {
+                LOWERING_OPTIONS.retain_standard_functions
+            },
             ..LOWERING_OPTIONS
         }
     }
 }
+
+/// Source AD has derivative rules for these retained calls. It has none for the
+/// pyhf helpers, so a source derivative reads their portable bodies.
+const SOURCE_DERIVATIVE_RETAINED: &[MemberId] = &[
+    MemberId::SpecialFunctions(SpecialFunctions::LogNdtr),
+    MemberId::Splines(Splines::InterpLinear),
+    MemberId::Splines(Splines::InterpCubic),
+    MemberId::Splines(Splines::InterpPchip),
+    MemberId::Splines(Splines::BsplineBasis),
+    MemberId::Splines(Splines::BsplineDerivative),
+    MemberId::Splines(Splines::BsplineIntegral),
+    MemberId::Splines(Splines::BsplinePenalty),
+];
 
 impl Default for EmitOptions {
     fn default() -> Self {
@@ -457,8 +489,31 @@ pub fn emit_with_rules(
     opts: &EmitOptions,
     rules: &RulePolicy,
 ) -> Result<String, EmitError> {
+    emit_inner(m, mode, opts, rules, None)
+}
+
+/// Emit a logdensity query and its ordered tensor ABI in the same pass.
+pub fn emit_with_signature(
+    m: &Module,
+    opts: &EmitOptions,
+    rules: &RulePolicy,
+) -> Result<(String, QuerySignature), EmitError> {
+    let mut signature = QuerySignature::default();
+    let text = emit_inner(m, Mode::LogDensity, opts, rules, Some(&mut signature))?;
+    Ok((text, signature))
+}
+
+fn emit_inner(
+    m: &Module,
+    mode: Mode,
+    opts: &EmitOptions,
+    rules: &RulePolicy,
+    signature: Option<&mut QuerySignature>,
+) -> Result<String, EmitError> {
     flatppl_determinizer::is_flatpdl_with_options(m, &opts.lowering_options())
         .map_err(|_| EmitError::whole("input is not FlatPDL (determinize first)"))?;
+    // Retain declared result names even when a derivative aliases an input.
+    let signature = signature.map(|s| (s, m));
     // The emitter reads fixed operands through one ref hop (`Emitter::resolve_ref_one`).
     let resolved;
     let m = if flatppl_determinizer::has_alias_chains(m) {
@@ -473,7 +528,7 @@ pub fn emit_with_rules(
     let m = specialized.as_ref().unwrap_or(m);
     match modes::read_abi(m)? {
         Some(abi) => match mode {
-            Mode::LogDensity => modes::emit_logdensity_abi(m, &abi, opts, rules),
+            Mode::LogDensity => modes::emit_logdensity_abi(m, &abi, opts, rules, signature),
             Mode::Sample => modes::emit_sample_abi(m, &abi, opts, rules),
         },
         None => Err(EmitError::whole(

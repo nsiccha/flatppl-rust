@@ -199,6 +199,206 @@ pub(crate) fn lower_onehot(
     Ok(e.convert(&hit, ElemKind::Real))
 }
 
+/// `scatter(values, size, selectors...)`: add each value at its selected position
+/// of a zero array. An index or index vector selects coordinates of its axis. An
+/// `all` axis is a whole window of `values`.
+pub(crate) fn lower_scatter(
+    e: &mut Emitter,
+    id: NodeId,
+    args: &[NodeId],
+    base: i64,
+) -> Result<Value, EmitError> {
+    let head = if base == 0 { "scatter0" } else { "scatter" };
+    let [values_id, size_id, selectors @ ..] = args else {
+        return Err(EmitError::at(
+            id,
+            format!("`{head}` needs values, size and selectors"),
+        ));
+    };
+    let size = fixed_sizes(e, *size_id, head)?;
+    if selectors.len() != size.len() {
+        return Err(EmitError::at(
+            id,
+            format!("`{head}` takes one selector per axis of `size` (spec §07)"),
+        ));
+    }
+    if let [rows, _] = size[..]
+        && let [indices, all] = *selectors
+        && e.const_ref(all) == Some(ConstRef::Builtin(BuiltinId::All))
+        && let Some(value) =
+            crate::aggregate::paired_row_scatter(e, rows, base, indices, *values_id)?
+    {
+        return Ok(value);
+    }
+    if matches!(e.type_of(*values_id), Some(Type::Array { .. })) {
+        plain(e, id, *values_id, head)?;
+    }
+    let values = e.lower_node(*values_id)?;
+    let value_dims = static_dims(id, e.cell_ty(&values), head)?;
+    if !matches!(values.elem, ElemKind::Real | ElemKind::Int) {
+        return Err(EmitError::at(
+            id,
+            format!("`{head}` lowers real or integer values here"),
+        ));
+    }
+    let mut expected = Vec::new();
+    let mut window = Vec::new();
+    let mut selected = Vec::new();
+    // Each coordinate is zero-based, with the values axis it varies along.
+    let mut coordinates: Vec<(Value, Option<usize>)> = Vec::new();
+    for (axis, (&selector, &n)) in selectors.iter().zip(&size).enumerate() {
+        let keyword = e.const_ref(selector);
+        if keyword == Some(ConstRef::Builtin(BuiltinId::All)) {
+            window.push(expected.len());
+            expected.push(n);
+            continue;
+        }
+        if keyword == Some(ConstRef::Builtin(BuiltinId::Only)) {
+            if n != 1 {
+                return Err(EmitError::at(
+                    id,
+                    format!("`{head}`: `only` requires an axis of length one"),
+                ));
+            }
+            selected.push(axis);
+            coordinates.push((e.int_value_const(0), None));
+            continue;
+        }
+        let index = crate::ops::lower_selector(e, selector)?;
+        // The fixed indices of the whole axis, in order, select it as `all` does.
+        if e.batch_rank(&index) == 0
+            && e.constant_integer_vector(&index)
+                .is_some_and(|v| v.iter().copied().eq(base..base + n as i64))
+        {
+            window.push(expected.len());
+            expected.push(n);
+            continue;
+        }
+        selected.push(axis);
+        let along = match e.cell_ty(&index) {
+            MlirTy::Scalar => None,
+            MlirTy::Ranked(d) if matches!(d[..], [Some(_)]) => {
+                expected.push(d[0].unwrap_or_default());
+                Some(expected.len() - 1)
+            }
+            _ => {
+                return Err(EmitError::at(
+                    id,
+                    format!(
+                        "`{head}`: a selector is an integer, an integer vector, `all` or `only`"
+                    ),
+                ));
+            }
+        };
+        if index.elem != ElemKind::Int {
+            return Err(EmitError::at(
+                id,
+                format!("`{head}`: a selector index must be an integer"),
+            ));
+        }
+        let index = e.checked_index(id, &index, n, base)?;
+        let index = if base == 0 {
+            index
+        } else {
+            let first = e.int_value_const(base);
+            e.sub(&index, &first)
+        };
+        coordinates.push((index, along));
+    }
+    if expected != value_dims {
+        return Err(EmitError::at(
+            id,
+            format!("`{head}`: `values` needs one element per selected position (spec §07)"),
+        ));
+    }
+    if selected.is_empty() {
+        return Ok(values);
+    }
+    if value_dims.contains(&0) {
+        let zero = match values.elem {
+            ElemKind::Int => e.int_value_const(0),
+            _ => e.scalar(0.0),
+        };
+        return Ok(e.broadcast_in_dim(&zero, &[], tensor(&size)));
+    }
+    // The index tensor has the shape of the non-window values axes.
+    let point: Vec<u64> = value_dims
+        .iter()
+        .enumerate()
+        .filter(|(axis, _)| !window.contains(axis))
+        .map(|(_, &d)| d)
+        .collect();
+    // A coordinate varies along its values axis less the windows before it.
+    let position = |axis: usize| window.iter().filter(|&&w| w < axis).count();
+    let coordinates: Vec<(Value, Option<usize>)> = coordinates
+        .into_iter()
+        .map(|(index, along)| (index, along.map(|a| a - position(a))))
+        .collect();
+    // Each mapped invocation scatters into its own cell. Broadcast captured
+    // values and indices to their common frame before expanding point axes.
+    if e.batch_rank(&values) > 0 || coordinates.iter().any(|(i, _)| e.batch_rank(i) > 0) {
+        let mut updates = values;
+        for (index, _) in &coordinates {
+            updates = e.broadcast_batches(&updates, index).0;
+        }
+        let batch = e.batch_rank(&updates);
+        let frame = &static_dims(id, updates.ty.clone(), head)?[..batch];
+        let shape = tensor(&[frame, &point].concat());
+        let columns = coordinates
+            .into_iter()
+            .map(|(index, along)| {
+                let (index, _) = e.broadcast_batches(&index, &updates);
+                let map: Vec<_> = (0..batch as u64)
+                    .chain(along.map(|a| (batch + a) as u64))
+                    .collect();
+                e.broadcast_in_dim(&index, &map, shape.clone())
+            })
+            .collect::<Vec<_>>();
+        let window: Vec<_> = window.iter().map(|a| a + batch).collect();
+        let selected: Vec<_> = selected.iter().map(|a| a + batch).collect();
+        let out = e.scatter_add_selected(
+            &[frame, &size].concat(),
+            &selected,
+            &columns,
+            &window,
+            &updates,
+        );
+        return Ok(e.axes_view(
+            &out,
+            Axes {
+                batch,
+                layers: vec![size.len()],
+            },
+        ));
+    }
+    if let Some(folded) = e.fold_scatter(&size, &selected, &coordinates, &window, &values) {
+        return Ok(folded);
+    }
+    // One update per call is a select under a coordinate mask: elementwise, no scatter.
+    if point.is_empty() {
+        let shape = tensor(&size);
+        let zero = match values.elem {
+            ElemKind::Int => e.int_value_const(0),
+            _ => e.scalar(0.0),
+        };
+        let zero = e.broadcast_in_dim(&zero, &[], shape.clone());
+        let mask = e.one_point_mask(&size, &selected, &coordinates, &zero);
+        let others: Vec<u64> = (0..size.len() as u64)
+            .filter(|axis| !selected.contains(&(*axis as usize)))
+            .collect();
+        let spread = e.broadcast_in_dim(&values, &others, shape);
+        return Ok(e.select(&mask, &spread, &zero));
+    }
+    let columns: Vec<Value> = coordinates
+        .into_iter()
+        .map(|(index, along)| {
+            let dims: Vec<u64> = along.map(|a| a as u64).into_iter().collect();
+            e.broadcast_in_dim(&index, &dims, tensor(&point))
+        })
+        .collect();
+    Ok(e.scatter_add_selected(&size, &selected, &columns, &window, &values))
+}
+
 /// `reverse(xs)` of a vector.
 pub(crate) fn lower_reverse(
     e: &mut Emitter,
@@ -221,7 +421,7 @@ pub(crate) fn lower_reverse(
 pub(crate) fn lower_tile(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, EmitError> {
     let [a, size] = args_exact(id, args)?;
     let v = e.lower_node(a)?;
-    let d = dims(e, id, &v, "tile")?;
+    let d = static_dims(id, e.cell_ty(&v), "tile")?;
     let n = fixed_sizes(e, size, "tile")?;
     plain(e, id, a, "tile")?;
     if d.is_empty() || n.len() != d.len() {
@@ -230,11 +430,28 @@ pub(crate) fn lower_tile(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result
             "`tile` needs one tile count per axis of an array (spec §07)",
         ));
     }
-    let wide: Vec<u64> = n.iter().zip(&d).flat_map(|(&k, &m)| [k, m]).collect();
-    let map: Vec<u64> = (0..d.len() as u64).map(|k| 2 * k + 1).collect();
-    let b = e.broadcast_in_dim(&v, &map, tensor(&wide));
+    // Tile each cell independently. Mapped axes precede its tile counts.
+    let batch = e.batch_rank(&v);
+    let MlirTy::Ranked(operand) = &v.ty else {
+        unreachable!("tile requires at least one cell axis")
+    };
+    let mut wide = operand[..batch].to_vec();
+    wide.extend(n.iter().zip(&d).flat_map(|(&k, &m)| [Some(k), Some(m)]));
+    let map: Vec<u64> = (0..batch)
+        .chain((0..d.len()).map(|k| batch + 2 * k + 1))
+        .map(|k| k as u64)
+        .collect();
+    let b = e.expand_axes(
+        &v,
+        &map,
+        MlirTy::Ranked(wide),
+        Axes {
+            batch,
+            layers: vec![2 * d.len()],
+        },
+    );
     let out: Vec<u64> = n.iter().zip(&d).map(|(k, m)| k * m).collect();
-    Ok(e.reshape(&b, tensor(&out)))
+    Ok(e.reshape_cell(&b, tensor(&out)))
 }
 
 /// `splitblocks(A, b)`: reshape to `[q₀, b₀, q₁, b₁, …]` and move the block axes
@@ -334,10 +551,12 @@ pub(crate) fn lower_partition(
     let [xs, spec] = args_exact(id, args)?;
     let v = e.lower_node(xs)?;
     let d = dims(e, id, &v, "partition")?;
-    let [len] = d[..] else {
+    let [len, ref cell @ ..] = d[..] else {
         return Err(EmitError::at(id, "`partition` splits a vector"));
     };
-    plain(e, id, xs, "partition")?;
+    if !matches!(e.type_of(xs), Some(Type::Array { shape, .. }) if shape.len() == 1) {
+        return Err(EmitError::at(id, "`partition` splits a vector"));
+    }
     let sizes = fixed_sizes(e, spec, "partition")?;
     let n = sizes.first().copied().unwrap_or(0);
     let k = if e.node_ty(spec)?.0 == MlirTy::Scalar {
@@ -368,8 +587,10 @@ pub(crate) fn lower_partition(
         }
         sizes.len() as u64
     };
-    let r = e.reshape(&v, tensor(&[k, n]));
-    Ok(layered(e, &r, vec![1, 1]))
+    let mut shape = vec![k, n];
+    shape.extend_from_slice(cell);
+    let r = e.reshape(&v, tensor(&shape));
+    Ok(e.typed_axes(id, r))
 }
 
 /// `blockdiagmat(mats)`: each matrix padded to its diagonal position, summed.

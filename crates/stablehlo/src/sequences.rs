@@ -1002,8 +1002,21 @@ impl Emitter<'_> {
                 .iter()
                 .map(|v| v.ty.render(self.dtype, v.elem))
                 .collect::<Vec<_>>();
+            // Only plain, unbatched top-level scans unroll: the measured case. Scans in
+            // frames, batches, nested regions or another unrolled scan, and sampling
+            // scans that carry a key, keep their loop.
+            let unrolled = n - first <= self.target.unrolled_scan_steps()
+                && self.unrolling == 0
+                && !keys.iter().any(|&key| key)
+                && !self.host_batch
+                && self.region_depth == 0
+                && self.call_frame.is_empty()
+                && self.broadcast_frame.is_empty()
+                && self.runtime_batch_rank == 0
+                && state.values.iter().all(|v| self.batch_rank(v) == 0);
             // Short scans have little work to recover from a frozen suffix.
             let guard = if n > 16
+                && !unrolled
                 && !reduce
                 && !self.host_batch
                 && self.region_depth == 0
@@ -1050,7 +1063,7 @@ impl Emitter<'_> {
                         .zip(&sequence.values)
                         .map(|(value, original)| {
                             let value = e.axes_view(value, e.axes_of(original));
-                            e.scan_slice(&value, &index)
+                            e.scan_row(&value, &index)
                         })
                         .collect::<Vec<_>>();
                     sequence_items.push(sequence.with_values(&items));
@@ -1115,6 +1128,13 @@ impl Emitter<'_> {
                         rows.push(next[start + leaf].clone());
                     }
                 }
+                // A terminal scan keeps one row: the state after the last step.
+                let rows = rows.into_iter().map(|mut rows| {
+                    if terminal {
+                        rows.drain(..rows.len().saturating_sub(1));
+                    }
+                    rows
+                });
                 for (buffer, rows) in args[out_start..].iter().zip(rows) {
                     let update = if let [row] = rows.as_slice() {
                         // A one-row history write retains Enzyme's per-step cotangent paths.
@@ -1166,6 +1186,24 @@ impl Emitter<'_> {
                         &rows[0],
                     );
                 }
+                rows
+            } else if let Some(rows) = unrolled
+                .then(|| {
+                    // A step that runs its own loop gains nothing from unrolling.
+                    let mut trial = self.clone();
+                    let start = trial.int_value_const(0);
+                    let emitted = trial.body.len();
+                    trial.unrolling += 1;
+                    let rows = block(&mut trial, &inits, &start, steps);
+                    trial.unrolling -= 1;
+                    let rows = rows.ok()?;
+                    (!trial.body[emitted..].contains("stablehlo.while")).then(|| {
+                        *self = trial;
+                        rows
+                    })
+                })
+                .flatten()
+            {
                 rows
             } else {
                 self.scan_blocks(&inits, &types, 0..steps, width, &block)?
@@ -1442,6 +1480,40 @@ impl Emitter<'_> {
         })
     }
 
+    /// One step's item of a scan sequence. An unrolled step reads a constant index:
+    /// a known row, a folded constant, or a static slice.
+    pub(super) fn scan_row(&mut self, input: &Value, index: &Value) -> Value {
+        let axis = self.batch_rank(input);
+        if self.unrolling > 0
+            && axis == 0
+            && let Some(row) = self.constant_int(index).and_then(|i| u64::try_from(i).ok())
+        {
+            if let Some(value) = self.known_row(input, row) {
+                return value;
+            }
+            if let Some(dims) = shape(&input.ty).iter().copied().collect::<Option<Vec<_>>>()
+                && row < dims[0]
+            {
+                let mut starts = vec![0; dims.len()];
+                let mut limits = dims.clone();
+                starts[0] = row;
+                limits[0] = row + 1;
+                if dims.len() == 1
+                    && let Some(value) = self.fold_extract(input, &starts, MlirTy::Scalar)
+                {
+                    return value;
+                }
+                let sliced = self.slice(input, &starts, &limits, &vec![1; dims.len()]);
+                let cell: Vec<_> = dims[1..].iter().map(|&d| Some(d)).collect();
+                let value = self.reshape(&sliced, tensor(cell));
+                let mut axes = self.axes_of(input);
+                axes.layers.remove(0);
+                return self.axes_view(&value, axes);
+            }
+        }
+        self.scan_slice(input, index)
+    }
+
     pub(super) fn scan_slice(&mut self, input: &Value, index: &Value) -> Value {
         let mut dims = shape(&input.ty).to_vec();
         let axis = self.batch_rank(input);
@@ -1482,6 +1554,9 @@ impl Emitter<'_> {
         let mut dims = shape(&value.ty).to_vec();
         dims.insert(axis, Some(1));
         let update = self.reshape(value, tensor(dims));
+        if axis == 0 && self.unrolling > 0 {
+            self.remember_rows(&update, vec![value.clone()]);
+        }
         self.update_scan_rows(buffer, &update, index, axis)
     }
 
@@ -1492,6 +1567,15 @@ impl Emitter<'_> {
         index: &Value,
         axis: usize,
     ) -> Value {
+        // In an unrolled scan, an update that fills the whole buffer at offset zero is
+        // the result.
+        if self.unrolling > 0
+            && update.ty == buffer.ty
+            && update.elem == buffer.elem
+            && self.constant_int(index) == Some(0)
+        {
+            return self.axes_view(update, self.axes_of(buffer));
+        }
         let zero = self.int_value_const(0);
         let rank = shape(&buffer.ty).len();
         let mut starts = vec![zero.ssa.as_str(); rank];
@@ -1501,10 +1585,34 @@ impl Emitter<'_> {
         let ty = buffer.ty.render(self.dtype, buffer.elem);
         let update_ty = update.ty.render(self.dtype, update.elem);
         let ssa = self.pure(format!("stablehlo.dynamic_update_slice {}, {}, {starts} : ({ty}, {update_ty}, {indices}) -> {ty}", buffer.ssa, update.ssa));
-        Value {
+        let result = Value {
             ssa,
             ..buffer.clone()
+        };
+        // Rows written at a constant offset stay known: a whole block replaces the
+        // buffer, a partial one updates the buffer's known rows.
+        if axis == 0
+            && let Some(offset) = self
+                .constant_int(index)
+                .and_then(|i| usize::try_from(i).ok())
+            && let Some(written) = self.known_rows_of(update)
+        {
+            let length = shape(&buffer.ty).first().copied().flatten().unwrap_or(0) as usize;
+            let rows = if offset == 0 && written.len() == length {
+                Some(written)
+            } else {
+                self.known_rows_of(buffer).map(|mut rows| {
+                    for (slot, row) in rows.iter_mut().skip(offset).zip(written) {
+                        *slot = row;
+                    }
+                    rows
+                })
+            };
+            if let Some(rows) = rows {
+                self.remember_rows(&result, rows);
+            }
         }
+        result
     }
 }
 

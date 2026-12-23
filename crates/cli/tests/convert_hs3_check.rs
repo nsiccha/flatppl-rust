@@ -144,3 +144,81 @@ fn checker_is_specific_to_hs3_input() {
             .contains("HS3 input only")
     );
 }
+
+#[test]
+fn zip_shares_predictions_but_keeps_observations_and_analysis_constants_separate() {
+    let dir = directory("workspace");
+    let source = r#"{
+        "metadata":{"hs3_version":"0.3"},
+        "distributions":[{"name":"channel","type":"histfactory_dist",
+            "axes":[{"name":"x","min":0,"max":2,"nbins":2}],
+            "samples":[
+                {"data":{"contents":[1,2]},"modifiers":[{"type":"normfactor","parameters":["mu"]}]},
+                {"data":{"contents":[4,3]},"modifiers":[{"type":"normfactor","parameters":["bkg"]}]}]}],
+        "domains":[
+            {"name":"full","type":"product_domain","axes":[{"name":"mu"},{"name":"bkg","value":1}]},
+            {"name":"part","type":"product_domain","axes":[{"name":"mu"},{"name":"bkg","value":0.5}]}],
+        "parameter_points":[{"name":"start","parameters":[{"name":"mu","value":1}]}],
+        "data":[
+            {"name":"obs","type":"binned","axes":[{"name":"x","min":0,"max":2,"nbins":2}],"contents":[5,5]},
+            {"name":"expected","type":"binned","axes":[{"name":"x","min":0,"max":2,"nbins":2}],"contents":[3,3.5]}],
+        "likelihoods":[{"name":"L","distributions":["channel"],"data":["obs"]},
+                       {"name":"E","distributions":["channel"],"data":["expected"]}],
+        "analyses":[{"name":"full_fit","likelihood":"L","domains":["full"]},
+                    {"name":"part_fit","likelihood":"E","domains":["part"]}]
+    }"#;
+    fs::write(dir.join("model.hs3.json"), source).unwrap();
+    let result = run(&dir, &["--hs3-strict", "model.hs3.json", "model.zip"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let bytes = fs::read(dir.join("model.zip")).unwrap();
+    let archive =
+        flatppl_bundle::Bundle::open("model.zip", bytes.into(), Default::default()).unwrap();
+    let member = |path| String::from_utf8(archive.read(path).unwrap().to_vec()).unwrap();
+    assert_eq!(member("data/obs.json"), "[5,5]");
+    assert_eq!(member("data/expected.json"), "[3.0,3.5]");
+    let model = member("main.flatppl");
+    assert_eq!(model.matches("scatter(").count(), 1, "{model}");
+    for fragment in [
+        "full_fit = L",
+        "part_fit = E",
+        "start = record(",
+        "data/obs.json",
+        "data/expected.json",
+        "hs3_rates_channel(1.0, mu)",
+        "hs3_rates_channel(0.5, mu)",
+        "ContinuedPoisson",
+    ] {
+        assert!(model.contains(fragment), "{fragment}: {model}");
+    }
+    assert!(member("templates/hs3_templates_0.json").contains("\"nominal\":[1.0,2.0,4.0,3.0]"));
+    #[cfg(feature = "stablehlo")]
+    {
+        fs::write(
+            dir.join("query.flatppl"),
+            r#"flatppl_compat = "0.1"
+model = load_module("model.zip")
+mu = elementof(reals)
+point = (mu = mu)
+inputs = mu
+outputs = (full = logdensityof(model.full_fit, point),
+           part = logdensityof(model.part_fit, point))
+"#,
+        )
+        .unwrap();
+        let query = Command::new(env!("CARGO_BIN_EXE_flatppl"))
+            .args(["stablehlo", "query.flatppl", "-o", "query.mlir"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            query.status.success(),
+            "{}",
+            String::from_utf8_lossy(&query.stderr)
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -239,21 +239,21 @@ fn a_record_in_tensor_position_refuses_with_the_reason() {
 }
 
 /// A scan state may hold a nested record: its leaves are carried and collected
-/// one by one.
+/// one by one. Nine steps keep the loop on the CPU target.
 #[test]
 fn a_nested_record_scan_state_carries_each_leaf() {
-    let model = "xs = elementof(cartpow(reals, 3))\n\
+    let model = "xs = elementof(cartpow(reals, 9))\n\
                  step = (st, x) -> record(a = st.a + x, b = record(c = st.b.c * x))\n\
                  res = scan(step, record(a = 0.0, b = record(c = 1.0)), xs)\ninputs = (xs)\n";
     let out = emit(&format!("{model}outputs = res\n"));
     assert_eq!(out, emit(&format!("{model}outputs = (res.a, res.b.c)\n")));
     assert_eq!(out.matches("stablehlo.while").count(), 1, "{out}");
-    let model = "xs = elementof(cartpow(reals, 3))\n\
+    let model = "xs = elementof(cartpow(reals, 9))\n\
                  step = (st, r) -> record(a = st.a + r.a, b = record(c = st.b.c * r.b.c))\n\
                  res = reduce(step, table(a = xs, b = table(c = xs .+ 1.0)))\ninputs = (xs)\n";
     assert_eq!(
         signature(&emit(&format!("{model}outputs = res\n"))),
-        "func.func @logdensity(%arg0: tensor<3xf32>) -> (tensor<f32>, tensor<f32>) {"
+        "func.func @logdensity(%arg0: tensor<9xf32>) -> (tensor<f32>, tensor<f32>) {"
     );
 }
 
@@ -263,7 +263,7 @@ fn a_public_emitter_can_read_unlisted_scan_columns_in_either_order() {
 
     let source = r#"
 seed = external(reals)
-xs = external(cartpow(reals, 5))
+xs = external(cartpow(reals, 12))
 step(state, x) = record(wanted = state.wanted + x, hidden = state.hidden * x)
 history = scan(step, record(wanted = seed, hidden = seed), xs)
 inputs = (seed, xs)
@@ -291,13 +291,10 @@ outputs = history.wanted
     });
 
     let options = EmitOptions::default();
-    let five_rows = MlirTy::Ranked(vec![Some(5)]);
+    let rows = MlirTy::Ranked(vec![Some(12)]);
     for order in [[wanted, other], [other, wanted]] {
         let mut emitter = Emitter::with_options(&module, &options);
-        for (node, ssa, ty) in [
-            (seed, "%arg0", MlirTy::Scalar),
-            (xs, "%arg1", five_rows.clone()),
-        ] {
+        for (node, ssa, ty) in [(seed, "%arg0", MlirTy::Scalar), (xs, "%arg1", rows.clone())] {
             emitter.bind(
                 node,
                 Value {
@@ -308,8 +305,8 @@ outputs = history.wanted
             );
         }
         let [first, second] = order.map(|node| emitter.lower_node(node).expect("read scan column"));
-        assert_eq!(first.ty, five_rows);
-        assert_eq!(second.ty, five_rows);
+        assert_eq!(first.ty, rows);
+        assert_eq!(second.ty, rows);
         assert_ne!(first.ssa, second.ssa);
     }
 

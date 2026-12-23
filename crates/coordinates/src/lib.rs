@@ -298,7 +298,7 @@ fn cholesky_factor_chart(n: u32, domain: String, point: &str) -> Result<Chart, S
             inverse.join(", ")
         ),
         log_det: sum(determinants.into_iter()),
-        valid_image: format!("lall(isfinite.({point})) && lall(diag({point}) .> 0.0)"),
+        valid_image: format!("lall(isfinite.({point})) && lall(diag({point}, 0) .> 0.0)"),
         size,
         free_size,
         scalar: false,

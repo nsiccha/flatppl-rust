@@ -679,24 +679,14 @@ fn trace_sums_the_extracted_diagonal() {
     );
 }
 
-/// §07 `diag(A, k)` "extracts the $k$th diagonal of $\mathbf{A}$ as a vector",
-/// and `diag(A)` defaults `k` to `0`. Both spellings of the main diagonal emit
-/// the same thing, and the result is a length-`n` vector rather than a matrix.
 #[test]
-fn diag_lowers_both_spellings_of_the_main_diagonal() {
-    let implicit = emit(&format!(
-        "{MAT_VEC_ABI}d = diag(A)\ninputs = (A, v)\noutputs = (d)\n"
-    ));
-    let explicit = emit(&format!(
+fn diag_lowers_the_main_diagonal() {
+    let out = emit(&format!(
         "{MAT_VEC_ABI}d = diag(A, 0)\ninputs = (A, v)\noutputs = (d)\n"
     ));
-    assert_eq!(
-        implicit, explicit,
-        "§07 makes `diag(A)` exactly `diag(A, 0)`"
-    );
     assert!(
-        implicit.contains("-> tensor<3xf32>"),
-        "a 3x3 matrix's diagonal is a length-3 vector:\n{implicit}"
+        out.contains("-> tensor<3xf32>"),
+        "a 3x3 matrix's diagonal is a length-3 vector:\n{out}"
     );
 }
 
@@ -717,8 +707,9 @@ fn diagonal_offsets_select_the_available_rows_and_columns() {
 fn diagonal_and_cholesky_lowerings_refuse_integer_matrices() {
     let abi = "N = elementof(cartpow(integers, [3, 3]))\n";
     for head in ["diag", "trace", "lower_cholesky"] {
+        let args = if head == "diag" { "N, 0" } else { "N" };
         let msg = emit_err(&format!(
-            "{abi}y = {head}(N)\ninputs = (N)\noutputs = (y)\n"
+            "{abi}y = {head}({args})\ninputs = (N)\noutputs = (y)\n"
         ));
         assert!(
             msg.contains("expected a real or complex matrix") && msg.contains("Int"),
@@ -813,15 +804,16 @@ fn quadform_refuses_a_mismatched_vector_length() {
 fn the_linalg_heads_refuse_the_wrong_rank() {
     let vec_abi = "v = elementof(cartpow(reals, 3))\n";
     for head in ["trace", "diag", "lower_cholesky", "row_gram", "col_gram"] {
+        let args = if head == "diag" { "v, 0" } else { "v" };
         let msg = infer_err(&format!(
-            "{vec_abi}y = {head}(v)\ninputs = (v)\noutputs = (y)\n"
+            "{vec_abi}y = {head}({args})\ninputs = (v)\noutputs = (y)\n"
         ));
         assert!(
             msg.contains(&format!("`{head}`'s `A` is a vector")),
             "`{head}` on a vector: unexpected message: {msg}"
         );
         let (msg, located) = ungated_emit_err(&format!(
-            "{vec_abi}y = {head}(v)\ninputs = (v)\noutputs = (y)\n"
+            "{vec_abi}y = {head}({args})\ninputs = (v)\noutputs = (y)\n"
         ));
         assert!(
             msg.contains("rank-2 operand is required") && located,
@@ -857,7 +849,7 @@ fn linalg_module_matches_frozen_golden() {
 A = elementof(cartpow(reals, [3, 3]))
 v = elementof(cartpow(reals, 3))
 t = trace(A)
-d = diag(A)
+d = diag(A, 0)
 q = quadform(A, v)
 S = self_outer(v)
 G = row_gram(A)

@@ -46,6 +46,29 @@ fn computed_numeric_values_roundtrip_as_expressions() {
     }
 }
 
+/// JSON text keeps every real bit for bit. A fast float parse is off by one
+/// unit in the last place for values like these.
+#[test]
+fn json_text_keeps_every_real() {
+    let reals = [
+        0.009166666666666667,
+        11900.826446280993,
+        11736.111111111113,
+        0.0038709677419354834,
+        0.0036363636363636364,
+        113140.49586776861,
+    ];
+    let binds: String = reals
+        .iter()
+        .enumerate()
+        .map(|(i, r)| format!("(%bind x{i} {r:?})"))
+        .collect();
+    let module = read(&format!("(%module {binds})")).unwrap();
+    let text = to_json(&module).to_string();
+    let back = flatppl_flatpir::read_json(&text).unwrap();
+    assert_eq!(write(&back), write(&module));
+}
+
 fn fixture(name: &str) -> String {
     let path: PathBuf = [env!("CARGO_MANIFEST_DIR"), "../../fixtures/flatpir", name]
         .iter()

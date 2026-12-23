@@ -71,9 +71,10 @@ fn nested_callable_substitutions_keep_their_contexts() {
 #[test]
 fn nested_callable_substitutions_keep_captures_and_value_sets() {
     let source = "\
-shared = external(anything)
-helper(x) = x + shared
-outer = functionof(helper(2), q = shared)
+shared = elementof(reals)
+offset = 2
+helper(x) = x + offset
+outer = functionof(helper(shared), q = shared)
 identity(x) = x
 forward(x) = identity(x)
 positive = elementof(posreals)

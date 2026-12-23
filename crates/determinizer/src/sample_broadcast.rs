@@ -1,4 +1,4 @@
-//! Sample one independent product of scalar row laws, retaining the row axes.
+//! Sample independent row laws, retaining the row axes and each event's shape.
 
 use super::*;
 use crate::density::broadcast::{cell_input, map_body};
@@ -21,10 +21,17 @@ pub(super) fn lower(
         return Err(refuse(node, m, "broadcast sample requires a kernel"));
     };
     let resolved_head = crate::density::resolve_ref_chain(m, head).0;
-    let vector_law = matches!(
-        flatppl_core::graph::callee_member(m, resolved_head),
-        Some(flatppl_core::MemberId::Regression(_))
-    );
+    let event_rank = match m.node(resolved_head) {
+        Node::Const(sym) if matches!(m.resolve(*sym), "Wishart" | "InverseWishart") => 2,
+        _ if matches!(
+            graph::callee_member(m, resolved_head),
+            Some(flatppl_core::MemberId::Regression(_))
+        ) =>
+        {
+            1
+        }
+        _ => 0,
+    };
     let mut inputs = Vec::new();
     let mut actuals = Vec::new();
     let mut rank = None;
@@ -44,7 +51,7 @@ pub(super) fn lower(
         }
         match ty {
             Some(Type::Array { shape, elem }) => {
-                if (!vector_law && !matches!(*elem, Type::Scalar(_)))
+                if (event_rank == 0 && !matches!(*elem, Type::Scalar(_)))
                     || shape.iter().any(|d| !matches!(d, Dim::Static(_)))
                     || rank.is_some_and(|r| r != shape.len())
                 {
@@ -90,7 +97,7 @@ pub(super) fn lower(
         named: named.into(),
         inputs: None,
     }));
-    if vector_law
+    if event_rank != 0
         && let Some(Type::Measure { domain, mass }) = m.type_of(node).cloned()
         && let Type::Array { elem, .. } = *domain
     {
@@ -101,7 +108,7 @@ pub(super) fn lower(
             inputs,
             actuals,
             rank,
-            vector_law,
+            event_rank,
         }
         .sample(m, measure, rng, sample_name)
     } else {
@@ -114,7 +121,7 @@ struct Scope {
     inputs: Vec<(Symbol, Ref)>,
     actuals: Vec<NodeId>,
     rank: usize,
-    vector_law: bool,
+    event_rank: usize,
 }
 
 /// The lanes of equal-length columns: one cell placeholder per column, standing
@@ -139,7 +146,7 @@ impl Lanes {
                 inputs,
                 actuals,
                 rank: 1,
-                vector_law: false,
+                event_rank: 0,
             },
             points,
         })
@@ -187,8 +194,8 @@ impl Scope {
         }
         if !matches!(m.type_of(measure), Some(Type::Measure { domain, .. })
             if matches!(domain.as_ref(), Type::Scalar(_))
-                || self.vector_law && matches!(domain.as_ref(), Type::Array { shape, elem }
-                    if shape.len() == 1 && matches!(elem.as_ref(), Type::Scalar(_))))
+                || self.event_rank != 0 && matches!(domain.as_ref(), Type::Array { shape, elem }
+                    if shape.len() == self.event_rank && matches!(elem.as_ref(), Type::Scalar(_))))
         {
             return Err(refuse(
                 measure,

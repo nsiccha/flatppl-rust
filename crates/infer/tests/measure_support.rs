@@ -160,6 +160,29 @@ vector = truncate(iid(Exponential(rate = 1.0), 2), cartpow(interval(-1.0, 3.0), 
 "#;
 
 #[test]
+fn iid_repeats_the_cell_support_over_every_size_axis() {
+    let mut m = infer(
+        r#"
+x ~ iid(Exponential(1.0), [2,3])
+y ~ Normal(0.0, x[1,1])
+P = lawof((x = x))
+L = likelihoodof(kernelof(y, x = x), 0.1)
+posterior = bayesupdate(L, P)
+d = iid(Dirichlet([1.0,1.0,1.0]), [2,3])
+"#,
+    );
+    let matrix = "cartpow(cartpow(nonnegreals, 3), 2)";
+    assert_eq!(support(&mut m, "x"), matrix);
+    for name in ["P", "posterior"] {
+        assert_eq!(support(&mut m, name), format!("cartprod(x = {matrix})"));
+    }
+    assert_eq!(
+        support(&mut m, "d"),
+        "cartpow(cartpow(stdsimplex(3), 3), 2)"
+    );
+}
+
+#[test]
 fn truncate_intersects_interval_supports() {
     let mut module = infer(TRUNCATIONS);
     assert_eq!(support(&mut module, "below"), "interval(0, 2)");

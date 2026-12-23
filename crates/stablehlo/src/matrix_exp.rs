@@ -470,10 +470,17 @@ impl Emitter<'_> {
         retain_case: bool,
         branch: impl FnOnce(&mut Self) -> Result<Vec<Value>, EmitError>,
     ) -> Result<Vec<Value>, EmitError> {
-        assert!(
-            !initial.is_empty(),
-            "matrix branch requires an initial state"
-        );
+        self.try_if_else_values(active, retain_case, |_| Ok(initial.to_vec()), branch)
+    }
+
+    /// Build each arm in its own region so its intermediates are evaluated only there.
+    pub(super) fn try_if_else_values(
+        &mut self,
+        active: &Value,
+        retain_case: bool,
+        inactive: impl FnOnce(&mut Self) -> Result<Vec<Value>, EmitError>,
+        active_arm: impl FnOnce(&mut Self) -> Result<Vec<Value>, EmitError>,
+    ) -> Result<Vec<Value>, EmitError> {
         let active = if matches!(active.ty, MlirTy::Scalar) {
             active.clone()
         } else {
@@ -497,16 +504,9 @@ impl Emitter<'_> {
         } else {
             index
         };
-        let saved = std::mem::take(&mut self.body);
-        let saved_pure = std::mem::take(&mut self.pure_ops);
-        let saved_expanded = std::mem::take(&mut self.expanded);
-        self.region_depth += 1;
-        let result = branch(self);
-        self.region_depth -= 1;
-        let body = std::mem::replace(&mut self.body, saved);
-        self.pure_ops = saved_pure;
-        self.expanded = saved_expanded;
-        let result = result?;
+        let (initial, inactive_body) = self.case_region(inactive)?;
+        let (result, body) = self.case_region(active_arm)?;
+        assert!(!initial.is_empty(), "case requires a result");
         assert_eq!(result.len(), initial.len(), "branch state arity");
         let types = initial
             .iter()
@@ -534,7 +534,7 @@ impl Emitter<'_> {
         } else {
             format!("{ssa}:{}", initial.len())
         };
-        self.push(&format!("{assignment} = \"stablehlo.case\"({index}) ({{\n stablehlo.return {old} : {ty_list}\n}}, {{\n{body}\n stablehlo.return {new} : {ty_list}\n}}) : (tensor<i32>) -> {ty}"));
+        self.push(&format!("{assignment} = \"stablehlo.case\"({index}) ({{\n{inactive_body} stablehlo.return {old} : {ty_list}\n}}, {{\n{body}\n stablehlo.return {new} : {ty_list}\n}}) : (tensor<i32>) -> {ty}"));
         Ok(initial
             .iter()
             .enumerate()
@@ -551,5 +551,21 @@ impl Emitter<'_> {
                 }
             })
             .collect())
+    }
+
+    fn case_region(
+        &mut self,
+        branch: impl FnOnce(&mut Self) -> Result<Vec<Value>, EmitError>,
+    ) -> Result<(Vec<Value>, String), EmitError> {
+        let saved = std::mem::take(&mut self.body);
+        let saved_pure = std::mem::take(&mut self.pure_ops);
+        let saved_expanded = std::mem::take(&mut self.expanded);
+        self.region_depth += 1;
+        let result = branch(self);
+        self.region_depth -= 1;
+        let body = std::mem::replace(&mut self.body, saved);
+        self.pure_ops = saved_pure;
+        self.expanded = saved_expanded;
+        Ok((result?, body))
     }
 }

@@ -129,10 +129,12 @@ moving bounds and supported scalar cutoffs. Reverse differentiation supports
 scalar, fixed-vector, fixed-matrix, and nested record captures. The Rust
 `*_with_options` entry points accept `NUMERICAL_SOURCE_OPTIONS`.
 
-Shape derivatives of the regularized incomplete gamma functions and their log
-forms also require `--numerical-integrals`. The real projection of Bessel J
-supports order derivatives when the declared bounds imply an order in
-`[0, 16]` and an argument in `[1/8, 4]`.
+Source AD uses `special-functions` for the derivatives of `erfcx` and `airy`,
+the shape derivatives of regularized incomplete gamma and beta functions,
+and the order derivatives of Bessel J, Y, I and K. These calls work without
+`--numerical-integrals`. The scaled and logarithmic Bessel variants still
+require bounded inputs for order derivatives.
+
 Call `prepare_source_with_options` before printing. To compile the
 derivative directly to StableHLO, add `--ad-wrt` to the `stablehlo` command
 and optionally select `--ad-mode jvp` or `--ad-mode vjp`.

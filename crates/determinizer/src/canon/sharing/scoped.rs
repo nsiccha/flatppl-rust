@@ -38,7 +38,7 @@ pub(super) fn lift_broadcast(m: &mut Module, id: NodeId) -> Option<NodeId> {
         m.type_of(values).or_else(|| m.type_of(resolved)),
         Some(Type::Array { .. })
     ) || kernel::has_free_local(m, values)
-        || super::contains_axis(m, values)
+        || super::has_free_axis(m, values)
     {
         return None;
     }
@@ -62,7 +62,7 @@ pub(super) fn lift_broadcast(m: &mut Module, id: NodeId) -> Option<NodeId> {
             rebuild_with_children(m, id, &replacements)
         };
         let replacement =
-            if uses[&id] > 1 && super::is_numeric_broadcast(m, id) && !super::contains_axis(m, rhs)
+            if uses[&id] > 1 && super::is_numeric_broadcast(m, id) && !super::has_free_axis(m, rhs)
             {
                 if let Some(batch) = map_cell(m, rhs, &inputs) {
                     let values = super::bind(m, batch, "__broadcast");

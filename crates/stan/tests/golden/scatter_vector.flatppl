@@ -1,0 +1,10 @@
+flatppl_compat = "0.1"
+idx = [2, 4, 2]
+x ~ iid(Normal(0, 1), 3)
+s = scatter(x, 4, idx)
+t = scatter0(x, 4, [1, 3, 1])
+u = scatter(x[1], 4, 3)
+y ~ MvNormal(s + t + u, eye(4))
+prior = lawof(record(x = x))
+L = likelihoodof(kernelof(record(y = y), x = x), record(y = [0.5, 1.0, -0.5, 2.0]))
+post = bayesupdate(L, prior)

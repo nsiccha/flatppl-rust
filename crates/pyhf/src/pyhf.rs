@@ -65,12 +65,7 @@ pub fn pyhf_to_module_with(mut doc: PyhfDocument, options: &PyhfOptions) -> Resu
         doc.select_measurement(name).map_err(Error::Unsupported)?;
     }
     resolve_sample_modifiers(&mut doc)?;
-    let order = crate::pyhf_measurement::registration_order(&doc);
     let names = crate::pyhf_names::rename_parameters(&mut doc);
-    let order: Vec<String> = order
-        .into_iter()
-        .map(|name| names.get(&name).cloned().unwrap_or(name))
-        .collect();
     let original: HashMap<String, String> = names
         .iter()
         .map(|(source, target)| (target.clone(), source.clone()))
@@ -85,10 +80,13 @@ pub fn pyhf_to_module_with(mut doc: PyhfDocument, options: &PyhfOptions) -> Resu
             channels: &terms.channels,
             staterror: &terms.staterror_acc,
         };
-        if let Some(name) = &terms.auxdata {
-            crate::pyhf_measurement::emit_auxdata(&mut b, &doc, &emitted, &order, name)?;
-        }
-        crate::pyhf_measurement::emit_records(&mut b, &doc, &emitted, &order, &original)?;
+        crate::pyhf_measurement::emit_records(
+            &mut b,
+            &doc,
+            &emitted,
+            terms.auxdata.as_deref(),
+            &original,
+        )?;
         crate::pyhf_names::emit_metadata(&mut b, &names);
     }
     Ok(m)
@@ -470,8 +468,10 @@ fn emit_pyhf(b: &mut Builder, doc: &PyhfDocument, options: &PyhfOptions) -> Resu
     // Every channel's staterror layout first: a shared name's component count
     // is the total over the channels that carry it, and the parameter is
     // declared while the first of them is assembled.
+    let mut bins = BTreeMap::new();
     for channel in doc.channels() {
         let n_bins = channel.samples.first().map_or(0, |s| s.data.len());
+        bins.insert(&channel.name, n_bins);
         let params: Vec<String> = channel
             .samples
             .iter()
@@ -480,6 +480,15 @@ fn emit_pyhf(b: &mut Builder, doc: &PyhfDocument, options: &PyhfOptions) -> Resu
             .filter_map(|m| m.effective_param())
             .collect();
         register_staterror_layout(&mut terms, &channel.name, n_bins, &params);
+    }
+    // pyhf indexes a shared staterror parameter in lexicographic channel
+    // order. Keep the document order for emission and constraint collection.
+    for layout in terms.staterror_layout.values_mut() {
+        let mut start = 0;
+        for (channel, offset) in &mut layout.offsets {
+            *offset = start;
+            start += bins[channel];
+        }
     }
     for channel in doc.channels() {
         emit_channel(b, doc, channel, options.observations, &mut terms)?;
@@ -605,6 +614,8 @@ pub struct Terms {
     declared_params: HashSet<String>,
     /// Shared deterministic normalization factors across samples and channels.
     normsys_factors: crate::normsys::Factors,
+    /// Batched histosys shifts, valued once every channel names its parameters.
+    histosys_shifts: Vec<crate::histosys::Pending>,
     /// pyhf's qualified helpers; native HS3 keeps its chosen interpolation codes.
     pyhf_helpers: Option<String>,
     /// The staterror constraint form to use when the modifier does not name one.
@@ -742,16 +753,14 @@ pub fn bind_likelihood(b: &mut Builder, terms: &Terms) {
     terms
         .normsys_factors
         .finish(b, terms.pyhf_helpers.as_deref());
+    crate::histosys::finish(b, &terms.histosys_shifts);
     let mut all = Vec::new();
-    // Keep channel order: it determines the likelihood's input label order.
-    for rows in terms
-        .observation
-        .chunk_by(|_, _| terms.pyhf_helpers.is_some())
-    {
-        if rows.len() == 1 {
-            all.push(rows[0].likelihood);
-            continue;
-        }
+    // Both HS3 and pyhf use ContinuedPoisson. Batch the observations in
+    // channel order so the reverse pass visits shared systematics only once.
+    let rows = &terms.observation;
+    if let [row] = rows.as_slice() {
+        all.push(row.likelihood);
+    } else if !rows.is_empty() {
         let expected = b.call(
             "cat",
             &rows.iter().map(|row| row.expected).collect::<Vec<_>>(),
@@ -985,11 +994,7 @@ pub fn assemble_channel(
     for (sname, nominal, modifiers) in samples {
         let data = SampleData::Flat(nominal.to_vec());
         let nom_arr = sample_nominal(b, &data);
-        let nom_name = b.bind_unique_doc(
-            &format!("{channel_name}_{sname}_nominal"),
-            nom_arr,
-            &format!("Nominal yields for sample \"{sname}\"."),
-        );
+        let nom_name = b.bind_unique(&format!("{channel_name}_{sname}_nominal"), nom_arr);
         // First: nominal-replacing modifiers (histosys). Each one interpolates
         // around the sample's ORIGINAL nominal, and the shifts ADD. Interpolating
         // the second modifier around the first one's output would use the wrong
@@ -1018,6 +1023,7 @@ pub fn assemble_channel(
         &nominal_names,
         &histosys,
         terms.pyhf_helpers.as_deref(),
+        &mut terms.histosys_shifts,
     );
     let mut multipliers = Vec::new();
     for ((_, nominal, modifiers), nom_name) in samples.iter().zip(&nominal_names) {
@@ -1120,11 +1126,7 @@ pub fn assemble_channel(
                     let mul = b.call_head("mul");
                     b.call("broadcast", &[mul, acc, operand.node()])
                 });
-                let exp_name = b.bind_unique_doc(
-                    &format!("{channel_name}_{sname}_expected"),
-                    acc,
-                    &format!("Expected yields for sample \"{sname}\" (nominal x modifiers)."),
-                );
+                let exp_name = b.bind_unique(&format!("{channel_name}_{sname}_expected"), acc);
                 sample_expected.push(b.self_ref(&exp_name));
             }
             match sample_expected.as_slice() {

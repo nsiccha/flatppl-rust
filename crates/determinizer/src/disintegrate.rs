@@ -11,7 +11,8 @@ use crate::density::resolve_ref;
 use flatppl_core::BuiltinId;
 use flatppl_core::graph;
 use flatppl_core::{
-    Call, CallHead, Inputs, Module, NamedArg, NamedKind, Node, NodeId, Ref, RefNs, Scalar, Symbol,
+    Call, CallHead, Dim, Inputs, Module, NamedArg, NamedKind, Node, NodeId, Ref, RefNs, Scalar,
+    Symbol, Type,
 };
 use std::collections::HashSet;
 
@@ -26,7 +27,7 @@ use std::collections::HashSet;
 /// - `marginal` = `lawof(record(<non-selected %fields, verbatim value nodes>))`
 ///   — the joint law over the NON-selected fields.
 ///
-/// Returns `None` (caller refuses) for any shape outside the explicit DAG case:
+/// Returns an error (caller refuses) for any shape outside the explicit DAG case:
 /// - `disint_node` is not a 2-arg `disintegrate` call;
 /// - the measure (after its alias chain) is not `lawof(record(field…))`, or the
 ///   record carries positional args / a non-`%field` named entry;
@@ -39,20 +40,43 @@ use std::collections::HashSet;
 /// - outside the affine Gaussian case, the NON-selected marginal is not closed: some non-selected field
 ///   transitively DEPENDS on a selected field (a causally REVERSED selector), so
 ///   `jointchain(marginal, kernel) ≢ joint` (§06 "Structural disintegration").
-pub fn split_disintegrate(m: &mut Module, disint_node: NodeId) -> Option<(NodeId, NodeId)> {
+///
+/// A `jointchain` joint splits along its last kernel ([`split_jointchain`]), a
+/// `joint` along any whole components ([`split_joint`]). The error text names the obstacle.
+pub fn split_disintegrate(m: &mut Module, disint_node: NodeId) -> Result<(NodeId, NodeId), String> {
     // 1. Recognize `disintegrate(selector, M)` with exactly two arguments.
-    let c = graph::expect_call(m, disint_node, BuiltinId::Disintegrate)?;
+    let c = graph::expect_call(m, disint_node, BuiltinId::Disintegrate).ok_or(NOT_EXPLICIT)?;
     if c.args.len() != 2 {
-        return None;
+        return Err(NOT_EXPLICIT.into());
     }
     let selector = c.args[0];
     let measure = c.args[1];
 
+    let (resolved, _) = crate::density::resolve_ref_chain(m, measure);
+    match crate::density::builtin_op(m, resolved) {
+        Some(op @ (BuiltinId::Jointchain | BuiltinId::Joint)) => {
+            let selection = parse_selection(m, selector).ok_or(
+                "a `disintegrate` selector must be a literal name, index, or vector of them",
+            )?;
+            return split_product(m, &selection, resolved, op);
+        }
+        Some(BuiltinId::Kchain) => {
+            return Err(
+                "a `kchain` marginalizes its intermediate variates, so its DAG \
+                        has no factor boundary to split along"
+                    .into(),
+            );
+        }
+        _ => {}
+    }
+
     // 2. Parse the selector into the SELECTED field-name set, then run the shared
     //    structural split on `M`.
-    if let Some(selected_names) = selector_names(m, selector) {
-        let (kernel, marginal) = split_law_record(m, &selected_names, measure)?;
-        if matches!(m.node(selector), Node::Lit(Scalar::Str(_))) {
+    let split = if let Some(selected_names) = selector_names(m, selector) {
+        split_law_record(m, &selected_names, measure).and_then(|(kernel, marginal)| {
+            if !matches!(m.node(selector), Node::Lit(Scalar::Str(_))) {
+                return Some((kernel, marginal));
+            }
             let Node::Call(mut call) = m.node(kernel).clone() else {
                 return None;
             };
@@ -63,12 +87,535 @@ pub fn split_disintegrate(m: &mut Module, disint_node: NodeId) -> Option<(NodeId
             call.args = Box::new([selected]);
             let scalar = m.alloc(Node::Call(call));
             m.set_auto_inputs(scalar, m.auto_inputs_of(kernel)?.to_vec().into());
-            return Some((scalar, marginal));
-        }
-        Some((kernel, marginal))
+            Some((scalar, marginal))
+        })
     } else {
         split_law_vector(m, selector, measure)
+    };
+    split.ok_or_else(|| NOT_EXPLICIT.into())
+}
+
+const NOT_EXPLICIT: &str = "disintegrate is not an explicit `lawof(record(…))`, `lawof(vector(…))`, \
+     `joint(…)` or `jointchain(…)` structural split";
+
+/// A parsed `disintegrate` selector (spec §06: selectors work like in `get`).
+/// `bare` marks a single name or index, which selects the bare value.
+enum Selection {
+    Names { names: Vec<Box<str>>, bare: bool },
+    Indices { indices: Vec<i64>, bare: bool },
+}
+
+fn parse_selection(m: &Module, node: NodeId) -> Option<Selection> {
+    let bare = matches!(m.node(node), Node::Lit(_));
+    if let Some(names) = selector_names(m, node) {
+        return Some(Selection::Names { names, bare });
     }
+    let indices = match m.node(node) {
+        Node::Lit(Scalar::Int(index)) => vec![*index],
+        Node::Call(call) if matches!(call.head, CallHead::Builtin(BuiltinId::Vector)) => call
+            .args
+            .iter()
+            .map(|id| match m.node(*id) {
+                Node::Lit(Scalar::Int(index)) => Some(*index),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?,
+        _ => return None,
+    };
+    (!indices.is_empty()).then_some(Selection::Indices { indices, bare })
+}
+
+fn split_product(
+    m: &mut Module,
+    selection: &Selection,
+    node: NodeId,
+    op: BuiltinId,
+) -> Result<(NodeId, NodeId), String> {
+    if op == BuiltinId::Joint {
+        split_joint(m, selection, node)
+    } else {
+        split_jointchain(m, selection, node)
+    }
+}
+
+/// The variate slots one component of a `joint` or `jointchain` fills: record
+/// fields, or a run of vector positions.
+#[derive(Clone)]
+enum Slots {
+    Fields(Vec<Symbol>),
+    Positions { len: u32, scalar: bool },
+}
+
+/// The `(label, component)` pairs of a `joint` or `jointchain` call, `None` for
+/// a call that mixes positional and keyword components.
+fn components_of(m: &Module, node: NodeId, op: BuiltinId) -> Option<Vec<(Option<Symbol>, NodeId)>> {
+    let call = graph::expect_call(m, node, op)?;
+    if !call.args.is_empty() && !call.named.is_empty() {
+        return None;
+    }
+    let mut components: Vec<_> = call.args.iter().map(|&arg| (None, arg)).collect();
+    components.extend(call.named.iter().map(|arg| (Some(arg.name), arg.value)));
+    Some(components)
+}
+
+/// The slots of a component whose variate has type `domain`. A label holds the
+/// whole variate (§06 keyword forms).
+fn slots_of(label: Option<Symbol>, domain: Option<&Type>) -> Option<Slots> {
+    if let Some(label) = label {
+        return Some(Slots::Fields(vec![label]));
+    }
+    match domain? {
+        Type::Record(fields) => Some(Slots::Fields(
+            fields.iter().map(|(name, _)| *name).collect(),
+        )),
+        Type::Scalar(_) => Some(Slots::Positions {
+            len: 1,
+            scalar: true,
+        }),
+        Type::Array { shape, .. } if shape.len() == 1 => match shape[0] {
+            Dim::Static(len) => Some(Slots::Positions { len, scalar: false }),
+            Dim::Dynamic => None,
+        },
+        _ => None,
+    }
+}
+
+/// Which components a selection takes. `Ok(None)` when the selection divides
+/// the variate of some component, `Err` for a malformed selection.
+fn select_components(
+    m: &Module,
+    slots: &[Slots],
+    selection: &Selection,
+    op: &str,
+) -> Result<Option<Vec<bool>>, String> {
+    let mut covered: Vec<usize> = vec![0; slots.len()];
+    match selection {
+        Selection::Names { names, .. } => {
+            let distinct: HashSet<&str> = names.iter().map(|s| s.as_ref()).collect();
+            if distinct.len() != names.len() {
+                return Err(format!("the selector {names:?} names a field twice"));
+            }
+            for name in names {
+                let owner = slots.iter().position(|s| match s {
+                    Slots::Fields(fields) => fields.iter().any(|f| m.resolve(*f) == name.as_ref()),
+                    Slots::Positions { .. } => false,
+                });
+                let Some(owner) = owner else {
+                    return Err(format!(
+                        "the selector names {name:?}, which is not a field of the `{op}` variate"
+                    ));
+                };
+                covered[owner] += 1;
+            }
+        }
+        Selection::Indices { indices, .. } => {
+            if indices.windows(2).any(|w| w[0] >= w[1]) {
+                return Err(format!(
+                    "the selector {indices:?} must list positions in ascending order"
+                ));
+            }
+            let mut start = 1i64;
+            let mut ranges = Vec::with_capacity(slots.len());
+            for s in slots {
+                let Slots::Positions { len, .. } = s else {
+                    return Err(format!(
+                        "a record-valued `{op}` is split by field names, not indices"
+                    ));
+                };
+                ranges.push(start..start + i64::from(*len));
+                start += i64::from(*len);
+            }
+            for index in indices {
+                let Some(owner) = ranges.iter().position(|r| r.contains(index)) else {
+                    return Err(format!(
+                        "the selector index {index} is outside the `{op}` variate of length {}",
+                        start - 1
+                    ));
+                };
+                covered[owner] += 1;
+            }
+        }
+    }
+    let mut mask = Vec::with_capacity(slots.len());
+    for (s, &count) in slots.iter().zip(&covered) {
+        let size = match s {
+            Slots::Fields(fields) => fields.len(),
+            Slots::Positions { len, .. } => *len as usize,
+        };
+        if count != 0 && count != size {
+            return Ok(None);
+        }
+        mask.push(count != 0);
+    }
+    Ok(Some(mask))
+}
+
+fn describe(m: &Module, slots: &[Slots]) -> String {
+    let mut start = 1;
+    let parts: Vec<String> = slots
+        .iter()
+        .map(|s| match s {
+            Slots::Fields(fields) => {
+                let names: Vec<&str> = fields.iter().map(|f| m.resolve(*f)).collect();
+                format!("{names:?}")
+            }
+            Slots::Positions { len, .. } => {
+                let range = format!("[{}..{}]", start, start + len - 1);
+                start += len;
+                range
+            }
+        })
+        .collect();
+    parts.join(", ")
+}
+
+/// Split `jointchain(M, K₁, …, Kₙ)` along the variates of `Kₙ`.
+///
+/// `jointchain` is left-associative, so the chain is `jointchain(A, Kₙ)` with
+/// `A = jointchain(M, K₁, …, Kₙ₋₁)` (`A = M` for one kernel). Its density is
+/// `p_A(c) · p_Kₙ(s | c)`, where `c` is the `cat` of the variates left of `Kₙ`,
+/// which is also what `Kₙ` receives. So `(c ↦ Kₙ(c), A)` satisfies the
+/// disintegration identity exactly. Any other selection would need a marginal
+/// inside a kernel or a composition of several kernels, so it refuses.
+fn split_jointchain(
+    m: &mut Module,
+    selection: &Selection,
+    chain: NodeId,
+) -> Result<(NodeId, NodeId), String> {
+    let components = components_of(m, chain, BuiltinId::Jointchain).ok_or(
+        "a `jointchain` with both positional and keyword components has no single variate \
+         layout to split",
+    )?;
+    let n = components.len();
+    if n < 2 {
+        return Err("a `jointchain` needs a base and at least one kernel to split".into());
+    }
+    let Some(domain) = measure_domain(m, chain) else {
+        return Err("the `jointchain` variate type is unresolved".into());
+    };
+    // A kernel's variate is its body's; a component that is not a reified
+    // callable leaves its slots unknown.
+    let slots: Vec<Option<Slots>> = components
+        .iter()
+        .enumerate()
+        .map(|(i, &(label, node))| {
+            let source = if i == 0 {
+                Some(node)
+            } else {
+                crate::kernel::resolve_reified(m, node).map(|kernel| kernel.body)
+            };
+            slots_of(label, source.and_then(|s| measure_domain(m, s)).as_ref())
+        })
+        .collect();
+    let last = slots[n - 1].clone().ok_or(
+        "the variate of the last `jointchain` kernel is unresolved, or the kernel is not a \
+         reified callable",
+    )?;
+    let mask = slots
+        .iter()
+        .cloned()
+        .collect::<Option<Vec<_>>>()
+        .map(|known| select_components(m, &known, selection, "jointchain"))
+        .transpose()?
+        .flatten();
+    let only_last = |mask: &[bool]| mask.iter().enumerate().all(|(i, &s)| s == (i == n - 1));
+    let spans_trailing = |mask: &[bool]| {
+        let first = mask.iter().position(|&s| s);
+        matches!(first, Some(j) if j >= 1 && j < n - 1 && mask[j..].iter().all(|&s| s))
+    };
+    match &mask {
+        Some(mask) if only_last(mask) => {}
+        Some(mask) if spans_trailing(mask) => {
+            return Err(
+                "the selector spans several trailing `jointchain` kernels, and a split needs \
+                 one: write one kernel that draws all the selected variates, and pass it as the \
+                 last `jointchain` argument"
+                    .into(),
+            );
+        }
+        _ => {
+            let drawn = describe(m, std::slice::from_ref(&last));
+            let named = match selection {
+                Selection::Names { names, .. } => format!("{names:?}"),
+                Selection::Indices { indices, .. } => format!("{indices:?}"),
+            };
+            return Err(format!(
+                "disintegrate of a `jointchain` splits only along the variates of its last \
+                 kernel: the selector names {named}, the last kernel draws {drawn}"
+            ));
+        }
+    }
+    let (label, kernel_node) = components[n - 1];
+    let marginal_prefix = |m: &mut Module| {
+        crate::jointchain::prefix_chain(m, chain, n - 1).expect("the chain is a jointchain")
+    };
+    match (&domain, selection, &last) {
+        (Type::Record(fields), Selection::Names { names, bare }, Slots::Fields(last_fields)) => {
+            if *bare && label.is_none() {
+                return Err(bare_name_refusal("jointchain", &names[0]));
+            }
+            let complement: Vec<Symbol> = fields
+                .iter()
+                .map(|(name, _)| *name)
+                .filter(|name| !last_fields.contains(name))
+                .collect();
+            let (entries, values) = record_placeholders(m, &complement);
+            // `Kₙ` receives the record of the preceding variates, as in the chain.
+            let input = crate::density::build_record(m, &values);
+            let applied = apply(m, kernel_node, input);
+            let body = match label {
+                Some(label) if !*bare => keyword_joint(m, &[(label, applied)]),
+                _ => applied,
+            };
+            let kernel = record_kernel(m, body, entries);
+            let marginal = match components[0] {
+                _ if n > 2 => marginal_prefix(m),
+                (Some(label), base) => keyword_joint(m, &[(label, base)]),
+                (None, base) => base,
+            };
+            Ok((kernel, marginal))
+        }
+        (
+            Type::Array { .. },
+            Selection::Indices { indices, bare },
+            Slots::Positions { scalar, .. },
+        ) => {
+            if *bare && !scalar {
+                return Err(bare_index_refusal("jointchain", indices[0]));
+            }
+            let base_scalar = matches!(slots[0], Some(Slots::Positions { scalar: true, .. }));
+            let (reference, point) = placeholder(m, "complement");
+            // The first kernel receives the base variate unchanged, later ones the `cat`.
+            let input = if n == 2 && base_scalar {
+                let one = m.alloc(Node::Lit(Scalar::Int(1)));
+                graph::call(m, BuiltinId::Get, &[point, one])
+            } else {
+                point
+            };
+            let applied = apply(m, kernel_node, input);
+            let body = if *scalar && !*bare {
+                single_vector(m, applied)
+            } else {
+                applied
+            };
+            let kernel = vector_kernel(m, body, reference);
+            // The positional complement is a vector even for one scalar base.
+            let marginal = match components[0].1 {
+                _ if n > 2 => marginal_prefix(m),
+                base if base_scalar => single_vector(m, base),
+                base => base,
+            };
+            Ok((kernel, marginal))
+        }
+        _ => Err("disintegrate of a `jointchain` needs a record or vector variate".into()),
+    }
+}
+
+/// Split an independent `joint(M₁, …, Mₖ)` along any subset of its components.
+///
+/// The density is `∏ pᵢ(vᵢ)`, so for a selected set `S` and its complement `R`,
+/// `ν(C × B) = M_R(C) · M_S(B) = ∫_C M_S(B) dM_R`. The kernel is therefore the
+/// constant `c ↦ joint(S)` and the marginal is `joint(R)`, each in the original
+/// component order. A selection that divides one component's variate refuses.
+fn split_joint(
+    m: &mut Module,
+    selection: &Selection,
+    product: NodeId,
+) -> Result<(NodeId, NodeId), String> {
+    let components = components_of(m, product, BuiltinId::Joint).ok_or(
+        "a `joint` with both positional and keyword components has no single variate layout \
+         to split",
+    )?;
+    let slots = components
+        .iter()
+        .map(|&(label, node)| slots_of(label, measure_domain(m, node).as_ref()))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("the variate of a `joint` component is unresolved")?;
+    let Some(mask) = select_components(m, &slots, selection, "joint")? else {
+        let named = match selection {
+            Selection::Names { names, .. } => format!("{names:?}"),
+            Selection::Indices { indices, .. } => format!("{indices:?}"),
+        };
+        return Err(format!(
+            "disintegrate of a `joint` splits only along whole components: the selector names \
+             {named}, the components draw {}",
+            describe(m, &slots)
+        ));
+    };
+    if mask.iter().all(|&s| s) {
+        return Err(
+            "the selector takes every `joint` component, which leaves nothing to \
+                    condition on"
+                .into(),
+        );
+    }
+    let pick =
+        |want: bool| -> Vec<usize> { (0..mask.len()).filter(|&i| mask[i] == want).collect() };
+    let (selected, rest) = (pick(true), pick(false));
+    let keyword = components[0].0.is_some();
+    match selection {
+        Selection::Names { names, bare } => {
+            if *bare && !keyword {
+                return Err(bare_name_refusal("joint", &names[0]));
+            }
+            let body = if *bare {
+                components[selected[0]].1
+            } else {
+                part_measure(m, &components, &slots, &selected)
+            };
+            let complement: Vec<Symbol> = rest
+                .iter()
+                .flat_map(|&i| match &slots[i] {
+                    Slots::Fields(fields) => fields.clone(),
+                    Slots::Positions { .. } => Vec::new(),
+                })
+                .collect();
+            let (entries, _) = record_placeholders(m, &complement);
+            let kernel = record_kernel(m, body, entries);
+            Ok((kernel, part_measure(m, &components, &slots, &rest)))
+        }
+        Selection::Indices { indices, bare } => {
+            let scalar = matches!(slots[selected[0]], Slots::Positions { scalar: true, .. });
+            if *bare && !scalar {
+                return Err(bare_index_refusal("joint", indices[0]));
+            }
+            let body = if *bare {
+                components[selected[0]].1
+            } else {
+                part_measure(m, &components, &slots, &selected)
+            };
+            let (reference, _) = placeholder(m, "complement");
+            let kernel = vector_kernel(m, body, reference);
+            Ok((kernel, part_measure(m, &components, &slots, &rest)))
+        }
+    }
+}
+
+/// The `joint` of the components at `picked`, shaped like the original variate:
+/// a record for labelled or record components, a vector for positions.
+fn part_measure(
+    m: &mut Module,
+    components: &[(Option<Symbol>, NodeId)],
+    slots: &[Slots],
+    picked: &[usize],
+) -> NodeId {
+    if let Some(labelled) = picked
+        .iter()
+        .map(|&i| components[i].0.map(|label| (label, components[i].1)))
+        .collect::<Option<Vec<_>>>()
+    {
+        return keyword_joint(m, &labelled);
+    }
+    if let [only] = picked {
+        return match slots[*only] {
+            Slots::Positions { scalar: true, .. } => single_vector(m, components[*only].1),
+            _ => components[*only].1,
+        };
+    }
+    let nodes: Vec<NodeId> = picked.iter().map(|&i| components[i].1).collect();
+    graph::call(m, BuiltinId::Joint, &nodes)
+}
+
+fn bare_name_refusal(op: &str, name: &str) -> String {
+    format!(
+        "a bare-name selector would unwrap a field of a `{op}` component's record; select \
+         [{name:?}] instead"
+    )
+}
+
+fn bare_index_refusal(op: &str, index: i64) -> String {
+    format!(
+        "a bare index selects a scalar, but the selected `{op}` component draws a vector; \
+         select [{index}] instead"
+    )
+}
+
+type Field = (Symbol, NodeId);
+
+/// Keyword-only placeholders for a record complement (§06: "For a record-shaped
+/// complement, `kernel` takes its fields as keyword-only inputs").
+fn record_placeholders(m: &mut Module, complement: &[Symbol]) -> (Vec<(Symbol, Ref)>, Vec<Field>) {
+    let mut entries = Vec::with_capacity(complement.len());
+    let mut values = Vec::with_capacity(complement.len());
+    for &name in complement {
+        let (reference, point) = placeholder(m, m.resolve(name).to_string().as_str());
+        entries.push((name, reference));
+        values.push((name, point));
+    }
+    (entries, values)
+}
+
+/// `functionof(body)` with keyword-only inputs. The body is a measure, so it is
+/// `functionof`, not `kernelof` (§04).
+fn record_kernel(m: &mut Module, body: NodeId, entries: Vec<(Symbol, Ref)>) -> NodeId {
+    let kernel = m.alloc(Node::Call(Call {
+        head: CallHead::Builtin(BuiltinId::Functionof),
+        args: Box::new([body]),
+        named: Box::default(),
+        inputs: Some(Inputs::Auto),
+    }));
+    m.set_auto_inputs(kernel, entries.into());
+    kernel
+}
+
+/// `functionof(body)` with one ordered input, `complement` (§06).
+fn vector_kernel(m: &mut Module, body: NodeId, reference: Ref) -> NodeId {
+    let label = m.intern("complement");
+    m.alloc(Node::Call(Call {
+        head: CallHead::Builtin(BuiltinId::Functionof),
+        args: Box::new([body]),
+        named: Box::default(),
+        inputs: Some(Inputs::Spec(Box::new([(label, reference)]))),
+    }))
+}
+
+fn measure_domain(m: &Module, node: NodeId) -> Option<Type> {
+    let (resolved, _) = crate::density::resolve_ref_chain(m, node);
+    match m.type_of(node).or_else(|| m.type_of(resolved))? {
+        Type::Measure { domain, .. } => Some(domain.as_ref().clone()),
+        _ => None,
+    }
+}
+
+/// A fresh `%local` boundary placeholder and a reference to it.
+fn placeholder(m: &mut Module, stem: &str) -> (Ref, NodeId) {
+    let reference = Ref {
+        ns: RefNs::Local,
+        name: m.intern(&format!("_{stem}_{}_", m.node_count())),
+    };
+    (reference, m.alloc(Node::Ref(reference)))
+}
+
+fn apply(m: &mut Module, callee: NodeId, argument: NodeId) -> NodeId {
+    m.alloc(Node::Call(Call {
+        head: CallHead::User(callee),
+        args: Box::new([argument]),
+        named: Box::default(),
+        inputs: None,
+    }))
+}
+
+/// `joint(label = measure, …)`: labelled variates as one record (§06 keyword form).
+fn keyword_joint(m: &mut Module, labelled: &[(Symbol, NodeId)]) -> NodeId {
+    m.alloc(Node::Call(Call {
+        head: CallHead::Builtin(BuiltinId::Joint),
+        args: Box::default(),
+        named: labelled
+            .iter()
+            .map(|&(name, value)| NamedArg {
+                kind: NamedKind::Field,
+                name,
+                value,
+            })
+            .collect(),
+        inputs: None,
+    }))
+}
+
+/// `iid(measure, 1)`: a scalar variate as a one-element vector.
+fn single_vector(m: &mut Module, measure: NodeId) -> NodeId {
+    let one = m.alloc(Node::Lit(Scalar::Int(1)));
+    graph::call(m, BuiltinId::Iid, &[measure, one])
 }
 
 /// The core structural split (spec §06 "Structural disintegration"), factored out
@@ -472,7 +1019,9 @@ fn collect_selected_bindings(m: &Module, start: NodeId, out: &mut HashSet<Symbol
 /// produces, and the emitted `likelihoodof(kernel, x)` scores that kernel at the
 /// observed `x`.
 ///
-/// Returns `None` (caller refuses — refuse-don't-mislower) for any shape outside
+/// A `jointchain` or `joint` `M` splits as in [`split_disintegrate`].
+///
+/// Returns an error (caller refuses — refuse-don't-mislower) for any shape outside
 /// the explicit-DAG case this handles:
 /// - `restrict_node` is not a 2-arg `restrict` call with no stray named args,
 ///   AND not a 1-arg `restrict` call carrying at least one keyword-splat entry
@@ -483,7 +1032,50 @@ fn collect_selected_bindings(m: &Module, start: NodeId, out: &mut HashSet<Symbol
 /// - the disintegration on `x`'s field names does not split
 ///   ([`split_law_record`] returns `None`) — `M` is not a `lawof(record(…))`, or
 ///   a field of `x` names no variate of `M`.
-pub fn rewrite_restrict(m: &mut Module, restrict_node: NodeId) -> Option<NodeId> {
+pub fn rewrite_restrict(m: &mut Module, restrict_node: NodeId) -> Result<NodeId, String> {
+    rewrite_restrict_inner(m, restrict_node)?.ok_or_else(|| RESTRICT_NOT_EXPLICIT.into())
+}
+
+const RESTRICT_NOT_EXPLICIT: &str = "restrict(M, x) is not the explicit structural case: x must \
+     be a record of observed values whose fields are all variates of a lawof(record(…)), \
+     joint(…) or jointchain(…) M";
+
+/// `Ok(None)` for a shape outside the structural case, `Err` for a jointchain
+/// split that refuses with its own reason.
+fn rewrite_restrict_inner(m: &mut Module, restrict_node: NodeId) -> Result<Option<NodeId>, String> {
+    let Some(c) = graph::expect_call(m, restrict_node, BuiltinId::Restrict) else {
+        return Ok(None);
+    };
+    let measure = match c.args.first() {
+        Some(&measure) => measure,
+        None => return Ok(None),
+    };
+    let (resolved, _) = crate::density::resolve_ref_chain(m, measure);
+    let op = match crate::density::builtin_op(m, resolved) {
+        Some(op @ (BuiltinId::Jointchain | BuiltinId::Joint)) => op,
+        _ => return Ok(rewrite_restrict_with(m, restrict_node, split_law_record)),
+    };
+    let mut refusal = None;
+    let rewritten = rewrite_restrict_with(m, restrict_node, |m, names, _| {
+        let selection = Selection::Names {
+            names: names.to_vec(),
+            bare: false,
+        };
+        split_product(m, &selection, resolved, op)
+            .map_err(|reason| refusal = Some(reason))
+            .ok()
+    });
+    match refusal {
+        Some(reason) => Err(reason),
+        None => Ok(rewritten),
+    }
+}
+
+fn rewrite_restrict_with(
+    m: &mut Module,
+    restrict_node: NodeId,
+    mut split: impl FnMut(&mut Module, &[Box<str>], NodeId) -> Option<(NodeId, NodeId)>,
+) -> Option<NodeId> {
     /// The observed argument `x`, before normalization: either the explicit
     /// positional node, or the keyword-splat's `(name, value)` pairs (owned,
     /// copied out of the `restrict` call's `named` entries).
@@ -545,7 +1137,7 @@ pub fn rewrite_restrict(m: &mut Module, restrict_node: NodeId) -> Option<NodeId>
     // 3. Split `M` on `x`'s field-names → the SAME (kernel, marginal) the
     //    equivalent `disintegrate([field-names of x], M)` yields. A field of `x`
     //    that is not a variate of `M`, or a non-`lawof(record)` `M`, refuses here.
-    let (kernel, marginal) = split_law_record(m, &x_field_names, measure)?;
+    let (kernel, marginal) = split(m, &x_field_names, measure)?;
 
     // 4. Build `bayesupdate(likelihoodof(kernel, x), marginal)`. `likelihoodof`
     //    scores the kernel at the observed values `x` (the original arg1 node,
@@ -763,7 +1355,7 @@ fk, pr = disintegrate([\"bogus\"], joint_model)";
         let mut m = parse_infer(src);
         let disint = find_disintegrate(&m);
         assert!(
-            split_disintegrate(&mut m, disint).is_none(),
+            split_disintegrate(&mut m, disint).is_err(),
             "a selector naming no field must refuse"
         );
     }
@@ -780,7 +1372,7 @@ fk, pr = disintegrate([\"theta1\", \"obs\"], joint_model)";
         let mut m = parse_infer(src);
         let disint = find_disintegrate(&m);
         assert!(
-            split_disintegrate(&mut m, disint).is_none(),
+            split_disintegrate(&mut m, disint).is_err(),
             "selecting all fields (empty conditioning set) must refuse"
         );
     }
@@ -804,7 +1396,7 @@ fk, pr = disintegrate([\"mu_param\", \"sigma_param\"], joint_model)";
         let mut m = parse_infer(src);
         let disint = find_disintegrate(&m);
         assert!(
-            split_disintegrate(&mut m, disint).is_none(),
+            split_disintegrate(&mut m, disint).is_err(),
             "a reversed selector under field aliasing (non-closed marginal) must refuse"
         );
     }

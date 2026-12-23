@@ -479,8 +479,9 @@ fn stablehlo_moments_reject_shape_product_overflow() {
     }
 }
 
+// Twelve steps keep these scans in a loop on the CPU target.
 const TERMINAL_SCAN: &str = r#"
-xs = external(cartpow(reals, 5))
+xs = external(cartpow(reals, 12))
 seed = external(cartpow(reals, 2))
 gain = 0.5
 step(state, x, a) = tanh.(a .* state .+ x)
@@ -490,7 +491,7 @@ inputs = (seed, xs, gain)
 "#;
 
 const RECORD_SCAN: &str = r#"
-xs = external(cartpow(reals, 5))
+xs = external(cartpow(reals, 12))
 seed = external(reals)
 gain = 0.5
 step(state, x, a) = record(
@@ -504,7 +505,7 @@ inputs = (xs, gain, seed)
 "#;
 
 const CHECKED_SCAN: &str = r#"
-xs = external(cartpow(reals, 5))
+xs = external(cartpow(reals, 12))
 seed = external(reals)
 step(state, x) = record(
     mean = state.mean + x,
@@ -532,9 +533,10 @@ fn emit_scan(name: &str, source: &str) -> String {
 
 #[test]
 fn terminal_scan_selectors_keep_one_history_row() {
-    for length in [1, 2, 3, 5] {
+    // Lengths past the CPU unroll bound keep the loop this test reads.
+    for length in [9, 10, 12] {
         let prefix =
-            TERMINAL_SCAN.replace("cartpow(reals, 5)", &format!("cartpow(reals, {length})"));
+            TERMINAL_SCAN.replace("cartpow(reals, 12)", &format!("cartpow(reals, {length})"));
         let one = emit_scan(
             &format!("scan-terminal-one-{length}"),
             &format!("{prefix}outputs = alias[{length}]\n"),
@@ -570,9 +572,9 @@ fn terminal_scan_selectors_keep_one_history_row() {
     let promoted = TERMINAL_SCAN.replace("inputs = (seed, xs, gain)", "inputs = alias");
     let promoted = emit_scan(
         "scan-terminal-promoted",
-        &format!("{promoted}outputs = alias[5]\n"),
+        &format!("{promoted}outputs = alias[12]\n"),
     );
-    assert!(promoted.contains("@logdensity(%arg0: tensor<5x2xf64>) -> tensor<2xf64>"));
+    assert!(promoted.contains("@logdensity(%arg0: tensor<12x2xf64>) -> tensor<2xf64>"));
     assert!(!promoted.contains("stablehlo.while"), "{promoted}");
 }
 
@@ -584,7 +586,7 @@ fn a_projected_scan_history_keeps_other_fields_in_the_recurrence() {
     ] {
         let ir = emit_scan(name, &format!("{RECORD_SCAN}outputs = {projection}\n"));
         assert!(ir.contains(
-            "@logdensity(%arg0: tensor<5xf64>, %arg1: tensor<f64>, %arg2: tensor<f64>) -> tensor<5xf64>"
+            "@logdensity(%arg0: tensor<12xf64>, %arg1: tensor<f64>, %arg2: tensor<f64>) -> tensor<12xf64>"
         ));
         assert_eq!(ir.matches("stablehlo.while").count(), 1);
         assert_eq!(
@@ -602,28 +604,28 @@ fn mixed_scan_output_requests_keep_a_shared_complete_history() {
             "scan-field-first",
             RECORD_SCAN,
             "(alias.mean[2], alias)",
-            "(tensor<f64>, tensor<5xf64>, tensor<5xf64>)",
+            "(tensor<f64>, tensor<12xf64>, tensor<12xf64>)",
             2,
         ),
         (
             "scan-record-first",
             RECORD_SCAN,
             "(alias, alias.mean[2])",
-            "(tensor<5xf64>, tensor<5xf64>, tensor<f64>)",
+            "(tensor<12xf64>, tensor<12xf64>, tensor<f64>)",
             2,
         ),
         (
             "scan-terminal-first",
             TERMINAL_SCAN,
-            "(alias[5], alias)",
-            "(tensor<2xf64>, tensor<5x2xf64>)",
+            "(alias[12], alias)",
+            "(tensor<2xf64>, tensor<12x2xf64>)",
             1,
         ),
         (
             "scan-tensor-first",
             TERMINAL_SCAN,
             "(alias, get0(alias, 4))",
-            "(tensor<5x2xf64>, tensor<2xf64>)",
+            "(tensor<12x2xf64>, tensor<2xf64>)",
             1,
         ),
     ] {
@@ -640,7 +642,7 @@ fn mixed_scan_output_requests_keep_a_shared_complete_history() {
                 .lines()
                 .find(|line| line.contains("stablehlo.while"))
                 .unwrap();
-            assert!(scan.contains("tensor<5x2xf64>"), "{scan}");
+            assert!(scan.contains("tensor<12x2xf64>"), "{scan}");
         }
     }
 }
@@ -656,7 +658,7 @@ fn a_promoted_scan_index_keeps_the_history_and_runtime_status() {
         &format!("{prefix}outputs = get0(alias, index)\n"),
     );
     assert!(ir.contains(
-        "@logdensity(%arg0: tensor<2xf64>, %arg1: tensor<5xf64>, %arg2: tensor<f64>, %arg3: tensor<i64>) -> (tensor<2xf64>, tensor<i64>)"
+        "@logdensity(%arg0: tensor<2xf64>, %arg1: tensor<12xf64>, %arg2: tensor<f64>, %arg3: tensor<i64>) -> (tensor<2xf64>, tensor<i64>)"
     ));
     assert_eq!(ir.matches("stablehlo.while").count(), 1);
     assert_eq!(
@@ -671,7 +673,47 @@ fn a_promoted_scan_index_keeps_the_history_and_runtime_status() {
 fn a_scan_checks_unreturned_fields_on_every_step() {
     let ir = emit_scan("scan-checked-field", CHECKED_SCAN);
     assert!(ir.contains("flatppl.runtime_status"), "{ir}");
-    assert!(ir.contains("-> (tensor<5xf64>, tensor<i64>)"), "{ir}");
+    assert!(ir.contains("-> (tensor<12xf64>, tensor<i64>)"), "{ir}");
     let body = ir.split_once("} do {").expect("scan body").1;
     assert!(body.contains("dense<9>"), "{body}");
+}
+
+#[test]
+fn metadata_reports_declared_axes_and_trailing_runtime_status() {
+    let input = write_model(
+        "metadata",
+        r#"n = external(posintegers)
+p = external(posintegers)
+x = external(cartpow(reals, [n, p]))
+v = external(cartpow(reals, 3))
+i = external(integers)
+inputs = (p, x, n, v, i)
+outputs = (x, v[i])
+"#,
+    );
+    let path = input.with_extension("json");
+    let out = Command::new(env!("CARGO_BIN_EXE_flatppl"))
+        .arg("stablehlo")
+        .arg(&input)
+        .args(["--restrict-enzyme-compatible=false", "--metadata"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let abi: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(abi["entry"], "logdensity");
+    assert_eq!(
+        abi["inputs"][1]["extent_inputs"],
+        serde_json::json!(["n", "p"])
+    );
+    assert_eq!(abi["inputs"][1]["shape"], serde_json::json!([null, null]));
+    assert_eq!(abi["outputs"][0]["name"], "x");
+    assert_eq!(
+        abi["runtime_status"],
+        serde_json::json!({"index":2, "codes":[1], "shape":[], "dtype":"i32"})
+    );
 }

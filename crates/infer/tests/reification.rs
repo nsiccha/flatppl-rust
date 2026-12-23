@@ -148,6 +148,24 @@ model = functionof(broadcast(Poisson, expected))
 }
 
 #[test]
+fn explicit_boundaries_reject_fixed_inputs() {
+    for src in [
+        "m=0.25\nK=functionof(superpose(Dirac(m),Uniform(interval(0.0,4.0))),m)\ns=densityof(K(0.75),0.75)",
+        "m=2\nK=functionof(Dirac(m),x=m)\ns=densityof(K(3),2)",
+        "m=external(anything)\nK=functionof(2.0,x=m)",
+        "K=functionof(2.0,x=m)\nm=2.0",
+        "a=0.125\nm=a+a\ny ~ Normal(m,1.0)\nK=kernelof(y,x=m)",
+    ] {
+        let (_, diags) = infer_diags(src);
+        assert!(
+            diags.iter().any(|d| d.severity == Severity::Error
+                && d.message.contains("boundary input `m` has fixed phase")),
+            "{src}: {diags:?}"
+        );
+    }
+}
+
+#[test]
 fn explicit_boundaries_cover_parameters_after_descendant_substitution() {
     for source in [
         "p = elementof(reals)\nf(x) = x + p",
@@ -443,7 +461,7 @@ fn a_repeated_boundary_input_is_anchored_at_the_reification() {
 /// once however many times it repeats.
 #[test]
 fn distinct_boundary_input_names_are_silent() {
-    let src = "c = 1.0\nd = 2.0\nh = functionof(add(c, d), p = c, q = d)";
+    let src = "c = elementof(reals)\nd = elementof(reals)\nh = functionof(add(c, d), p = c, q = d)";
     let (_, diags) = infer_diags(src);
     assert!(
         diags.iter().all(|d| d.severity != Severity::Error),

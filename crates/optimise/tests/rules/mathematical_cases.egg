@@ -128,7 +128,7 @@
 
 (let $diagonal (U "diagmat" $v))
 (let $transposed-diagonal (U "transpose" $diagonal))
-(let $extracted-diagonal (U "diag" $diagonal))
+(let $extracted-diagonal (B "diag" $diagonal (Integer 0)))
 (let $diagonal-sum (U "sum" $extracted-diagonal))
 (real-matrix $diagonal 6 6)
 (real-matrix $transposed-diagonal 6 6)

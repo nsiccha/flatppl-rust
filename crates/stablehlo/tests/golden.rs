@@ -5320,14 +5320,15 @@ fn builtin_sample_refuses_unregistered_ctor() {
 fn builtin_sample_refuses_registered_ctor_without_sample_builder() {
     let mut m = Module::new();
     let rng = real(&mut m, 0.0); // stand-in rng-state arg (never lowered)
-    let ctor = const_node(&mut m, "Wishart");
+    let ctor = const_node(&mut m, "ContinuedPoisson");
     let kernel_input = record_node(&mut m, &[]);
     let node = call(&mut m, "builtin_sample", &[rng, ctor, kernel_input]);
 
     let mut e = unrestricted_emitter(&m, Dtype::F32);
     let err = e.lower_node(node).unwrap_err();
     assert!(
-        err.msg.contains("no @sample lowering for 'Wishart'"),
+        err.msg
+            .contains("no @sample lowering for 'ContinuedPoisson'"),
         "unexpected message: {}",
         err.msg
     );
@@ -6757,17 +6758,14 @@ lp = logdensityof(lawof(record(x = x)), record(x = x_obs))
 inputs = (scale, nu, x_obs)
 outputs = (lp)
 ";
-    let d = determinize_src(src);
-    let err = flatppl_stablehlo::emit(
-        &d,
-        flatppl_stablehlo::Mode::LogDensity,
-        &unrestricted_options(),
-    )
-    .unwrap_err();
+    let mut m = flatppl_syntax::parse(src).unwrap();
+    let errors = flatppl_infer::infer(&mut m);
     assert!(
-        err.msg.contains("InverseWishart X must be an 2x2 matrix"),
-        "unexpected message: {}",
-        err.msg
+        errors
+            .iter()
+            .any(|d| d.message.contains("array of real [3, 3]")
+                && d.message.contains("array of real [2, 2]")),
+        "{errors:?}"
     );
 }
 
@@ -8224,63 +8222,6 @@ outputs = (draws)
         err.node.is_some(),
         "expected the refusal localized to the 'p' node, got node: None"
     );
-}
-
-// ---- Task 16: refuse-7 finalized -------------------------------------------
-//
-// The five distributions with NO `@sample` builder: three
-// registered-but-`sample: None` (VonMises, Wishart, InverseWishart)
-// plus two never registered at all (PoissonProcess/
-// BinnedPoissonProcess — point-process measures with no `@logdensity`
-// builder either; spec §06). `VonMises` already has a locking test
-// (`builtin_sample_refuses_registered_ctor_without_sample_builder`, Task 7)
-// for the SHARED `dist.sample.ok_or_else` code path — not duplicated here.
-// The four tests below each lock one of the remaining four distributions to
-// its own specific ctor name, so a future accidental sampler registration for
-// any ONE of them (not just the shared code path) is caught.
-
-/// `Wishart` is registered (`@logdensity`, Task 13) but has no `@sample`
-/// builder (`sample: None`).
-#[test]
-fn builtin_sample_refuses_wishart_without_sample_builder() {
-    let mut m = Module::new();
-    let rng = real(&mut m, 0.0);
-    let ctor = const_node(&mut m, "Wishart");
-    let nu = real(&mut m, 5.0);
-    let scale = real(&mut m, 1.0); // stand-in; lookup fails before params are read
-    let kernel_input = record_node(&mut m, &[("nu", nu), ("scale", scale)]);
-    let node = call(&mut m, "builtin_sample", &[rng, ctor, kernel_input]);
-
-    let mut e = unrestricted_emitter(&m, Dtype::F32);
-    let err = e.lower_node(node).unwrap_err();
-    assert!(
-        err.msg.contains("no @sample lowering for 'Wishart'"),
-        "unexpected message: {}",
-        err.msg
-    );
-    assert_eq!(err.node, Some(node));
-}
-
-/// `InverseWishart` is registered (`@logdensity`, Task 13) but has no
-/// `@sample` builder (`sample: None`).
-#[test]
-fn builtin_sample_refuses_inverse_wishart_without_sample_builder() {
-    let mut m = Module::new();
-    let rng = real(&mut m, 0.0);
-    let ctor = const_node(&mut m, "InverseWishart");
-    let nu = real(&mut m, 5.0);
-    let psi = real(&mut m, 1.0);
-    let kernel_input = record_node(&mut m, &[("nu", nu), ("psi", psi)]);
-    let node = call(&mut m, "builtin_sample", &[rng, ctor, kernel_input]);
-
-    let mut e = unrestricted_emitter(&m, Dtype::F32);
-    let err = e.lower_node(node).unwrap_err();
-    assert!(
-        err.msg.contains("no @sample lowering for 'InverseWishart'"),
-        "unexpected message: {}",
-        err.msg
-    );
-    assert_eq!(err.node, Some(node));
 }
 
 // ---- rng-threaded rand: chained @sample regression golden ------------------

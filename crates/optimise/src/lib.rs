@@ -7,7 +7,7 @@ mod concat;
 mod conjugacy;
 mod demand;
 mod engine;
-mod fixed_poisson;
+mod fixed_counts;
 mod gaussian;
 mod lowered;
 mod matrix_projection;
@@ -24,7 +24,7 @@ pub use demand::{ScanOutputDemand, scan_output_demand, scan_output_demand_with_r
 use flatppl_core::{Module, Symbol};
 pub use matrix_projection::{
     MatrixProjection, MatrixProjectionFact, plan_matrix_projection,
-    plan_matrix_projection_with_rules,
+    plan_matrix_projection_with_rules, plan_selected_product,
 };
 pub use ordered_scan::{
     ordered_scan_width, ordered_scan_width_with_rules, plan_ordered_scan_index,
@@ -115,10 +115,32 @@ pub fn optimise_lowered(
     roots: Option<&[Symbol]>,
     rules: &RulePolicy,
 ) -> Option<Module> {
-    if rules.disables_stage(Stage::Lowered) || !lowered::trigger(module, rules) {
+    optimise_lowered_with_statistics(module, roots, rules, true)
+}
+
+/// Apply the lowered rules with the caller's likelihood-reduction setting.
+pub fn optimise_lowered_with_statistics(
+    module: &Module,
+    roots: Option<&[Symbol]>,
+    rules: &RulePolicy,
+    sufficient_statistics: bool,
+) -> Option<Module> {
+    if rules.disables_stage(Stage::Lowered)
+        || !lowered::trigger(module, rules, sufficient_statistics)
+    {
         return None;
     }
-    lowered_query(module, roots, rules)
+    lowered_query(module, roots, rules, sufficient_statistics)
+}
+
+/// Compact fixed counts before differentiation. Preserve links for their
+/// native pullbacks, and leave the other lowered rules until after AD.
+pub fn optimise_fixed_counts(module: &Module) -> Option<Module> {
+    if !lowered::has_counts(module) {
+        return None;
+    }
+    let rules = RulePolicy::new(&[], &["links"]).expect("known lowered ruleset");
+    lowered_query(module, None, &rules, true)
 }
 
 /// The lowered stage without its trigger, for measuring the run itself.
@@ -128,7 +150,7 @@ pub fn optimise_lowered_forced(
     roots: Option<&[Symbol]>,
     rules: &RulePolicy,
 ) -> Option<Module> {
-    lowered_query(module, roots, rules)
+    lowered_query(module, roots, rules, true)
 }
 
 /// Project a determinized module as the lowered stage does and rebuild every
@@ -141,14 +163,19 @@ pub fn lowered_roundtrip(module: &Module, roots: Option<&[Symbol]>) -> Option<(M
 
 // A lowered module is already reduced to the requested roots, so the demand
 // prune of the source stage does not run.
-fn lowered_query(module: &Module, roots: Option<&[Symbol]>, rules: &RulePolicy) -> Option<Module> {
+fn lowered_query(
+    module: &Module,
+    roots: Option<&[Symbol]>,
+    rules: &RulePolicy,
+    sufficient_statistics: bool,
+) -> Option<Module> {
     project::optimise(
         module,
         roots,
         Profile::Portable,
         Stage::Lowered,
         &flatppl_infer::ModuleBundle::new(),
-        false,
+        sufficient_statistics,
         rules,
     )
 }

@@ -45,13 +45,13 @@ fn arbitrary_knot_splines_keep_shapes_defaults_and_runtime_domains()
         values = external(cartpow(reals, 8))
         inputs = (x, knots, values)
         outputs = record(
-            linear = sp.interp_linear(x, knots, values),
+            linear = sp.interp_linear(x, knots, values, "constant"),
             cubic = sp.interp_cubic(x, knots, values, "linear"),
             pchip = sp.interp_pchip(values = values, knots = knots, x = x, extrapolation = "error"),
             basis = sp.bspline_basis(x, knots, 2),
-            derivative = sp.bspline_derivative(x, knots, 2),
+            derivative = sp.bspline_derivative(x, knots, 2, 1),
             integral = sp.bspline_integral(0.0, x, knots, 2),
-            penalty = sp.bspline_penalty(knots, 2))
+            penalty = sp.bspline_penalty(knots, 2, 2))
         "#,
         None,
         None,
@@ -83,7 +83,7 @@ fn spline_broadcast_callbacks_and_zero_degree_keep_cell_dimensions()
         knots = external(cartpow(reals, 4))
         values = external(cartpow(reals, 4))
         z = elementof(reals)
-        f = functionof(sp.interp_cubic(z, knots, values), z=z)
+        f = functionof(sp.interp_cubic(z, knots, values, "constant"), z=z)
         inputs = (xs, knots, values)
         outputs = record(interp = broadcast(f, xs), basis = broadcast(sp.bspline_basis, xs, [knots], 0),
             derivative = sp.bspline_derivative(xs[1], knots, 0, 4))

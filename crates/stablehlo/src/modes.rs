@@ -69,6 +69,8 @@
 //! Enzyme-JAX before any gradient runs, while a multi-result `func.func`
 //! imports, executes and differentiates.
 
+pub(crate) mod signature;
+
 use std::collections::{HashMap, HashSet};
 
 use flatppl_core::{
@@ -278,6 +280,7 @@ pub(crate) fn emit_logdensity_abi(
     abi: &Abi,
     opts: &EmitOptions,
     rules: &RulePolicy,
+    signature: Option<(&mut signature::QuerySignature, &Module)>,
 ) -> Result<String, EmitError> {
     check_query_inputs(m, &abi.outputs, &abi.inputs.iter().copied().collect(), &[])?;
 
@@ -324,7 +327,17 @@ pub(crate) fn emit_logdensity_abi(
     // odesolve sensitivity control lowers the outputs twice (`ode.rs`).
     let rets_vals = e.lower_outputs_with_ode_sensitivities(outputs, lower_outputs)?;
     let rets: Vec<&Value> = rets_vals.iter().collect();
-    Ok(e.finish("logdensity", &args, &rets))
+    let entry = "logdensity";
+    if let Some((signature, declared)) = signature {
+        let source = read_abi(declared)?.expect("declared query ABI");
+        signature.entry = entry;
+        signature.describe(declared, &source, opts.dtype, &args, &rets_vals)?;
+        signature.runtime_status = e
+            .runtime_status()
+            .map(|status| status.ty.element_type(opts.dtype, status.elem));
+        signature.runtime_codes = e.runtime_codes();
+    }
+    Ok(e.finish(entry, &args, &rets))
 }
 
 /// The arity-integrity gate: the emitted argument list must account for every
@@ -381,6 +394,33 @@ pub(crate) fn emit_sample_abi(
             "`outputs` ABI binding is missing or empty; a sample query needs at least one \
              output (the sampled value)",
         ));
+    }
+
+    // Outputs that read no draw consume no randomness. Keep the threaded-key
+    // signature and return the state unchanged.
+    if find_rng_source(m, &abi.outputs).is_none()
+        && !abi.outputs.iter().any(|&node| reaches_sample(m, node))
+    {
+        check_query_inputs(m, &abi.outputs, &abi.inputs.iter().copied().collect(), &[])?;
+        let mut e = Emitter::for_query_with_rules(m, opts, rules);
+        let key = Value {
+            ssa: "%key".to_string(),
+            ty: MlirTy::Key,
+            elem: ElemKind::Real,
+        };
+        let mut args = vec![(key.ssa.clone(), MlirTy::Key, ElemKind::Real)];
+        let mut next_arg = 0usize;
+        for &sym in &abi.inputs {
+            bind_input(m, &mut e, sym, opts, &mut args, &mut next_arg)?;
+        }
+        check_arity(abi, args.len() - 1)?;
+        let mut rets_vals = Vec::with_capacity(abi.outputs.len() + 1);
+        for &node in &abi.outputs {
+            lower_sample_output(m, &mut e, node, &mut rets_vals)?;
+        }
+        rets_vals.push(key);
+        let rets: Vec<&Value> = rets_vals.iter().collect();
+        return Ok(e.finish("sample", &args, &rets));
     }
 
     // The rng source seeding the whole threaded chain, searched across ALL

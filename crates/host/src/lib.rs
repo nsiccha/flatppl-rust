@@ -7,6 +7,7 @@
 //! [`LoadedModule::compile`] lowers explicit FlatPPL `inputs` and `outputs` to
 //! StableHLO plus a tensor ABI. The host chooses execution and differentiation.
 
+pub use flatppl_determinizer::InspectionTerm;
 mod analysis;
 mod compiler;
 mod constants;

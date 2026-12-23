@@ -159,23 +159,18 @@ pub struct Arity {
 }
 
 impl Arity {
-    /// Derive the arity of a declared parameter list. Required parameters count
-    /// toward `min`; a trailing `Optional` raises `max` without raising `min`;
-    /// a trailing `Variadic` removes the upper bound.
     fn of(params: &[ParamSig]) -> Arity {
-        let mut min = 0;
-        let mut max = Some(0);
-        for p in params {
-            match p {
-                ParamSig::Variadic(_) => max = None,
-                ParamSig::Optional(_) => max = max.map(|m| m + 1),
-                _ => {
-                    min += 1;
-                    max = max.map(|m| m + 1);
-                }
-            }
+        let n = params.len();
+        match params.last() {
+            Some(ParamSig::Variadic(_)) => Arity {
+                min: n - 1,
+                max: None,
+            },
+            _ => Arity {
+                min: n,
+                max: Some(n),
+            },
         }
-        Arity { min, max }
     }
 
     /// True when `got` arguments satisfy this arity.
@@ -391,8 +386,7 @@ pub(crate) enum MassTag {
 // SHAPE class (scalar, vector, matrix) by `sig_param_shapes` for the argument
 // shape check. The `ScalarTag` payloads stay documentation: §03 admits the
 // canonical inclusions "where specified by the language", and §07's Domains
-// column does not say per row which it admits. `Optional` and `Variadic` are
-// trailing markers (guarded by `trailing_markers_only`).
+// column does not say per row which it admits.
 #[derive(Debug, Clone, Deserialize)]
 #[allow(dead_code)]
 pub(crate) enum ParamSig {
@@ -405,8 +399,6 @@ pub(crate) enum ParamSig {
     Matrix,
     Callable,
     Any,
-    /// May be omitted; the spec states the default (`diag(A)` → `k = 0`).
-    Optional(Box<ParamSig>),
     /// Zero or more further arguments of this kind.
     Variadic(Box<ParamSig>),
 }
@@ -524,7 +516,7 @@ pub(crate) enum DimExpr {
     WrittenSize(usize),
     /// Full knot count minus the fixed degree and one.
     SplineCount { knots: usize, degree: usize },
-    /// Number of entries on a matrix diagonal, including offset zero by default.
+    /// Number of entries on a matrix diagonal, at the given offset.
     DiagonalLength { matrix: usize, offset: usize },
 }
 
@@ -630,7 +622,7 @@ pub(crate) fn sig_param_shapes(sig: &Sig, count: usize) -> Vec<Option<ParamShape
             ParamSig::Array(_) => Some(ParamShape::Array),
             ParamSig::Matrix => Some(ParamShape::Matrix),
             ParamSig::VectorOrMatrix => Some(ParamShape::VectorOrMatrix),
-            ParamSig::Optional(inner) | ParamSig::Variadic(inner) => of(inner),
+            ParamSig::Variadic(inner) => of(inner),
             ParamSig::Callable | ParamSig::Any => None,
         }
     }
@@ -679,7 +671,7 @@ pub(crate) fn sig_param_integral(sig: &Sig, count: usize) -> Vec<Option<ScalarTa
     fn of(p: &ParamSig) -> Option<ScalarTag> {
         match p {
             ParamSig::Scalar(tag @ (ScalarTag::Integer | ScalarTag::Boolean)) => Some(*tag),
-            ParamSig::Optional(inner) | ParamSig::Variadic(inner) => of(inner),
+            ParamSig::Variadic(inner) => of(inner),
             _ => None,
         }
     }
@@ -720,7 +712,7 @@ pub(crate) fn sig_param_excludes_complex(sig: &Sig, index: usize) -> bool {
             ParamSig::Scalar(ScalarTag::Real)
             | ParamSig::Vector(ScalarTag::Real)
             | ParamSig::Array(ScalarTag::Real) => true,
-            ParamSig::Optional(inner) | ParamSig::Variadic(inner) => real(inner),
+            ParamSig::Variadic(inner) => real(inner),
             _ => false,
         }
     }
@@ -1706,19 +1698,27 @@ mod tests {
                     "erf",
                     "erfc",
                     "erfcx",
+                    "erfcx_grad_x",
                     "bessel_j",
+                    "bessel_j_grad_v",
                     "bessel_y",
+                    "bessel_y_grad_v",
                     "bessel_i",
+                    "bessel_i_grad_v",
                     "bessel_k",
+                    "bessel_k_grad_v",
                     "digamma",
                     "polygamma",
                     "gammainc",
                     "gammaincc",
                     "log_gammainc",
                     "log_gammaincc",
+                    "gammainc_grad_a",
                     "betaincc",
                     "log_betainc",
                     "log_betaincc",
+                    "betainc_grad_a",
+                    "betainc_grad_b",
                     "beta",
                     "logbeta",
                     "bessel_i_scaled",
@@ -1728,6 +1728,7 @@ mod tests {
                     "log_ndtr",
                     "betainc",
                     "airy",
+                    "airy_grad_x",
                 ],
             ),
             (
@@ -1932,23 +1933,9 @@ mod tests {
         );
     }
 
-    /// `Optional` and `Variadic` are trailing markers: a required parameter
-    /// after one of them would make `Arity::of`'s `min` wrong.
     #[test]
     fn arity_markers_are_trailing_only() {
         fn check(what: &str, params: &[ParamSig]) {
-            let mut seen_marker = false;
-            for p in params {
-                match p {
-                    ParamSig::Optional(_) => seen_marker = true,
-                    ParamSig::Variadic(_) => seen_marker = true,
-                    _ => assert!(
-                        !seen_marker,
-                        "{what}: required parameter after an Optional/Variadic marker"
-                    ),
-                }
-            }
-            // A `Variadic` subsumes anything after it.
             let variadic_at = params
                 .iter()
                 .position(|p| matches!(p, ParamSig::Variadic(_)));
@@ -2002,9 +1989,6 @@ mod tests {
         assert_eq!(cat.base_names().collect::<Vec<_>>(), ["f", "g", "f"]);
     }
 
-    /// The §07/§08 argument counts the arity rule enforces, including the two
-    /// shapes a plain `params.len()` would get wrong: `diag`'s optional `k` and
-    /// `builtin_sample`'s variadic sample shape.
     #[test]
     fn base_arity_reads_the_declared_parameter_list() {
         let cat = builtin();
@@ -2018,14 +2002,7 @@ mod tests {
         assert_eq!(cat.base_arity("add"), fixed(2));
         assert_eq!(cat.base_arity("ifelse"), fixed(3));
         assert_eq!(cat.base_arity("bijection"), fixed(3));
-        // §07: "when called as `diag(A)`, `k` defaults to `0`".
-        assert_eq!(
-            cat.base_arity("diag"),
-            Some(Arity {
-                min: 1,
-                max: Some(2)
-            })
-        );
+        assert_eq!(cat.base_arity("diag"), fixed(2));
         // §07: `builtin_sample | rngstate, kernel, kernel_input, n, m, ...`.
         assert_eq!(
             cat.base_arity("builtin_sample"),

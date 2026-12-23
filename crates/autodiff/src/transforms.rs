@@ -46,6 +46,21 @@ pub(super) fn args(
         (BuiltinId::BuiltinFromnormal, BuiltinId::Dist(DistId::Normal)) => {
             ("Normal from normal", normal)
         }
+        (BuiltinId::BuiltinFromnormal, BuiltinId::Dist(DistId::Gamma)) => {
+            ("Gamma from normal", &["shape", "rate"])
+        }
+        (BuiltinId::BuiltinFromnormal, BuiltinId::Dist(DistId::Beta)) => {
+            ("Beta from normal", &["alpha", "beta"])
+        }
+        (BuiltinId::BuiltinFromnormal, BuiltinId::Dist(DistId::Cauchy)) => {
+            ("Cauchy from normal", cauchy)
+        }
+        (BuiltinId::BuiltinFromnormal, BuiltinId::Dist(DistId::Logistic)) => {
+            ("Logistic from normal", &["mu", "s"])
+        }
+        (BuiltinId::BuiltinFromuniform, BuiltinId::Dist(DistId::Beta)) => {
+            ("Beta quantile", &["alpha", "beta"])
+        }
         (BuiltinId::BuiltinFromuniform, BuiltinId::Dist(DistId::Cauchy)) => {
             ("Cauchy quantile", cauchy)
         }

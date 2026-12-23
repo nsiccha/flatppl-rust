@@ -9,13 +9,19 @@
                 Binding(name: "erfc", sig: Function(params: [Scalar(Real)], names: ["x"], result: Scalar(Real), result_set: Interval(0.0, 2.0))),
                 // erfcx(x) = exp(x²)·erfc(x) → real > 0
                 Binding(name: "erfcx", sig: Function(params: [Scalar(Real)], names: ["x"], result: Scalar(Real), result_set: PosReals)),
+                // erfcx_grad_x(x): d erfcx(x)/dx
+                Binding(name: "erfcx_grad_x", sig: Function(params: [Scalar(Real)], names: ["x"], result: Scalar(Real))),
                 // Noninteger order at negative z uses the principal complex branch.
                 Binding(name: "bessel_j", sig: Function(params: [Scalar(Real), Scalar(Real)], names: ["v", "z"], result: Scalar(Complex))),
+                Binding(name: "bessel_j_grad_v", sig: Function(params: [Scalar(Real), Scalar(Real)], names: ["v", "z"], result: Scalar(Complex))),
                 // bessel_y(v, z): real order, positive real argument → real
                 Binding(name: "bessel_y", sig: Function(params: [Scalar(Real), Scalar(Real)], names: ["v", "z"], result: Scalar(Real))),
+                Binding(name: "bessel_y_grad_v", sig: Function(params: [Scalar(Real), Scalar(Real)], names: ["v", "z"], result: Scalar(Real))),
                 Binding(name: "bessel_i", sig: Function(params: [Scalar(Real), Scalar(Real)], names: ["v", "z"], result: Scalar(Complex))),
+                Binding(name: "bessel_i_grad_v", sig: Function(params: [Scalar(Real), Scalar(Real)], names: ["v", "z"], result: Scalar(Complex))),
                 // bessel_k(v, z): real order, positive real argument → real
                 Binding(name: "bessel_k", sig: Function(params: [Scalar(Real), Scalar(Real)], names: ["v", "z"], result: Scalar(Real))),
+                Binding(name: "bessel_k_grad_v", sig: Function(params: [Scalar(Real), Scalar(Real)], names: ["v", "z"], result: Scalar(Real))),
                 // digamma(x) → real
                 Binding(name: "digamma",  sig: Function(params: [Scalar(Real)], names: ["x"], result: Scalar(Real))),
                 // polygamma(n, x): non-negative integer order, real argument → real
@@ -27,9 +33,14 @@
                 Binding(name: "gammaincc", sig: Function(params: [Scalar(Real), Scalar(Real)], names: ["a", "x"], result: Scalar(Real))),
                 Binding(name: "log_gammainc", sig: Function(params: [Scalar(Real), Scalar(Real)], names: ["a", "x"], result: Scalar(Real))),
                 Binding(name: "log_gammaincc", sig: Function(params: [Scalar(Real), Scalar(Real)], names: ["a", "x"], result: Scalar(Real))),
+                // gammainc_grad_a(a, x): dP(a, x)/da on the gammainc domain
+                Binding(name: "gammainc_grad_a", sig: Function(params: [Scalar(Real), Scalar(Real)], names: ["a", "x"], result: Scalar(Real))),
                 Binding(name: "betaincc", sig: Function(params: [Scalar(Real), Scalar(Real), Scalar(Real)], names: ["a", "b", "x"], result: Scalar(Real))),
                 Binding(name: "log_betainc", sig: Function(params: [Scalar(Real), Scalar(Real), Scalar(Real)], names: ["a", "b", "x"], result: Scalar(Real))),
                 Binding(name: "log_betaincc", sig: Function(params: [Scalar(Real), Scalar(Real), Scalar(Real)], names: ["a", "b", "x"], result: Scalar(Real))),
+                // betainc_grad_a(a, b, x), betainc_grad_b(a, b, x): dI_x(a, b)/da and /db
+                Binding(name: "betainc_grad_a", sig: Function(params: [Scalar(Real), Scalar(Real), Scalar(Real)], names: ["a", "b", "x"], result: Scalar(Real))),
+                Binding(name: "betainc_grad_b", sig: Function(params: [Scalar(Real), Scalar(Real), Scalar(Real)], names: ["a", "b", "x"], result: Scalar(Real))),
                 Binding(name: "beta", sig: Function(params: [Scalar(Real), Scalar(Real)], names: ["a", "b"], result: Scalar(Real))),
                 Binding(name: "logbeta", sig: Function(params: [Scalar(Real), Scalar(Real)], names: ["a", "b"], result: Scalar(Real))),
                 Binding(name: "bessel_i_scaled", sig: Function(params: [Scalar(Real), Scalar(Real)], names: ["v", "z"], result: Scalar(Complex))),
@@ -39,5 +50,6 @@
                 Binding(name: "log_ndtr", sig: Function(params: [Scalar(Real)], names: ["x"], result: Scalar(Real))),
                 // airy(x) → real
                 Binding(name: "airy", sig: Function(params: [Scalar(Real)], names: ["x"], result: Scalar(Real))),
+                Binding(name: "airy_grad_x", sig: Function(params: [Scalar(Real)], names: ["x"], result: Scalar(Real))),
             ]
 )

@@ -334,6 +334,8 @@ pub(crate) fn lower_builtin(
         "stepwise" => crate::approx::lower_stepwise(e, id, args),
         // §07 array and index operations (`crate::arrays`).
         "onehot" => crate::arrays::lower_onehot(e, id, args),
+        "scatter" => crate::arrays::lower_scatter(e, id, args, 1),
+        "scatter0" => crate::arrays::lower_scatter(e, id, args, 0),
         "reverse" => crate::arrays::lower_reverse(e, id, args),
         "tile" => crate::arrays::lower_tile(e, id, args),
         "splitblocks" => crate::arrays::lower_splitblocks(e, id, args),
@@ -899,7 +901,6 @@ fn lower_cross(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, Em
 /// Extract a fixed offset diagonal from the trailing matrix axes.
 fn lower_diag(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, EmitError> {
     let (a, k) = match args {
-        [a] => (*a, 0),
         [a, k] => {
             let offset = match e.node(*k) {
                 Node::Lit(Scalar::Int(k)) => *k,
@@ -919,10 +920,7 @@ fn lower_diag(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, Emi
             (*a, offset)
         }
         _ => {
-            return Err(EmitError::at(
-                id,
-                "`diag` expects a matrix and an optional offset",
-            ));
+            return Err(EmitError::at(id, "`diag` expects a matrix and an offset"));
         }
     };
     let a = e.lower_node(a)?;
@@ -1056,7 +1054,7 @@ pub(crate) fn row_gram(e: &mut Emitter, matrix: &Value) -> Value {
     e.matmat(matrix, &adjoint)
 }
 
-fn adjoint_matrix(e: &mut Emitter, matrix: &Value) -> Value {
+pub(crate) fn adjoint_matrix(e: &mut Emitter, matrix: &Value) -> Value {
     let axes = e.axes_of(matrix);
     let mut permutation: Vec<_> = (0..axes.batch as u64 + 2).collect();
     permutation.swap(axes.batch, axes.batch + 1);
@@ -1109,6 +1107,8 @@ enum Stack {
 
 fn lower_array(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, EmitError> {
     let [data, size, order] = args_exact(id, args)?;
+    let nested = matches!(e.type_of(data), Some(Type::Array { elem, shape })
+        if shape.len() == 1 && matches!(elem.as_ref(), Type::Array { .. }));
     let data = e.lower_node(data)?;
     let size = e.lower_node(size)?;
     let order = e.lower_node(order)?;
@@ -1130,26 +1130,37 @@ fn lower_array(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, Em
         ));
     }
     let count = size.iter().try_fold(1_u64, |n, &d| n.checked_mul(d as u64));
-    if !matches!(e.cell_ty(&data), MlirTy::Ranked(dims) if dims.as_slice() == [count] && count.is_some())
-    {
-        return Err(EmitError::at(
-            id,
-            "array data length must equal the product of its sizes",
-        ));
-    }
+    // Only the vector axis is reshaped. An element can itself be an array.
+    let input = e.cell_ty(&data);
+    let cell = match &input {
+        MlirTy::Ranked(dims)
+            if count.is_some() && dims.first() == Some(&count) && (dims.len() == 1 || nested) =>
+        {
+            &dims[1..]
+        }
+        _ => {
+            return Err(EmitError::at(
+                id,
+                "array data length must equal the product of its sizes",
+            ));
+        }
+    };
     let shape = order
         .iter()
         .map(|&axis| Some(size[axis as usize - 1] as u64))
+        .chain(cell.iter().copied())
         .collect();
     let reshaped = e.reshape_cell(&data, MlirTy::Ranked(shape));
-    // The written order permutes the cell; enclosing broadcast axes stay put.
     let batch = e.batch_rank(&data);
-    let mut permutation = (0..(batch + order.len()) as u64).collect::<Vec<_>>();
+    let mut permutation: Vec<u64> = (0..(batch + order.len() + cell.len()) as u64).collect();
     for (position, &axis) in order.iter().enumerate() {
         permutation[batch + axis as usize - 1] = (batch + position) as u64;
     }
-    let result = e.transpose(&reshaped, &permutation);
-    Ok(e.axes_view(&result, e.axes_of(&reshaped)))
+    if permutation.iter().copied().eq(0..permutation.len() as u64) {
+        return Ok(reshaped);
+    }
+    let permuted = e.transpose(&reshaped, &permutation);
+    Ok(e.axes_view(&permuted, e.axes_of(&reshaped)))
 }
 
 /// Lower §07 "Array and table operations"'s `rowstack(vs)` / `colstack(vs)`,
@@ -1929,7 +1940,7 @@ fn lower_convolution(
 fn lower_sum(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, EmitError> {
     if e.sufficient_statistics
         && let [arg] = args
-        && let Some(value) = e.reduce_fixed_likelihood(*arg)?
+        && let Some(value) = e.reduce_fixed_likelihood(id, *arg)?
     {
         return Ok(value);
     }
@@ -2596,11 +2607,9 @@ fn lower_binary_extremum(
 /// `x`", one `stablehlo.broadcast_in_dim` of `x`. An array `x` gives an array of
 /// arrays.
 ///
-/// The result shape is read off `id`'s OWN inferred type, not by lowering
-/// `size`: inference has already resolved the result shape, including sizes
-/// spelled as `lengthof(v)` by the determiniser. An
-/// unknown extent can also be recovered from a folded scalar or vector size.
-/// Runtime extents refuse — `broadcast_in_dim` needs a static result shape.
+/// The inferred result type or a folded size supplies the static shape.
+/// For `fill(scalar, sizeof(array))` the array itself supplies any runtime
+/// extents to `dynamic_broadcast_in_dim`.
 ///
 /// A fill value whose kind OUTRANKS the array's element kind is refused too:
 /// [`Emitter::convert`] is exact only going UP §03's `booleans ⊂ integers ⊂ reals`
@@ -2612,6 +2621,21 @@ fn lower_fill(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, Emi
     if let MlirTy::Ranked(dims) = &ty
         && dims.iter().any(Option::is_none)
     {
+        // A reduction pullback fills the primal's shape. Use that value
+        // directly as the source for dynamic extents, including empty axes.
+        if let Some(Node::Call(call)) = e.unbound_node(size)
+            && matches!(call.head, CallHead::Builtin(sym) if e.resolve(sym) == "sizeof")
+            && let [source] = *call.args
+            && matches!(e.type_of(source), Some(Type::Array { elem, .. }) if matches!(**elem, Type::Scalar(_)))
+            && matches!(e.type_of(x_id), Some(Type::Scalar(_)))
+        {
+            let target = e.lower_node(source)?;
+            let x = e.lower_node(x_id)?;
+            if elem_rank(x.elem) <= elem_rank(kind) && e.cell_ty(&x) == MlirTy::Scalar {
+                let x = e.convert(&x, kind);
+                return Ok(e.broadcast_in_dim_like(&x, &[], &target));
+            }
+        }
         let value = e.lower_node(size)?;
         if let Some(sizes) = e.constant_integer_vector(&value)
             && sizes.len() <= dims.len()
@@ -3174,6 +3198,9 @@ fn get_literal_value_at(
         return Err(index_out_of_range(id, shown, base, Some(len)));
     }
 
+    if let Some(row) = e.known_row(&v, idx) {
+        return Ok(e.with_typed_axes(id, row));
+    }
     let batch = e.batch_rank(&v);
     if batch == 0 && matches!(&v.ty, MlirTy::Ranked(dims) if dims.len() == 1) {
         let sliced = e.slice(&v, &[idx], &[idx + 1], &[1]);
@@ -3222,6 +3249,18 @@ fn get_gather_value(
     base: i64,
 ) -> Result<Value, EmitError> {
     let scalar = e.cell_ty(&idx) == MlirTy::Scalar;
+    // An unrolled scan step reads a constant index statically.
+    if scalar
+        && e.unrolling > 0
+        && e.batch_rank(&idx) == 0
+        && let Some(position) = e.constant_int(&idx)
+        && let Some(cell) = position
+            .checked_sub(base)
+            .and_then(|p| u64::try_from(p).ok())
+        && matches!(e.cell_ty(&operand), MlirTy::Ranked(dims) if dims.first().copied().flatten().is_some_and(|n| cell < n))
+    {
+        return get_literal_value_at(e, id, operand, cell, base);
+    }
     let vector = matches!(e.cell_ty(&idx), MlirTy::Ranked(dims) if dims.len() == 1);
     if idx.elem == ElemKind::Int
         && (scalar || vector)

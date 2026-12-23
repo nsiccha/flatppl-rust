@@ -198,31 +198,27 @@ fn discrete_vector_base_carries_no_volume_term_either_way() {
 }
 
 #[test]
-fn a_matrix_variate_refuses_rather_than_taking_the_scalar_derivation() {
-    // `domain_is_vector` tests `shape.len() == 1`, so a rank-2 variate (`Wishart`,
-    // `LKJ`) fell through to the SCALAR derivation: a bare `exp` emitted
-    // `log(<matrix>)` with one scalar volume term where the diagonal log-det sums
-    // over every cell, and the image gate emitted `in(<matrix>, posreals)` — §07 `in`
-    // requires "The type of `x` must match the element type of set `S`". `is_flatpdl`
-    // is phase/type-based and accepted both. §06 case 1 names no matrix-variate
-    // forward map, so refuse.
-    // `LKJ`'s support is lower-dimensional, and refuses for that first
-    // (`pushfwd_lower_dimensional_golden.rs`).
-    let base = "Wishart(nu = 5.0, scale = rowstack([[1.0, 0.0], [0.0, 1.0]]))";
-    let reason = refusal(&format!(
-        "d = pushfwd(fn(exp.(_)), {base})\nlp = logdensityof(d, [[1.0, 0.0], [0.0, 1.0]])"
-    ));
-    assert!(
-        reason.contains("variate is a matrix"),
-        "`{base}` must refuse on the matrix variate, got: {reason}"
-    );
+fn a_symmetric_matrix_cannot_use_the_full_array_jacobian() {
+    for law in ["Wishart", "InverseWishart"] {
+        let base = format!("{law}(nu = 5.0, scale = rowstack([[1.0, 0.0], [0.0, 1.0]]))");
+        let reason = refusal(&format!(
+            "d = pushfwd(fn(exp.(_)), {base})\nlp = logdensityof(d, eye(2))"
+        ));
+        assert!(
+            reason.contains("lower-dimensional support"),
+            "{base}: {reason}"
+        );
+        for map in ["fn(2.0 * _)", "fn(2.0 .* _)"] {
+            let out = lp(&format!(
+                "d = pushfwd({map}, {base})\nlp = logdensityof(d, 2.0 .* eye(2))"
+            ));
+            assert_eq!(pir_head(&call_arg(&out, "%bind", 1)), "sub", "{out}");
+        }
+    }
 }
 
 #[test]
-fn the_matrix_refusal_leaves_the_scalar_and_vector_ranks_alone() {
-    // The regression half: the guard keys on rank 2, so rank 0 and rank 1 must still
-    // lower. Without this the refusal could be unconditional and the test above would
-    // still pass.
+fn elementwise_maps_over_scalars_and_vectors_still_lower() {
     for (map, base, point) in [
         ("exp", "Normal(mu = 0.0, sigma = 1.0)", "0.5"),
         (

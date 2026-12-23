@@ -3,11 +3,42 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use flatppl_core::{BuiltinId, Module, NodeId, ScalarType, Type, graph};
+use flatppl_core::{BindingId, BuiltinId, Module, Node, NodeId, ScalarType, Type, graph};
 use flatppl_data::Constant;
 use serde_json::Value;
 
 pub(super) type Fixed = BTreeMap<String, BTreeMap<usize, Value>>;
+
+/// A Bayesian update inherits its prior's coordinates. Inspect the prior and
+/// its local dependencies, including reification boundaries. Imported priors
+/// retain the full fixed-data path.
+pub(super) fn domain_uses_files(model: &Module, target: BindingId) -> bool {
+    let mut support = model.clone();
+    let root = graph::resolve_ref(model, model.binding(target).rhs).0;
+    if let Some(prior) =
+        graph::expect_call(model, root, BuiltinId::Bayesupdate).and_then(|call| call.args.get(1))
+    {
+        support.set_binding_rhs(target, *prior);
+    }
+    graph::retain_reachable(&mut support, &[model.binding(target).name]);
+    let mut pending: Vec<_> = support.bindings().map(|(_, binding)| binding.rhs).collect();
+    let mut seen = HashSet::new();
+    while let Some(node) = pending.pop() {
+        if !seen.insert(node) {
+            continue;
+        }
+        if let Node::Call(call) = support.node(node)
+            && matches!(
+                call.head.builtin(),
+                Some(BuiltinId::LoadData | BuiltinId::LoadModule)
+            )
+        {
+            return true;
+        }
+        support.for_each_child(node, |child| pending.push(child));
+    }
+    false
+}
 
 pub(super) fn hydrate(
     model: &mut Module,
@@ -15,6 +46,7 @@ pub(super) fn hydrate(
     path: &str,
     request: &crate::derivatives::Request,
     fixed: &Fixed,
+    needs_values: bool,
 ) -> Result<BTreeMap<String, String>, String> {
     let mut changed = BTreeMap::new();
     for (dependency, values) in fixed {
@@ -27,20 +59,34 @@ pub(super) fn hydrate(
         let mut local = bundle.clone();
         local.set_root(dependency);
         let _ = flatppl_infer::infer_module(&mut module, &local, flatppl_infer::Level::Shape);
-        bind(&mut module, &request.sources[dependency], values)
-            .map_err(|error| format!("{dependency}: {error}"))?;
-        changed.insert(dependency.clone(), flatppl_syntax::print(&module));
-        bundle.insert(dependency, Arc::new(module));
+        bind(
+            &mut module,
+            &request.sources[dependency],
+            values,
+            needs_values,
+        )
+        .map_err(|error| format!("{dependency}: {error}"))?;
+        if needs_values {
+            changed.insert(dependency.clone(), flatppl_syntax::print(&module));
+            bundle.insert(dependency, Arc::new(module));
+        }
     }
     let _ = flatppl_infer::infer_module(model, bundle, flatppl_infer::Level::Shape);
     if let Some(values) = fixed.get(path) {
-        bind(model, &request.source, values)?;
+        bind(model, &request.source, values, needs_values)?;
     }
-    let _ = flatppl_infer::infer_module(model, bundle, flatppl_infer::Level::Shape);
+    if needs_values {
+        let _ = flatppl_infer::infer_module(model, bundle, flatppl_infer::Level::Shape);
+    }
     Ok(changed)
 }
 
-fn bind(module: &mut Module, source: &str, values: &BTreeMap<usize, Value>) -> Result<(), String> {
+fn bind(
+    module: &mut Module,
+    source: &str,
+    values: &BTreeMap<usize, Value>,
+    needs_values: bool,
+) -> Result<(), String> {
     let mut pending: Vec<_> = module.bindings().map(|(_, binding)| binding.rhs).collect();
     let mut seen = HashSet::new();
     let mut replacements = HashMap::new();
@@ -63,8 +109,12 @@ fn bind(module: &mut Module, source: &str, values: &BTreeMap<usize, Value>) -> R
         };
         let ty = module.type_of(rhs).ok_or("unresolved declared data type")?;
         let value = from_json(module, ty, value)?.normalized(module, ty)?;
-        let value = value.alloc(module)?;
-        replacements.insert(rhs, value);
+        if needs_values {
+            replacements.insert(rhs, value.alloc(module)?);
+        }
+    }
+    if replacements.is_empty() {
+        return Ok(());
     }
     let mut memo = HashMap::new();
     let bindings: Vec<_> = module

@@ -663,11 +663,8 @@ impl<'m> Emitter<'m> {
         Ok((body, x, base))
     }
 
-    /// `pushfwd(f, M)` of a law on a lower-dimensional support has a density
-    /// only where §03 and §06 fix the image's reference measure: a uniform
-    /// scale and shift of a `stdsimplex(n)` or `zerosum(n)` support. The
-    /// support is read by `flatppl_infer::measure_chart`, as in the determinizer:
-    /// a map's base through any depth, `LKJ` and `LKJCholesky` by name.
+    /// Preserve the free-coordinate volume of a reduced base. A missing
+    /// emitter rule does not establish that the map is non-bijective.
     fn lower_dimensional(&mut self, m: NodeId) -> Result<()> {
         use flatppl_infer::MeasureChart;
         let Some(c) = self.call(m).filter(|_| self.head(m) == Some("pushfwd")) else {
@@ -688,13 +685,9 @@ impl<'m> Emitter<'m> {
         if chart && self.uniform_affine(f)? {
             return Ok(());
         }
-        Err(Refusal::new(
-            RefusalKind::NonBijectivePushfwd,
+        Err(Refusal::not_yet(
             Some(m),
-            "pushfwd",
-            "the image of a law on a lower-dimensional support has no density: §03 and §06 fix \
-             its reference measure only for a stdsimplex(n) or zerosum(n) support under a \
-             uniform scale and shift (a .* x .+ b, scalar a)",
+            "pushfwd on a lower-dimensional support",
         ))
     }
 
@@ -711,15 +704,27 @@ impl<'m> Emitter<'m> {
         let [(_, x)] = entries[..] else {
             return Ok(false);
         };
-        Ok(flatppl_infer::uniform_affine_steps(
+        let steps = flatppl_infer::uniform_affine_steps(
             self.m,
             body,
             &|n| self.resolve(n),
             &|n| matches!(self.m.node(n), Node::Ref(r) if *r == x),
             &|n| self.reads(n, x),
             &|n| self.shape(n).is_some_and(|s| s.rank == 0),
-        )
-        .is_some())
+        );
+        if let Some(steps) = steps.as_ref()
+            && steps
+                .iter()
+                .any(|s| matches!(s,flatppl_infer::AffineStep::Mul(n) if self.fold(*n)==Some(0.)))
+        {
+            return Err(Refusal::new(
+                RefusalKind::NonBijectivePushfwd,
+                Some(f),
+                "pushfwd",
+                "a zero scale is not a bijection",
+            ));
+        }
+        Ok(steps.is_some())
     }
 
     /// The bijection of `pushfwd(f, M)` and M.

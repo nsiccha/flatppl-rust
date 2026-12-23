@@ -99,7 +99,7 @@ fn complex_row_gram_and_outer_product_keep_static_square_shapes() {
 fn complex_diagonal_length_accounts_for_rectangular_shape_and_offset() {
     let mut module = infer_ok(
         "A = elementof(cartpow(complexes, [3, 2]))\nk = elementof(integers)\n\
-         main = diag(A)\nupper = diag(A, 1)\nlower = diag(A = A, k = -2)\n\
+         main = diag(A, 0)\nupper = diag(A, 1)\nlower = diag(A = A, k = -2)\n\
          empty = diag(A, 2)\nunknown = diag(A, k)\n",
     );
     for (name, len) in [

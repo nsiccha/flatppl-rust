@@ -463,12 +463,13 @@ fn lower_scalar_family(
             ));
         }
 
-        // Bind the single input to cat(env): the scalar itself for one prior,
-        // else a vector of all prior slices.
+        // Bind the single input to cat(env): the scalar itself for one prior
+        // (spec §06: `b ~ K2(a)`), else the point's prefix as one slice, so each
+        // step's input stays a single node.
         let cat = if env.len() == 1 {
             env[0]
         } else {
-            graph::call(m, BuiltinId::Vector, &env)
+            prefix(m, v, env.len())
         };
         let applied = m.alloc(Node::Call(Call {
             head: CallHead::User(k_arg),
@@ -484,6 +485,14 @@ fn lower_scalar_family(
     }
 
     Ok(fold_add(m, &terms))
+}
+
+/// The first `len` cells of the vector `v`.
+fn prefix(m: &mut Module, v: NodeId, len: usize) -> NodeId {
+    let len = m.alloc(Node::Lit(Scalar::Int(len as i64)));
+    let zeros = graph::call(m, BuiltinId::Zeros, &[len]);
+    let indices = graph::call(m, BuiltinId::Indicesof0, &[zeros]);
+    graph::call(m, BuiltinId::Get0, &[v, indices])
 }
 
 /// Is the component argument (a base measure or a `kernelof`) confirmed to have

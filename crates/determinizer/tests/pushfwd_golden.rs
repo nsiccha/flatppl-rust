@@ -28,6 +28,94 @@ fn pir(src: &str) -> String {
 }
 
 #[test]
+fn implied_volume_matches_terms_across_a_sum_and_keeps_the_inverse() {
+    // Neither the reciprocal nor the determinant is in this source.
+    let src = "
+x = elementof(reals)
+J = rowstack([[1.0, -2.0 * sin(x)], [1.0, sin(x)]])
+d = locscale(iid(Normal(0.0, 1.0), 2), [0.0, 0.0], J)
+lp = logdensityof(d, [0.1, 0.2]) + log(x)
+inputs = x
+outputs = lp
+";
+    let p = flatppl_syntax::print(&determinize(&parse_infer(src)).unwrap());
+    assert!(p.contains("linsolve(J,") && p.contains("logabsdet("), "{p}");
+    assert!(p.contains("x < 0.125") && p.contains("x > 0.0"), "{p}");
+    // One cell lacks the factor, a distinct coordinate supplies it, or
+    // the caller can replace the matrix. None proves a common factor.
+    for control in [
+        src.replace("-2.0 * sin(x)", "2.0"),
+        src.replace("log(x)", "log(x + 1.0)"),
+        src.replace("inputs = x", "inputs = (x,J)"),
+        src.replace("log(x)", "ifelse(x > 0.5, log(x), 0.0)"),
+    ] {
+        let p = pir(&control);
+        assert!(!p.contains("0.125"), "{p}");
+    }
+}
+
+#[test]
+fn weighted_law_matches_the_forward_volume_at_the_inverse() {
+    // d(1 - cos(t))/dt = sin(t). There is no reciprocal in the model.
+    let src = "
+angle = bijection(
+    t -> 2.0 * sin(t / 2.0)^2,
+    y -> 2.0 * asin(sqrt(y / 2.0)),
+    t -> log(sin(t))
+)
+d = pushfwd(angle, weighted(t -> t, Uniform(interval(0.0,1.0))))
+y = elementof(reals)
+lp = logdensityof(d,y)
+inputs = y
+outputs = lp
+";
+    let p = pir(src);
+    assert!(
+        p.contains("0.125") && p.contains("asin") && p.contains("Uniform"),
+        "{p}"
+    );
+    let other = pir(&src.replace("t -> t,", "t -> t + 0.1,"));
+    assert!(!other.contains("0.125"), "{other}");
+}
+
+#[test]
+fn synthesized_power_keeps_the_image_and_does_not_freeze_a_shape_input() {
+    let src = "
+y = elementof(reals)
+alpha = 2.0
+d = pushfwd(t -> t^2.0, Beta(alpha,1.0))
+lp = logdensityof(d,y)
+inputs = y
+outputs = lp
+";
+    // The change of variables cancels on the open interval only.
+    let p = flatppl_syntax::print(&determinize(&parse_infer(src)).unwrap());
+    assert!(
+        p.contains("in interval(0.0, 1.0)") && p.contains("-inf"),
+        "{p}"
+    );
+    assert!(p.contains("log1p(") && p.contains("> 0.0"), "{p}");
+    let dynamic = pir(&src.replace("inputs = y", "inputs = (alpha,y)"));
+    assert!(!dynamic.contains("log1p"), "{dynamic}");
+}
+
+#[test]
+fn ordinary_subtractions_and_counting_densities_have_no_volume_to_cancel() {
+    let src = "
+x = elementof(reals)
+lp = log(x) - log(sin(x))
+inputs = x
+outputs = lp
+";
+    assert!(!pir(src).contains("0.125"));
+    let discrete = src.replace(
+        "log(x) - log(sin(x))",
+        "log(x) + logdensityof(locscale(Poisson(2.0),0.0,sin(x)),0.0)",
+    );
+    assert!(!pir(&discrete).contains("0.125"));
+}
+
+#[test]
 fn pushfwd_bare_exp_lowers_like_explicit_bijection() {
     // Canonical LogNormal (§06 line 382). Must equal the explicit exp_bijection form.
     let synth = pir("ln = pushfwd(exp, Normal(mu = 0.0, sigma = 1.0))\nlp = logdensityof(ln, 0.5)");

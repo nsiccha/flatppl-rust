@@ -218,9 +218,28 @@ fn continued_poisson(b: &mut Builder, rate: NodeId, bounds: Option<(f64, f64)>) 
         ));
     }
     let set = support(b, bounds);
-    let discrete = b.call_kw("Poisson", &[("rate", rate)]);
-    let discrete = b.call("truncate", &[discrete, set]);
-    let mass = b.call("totalmass", &[discrete]);
+    // HS³ §2.1.1 uses the discrete Poisson mass even for fractional observations.
+    // For [0, k] the mass is Q(k+1, rate), including very wide ROOT ranges.
+    let mass = if lo <= 0.0 {
+        let shape = b.lit_real(hi.floor() + 1.0);
+        b.module_user_call("specfun", "gammaincc", &[shape, rate])
+    } else {
+        let lower = b.lit_real(lo.ceil());
+        let above = b.module_user_call("specfun", "gammainc", &[lower, rate]);
+        if hi.is_infinite() {
+            above
+        } else {
+            // Subtract in the smaller tail to avoid cancellation near one.
+            let upper = b.lit_real(hi.floor() + 1.0);
+            let beyond = b.module_user_call("specfun", "gammainc", &[upper, rate]);
+            let right = b.call("sub", &[above, beyond]);
+            let through = b.module_user_call("specfun", "gammaincc", &[upper, rate]);
+            let below = b.module_user_call("specfun", "gammaincc", &[lower, rate]);
+            let left = b.call("sub", &[through, below]);
+            let use_left = b.call("lt", &[through, above]);
+            b.call("ifelse", &[use_left, left, right])
+        }
+    };
     let one = b.lit_real(1.0);
     let scale = b.call("divide", &[one, mass]);
     let continuous = b.call("truncate", &[measure, set]);

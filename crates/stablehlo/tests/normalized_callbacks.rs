@@ -205,18 +205,19 @@ fn analytic_pushforward_inversion_substitutes_the_parameter() {
 
 #[test]
 fn sequence_object_parameters_specialize_to_live_value_leaves() {
-    // At mu=.5, scan's final value is -7.1318155996140185, derivative 4.5.
-    // The associative reduce is 6 + 2*logNormal(mu,1)(0), derivative -2*mu.
+    // Ten items keep both in a loop on the CPU target (the reduce runs nine steps).
+    // At mu=.5, scan's final value is -175.43938533204673, derivative 50. The
+    // associative reduce is 55 + 9*logNormal(mu,1)(0), derivative -9*mu.
     for (operation, body, call) in [
         (
             "scan",
             "a + logdensityof(p,x)",
-            "scan(step,0.0,[1.0,2.0,3.0],M)[3]",
+            "scan(step,0.0,[1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0,10.0],M)[10]",
         ),
         (
             "reduce",
             "a + x + logdensityof(p,0.0)",
-            "reduce(step,[1.0,2.0,3.0],M)",
+            "reduce(step,[1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0,10.0],M)",
         ),
     ] {
         for declaration in ["elementof", "external"] {
@@ -290,9 +291,10 @@ fn keyword_parameters_of_a_sequence_callback_refuse() {
 
 #[test]
 fn scan_holds_a_constant_input_at_every_step() {
-    // `scan(step, 0, [1, 2, 3], 2)` equals the scan with `[2]` repeated per step.
+    // `scan(step, 0, xs, 2)` equals the scan with `[2]` repeated per step. Nine steps
+    // keep the loop on the CPU target.
     let source = "mu = external(reals)\nstep(a, x, w) = w * a + x\ninputs = mu\n\
-                  outputs = scan(step, 0.0, [1.0, 2.0, mu], 2.0)[3]";
+                  outputs = scan(step, 0.0, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, mu], 2.0)[9]";
     let actual = emit(source, &Mode::LogDensity);
     assert!(actual.contains("stablehlo.while"), "{actual}");
 }

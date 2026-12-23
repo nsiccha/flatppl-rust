@@ -136,10 +136,10 @@
       ((union r (U "row_gram" x))) :ruleset mathematical :name "mathematical.transposed-col-gram")
 
 ; diagmat selects the diagonal entries into a zero matrix. The reverse
-; cancellation diag(diagmat(x)) would add zeros and can lose a signed zero.
+; cancellation diag(diagmat(x), 0) would add zeros and can lose a signed zero.
 (rule ((math-transposes t a) (= a (U "diagmat" x))
        (real-vector x n) (real-matrix a n n) (type-id t ty) (type-id a ty))
       ((union t a)) :ruleset mathematical :name "mathematical.transpose-diagonal-matrix")
-(rule ((= r (U "sum" d)) (= d (U "diag" x))
+(rule ((= r (U "sum" d)) (= d (B "diag" x (Integer 0)))
        (real-matrix x n n) (real-vector d n) (real-value r))
       ((union r (U "trace" x))) :ruleset mathematical :name "mathematical.sum-diagonal-to-trace")

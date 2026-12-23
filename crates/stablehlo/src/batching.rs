@@ -410,7 +410,7 @@ impl Emitter<'_> {
     }
 
     /// Align only batch prefixes; matrix operands may have different cell shapes.
-    pub(super) fn broadcast_batches(&mut self, a: &Value, b: &Value) -> (Value, Value) {
+    pub(crate) fn broadcast_batches(&mut self, a: &Value, b: &Value) -> (Value, Value) {
         let rank = self.batch_rank(a).max(self.batch_rank(b));
         let mut frame = vec![Some(1); rank];
         for v in [a, b] {
@@ -492,7 +492,11 @@ impl Emitter<'_> {
             );
             return Value { ssa, ..v.clone() };
         }
-        self.reshape_axes(v, v.ty.clone(), axes)
+        let view = self.reshape_axes(v, v.ty.clone(), axes);
+        if let Some(rows) = self.known_rows_of(v) {
+            self.remember_rows(&view, rows);
+        }
+        view
     }
 
     pub(crate) fn typed_axes(&mut self, id: NodeId, v: Value) -> Value {

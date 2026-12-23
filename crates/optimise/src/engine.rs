@@ -41,8 +41,9 @@ pub(super) struct Extraction {
 }
 
 const CONSTRUCTORS: [&str; 8] = ["Leaf", "Boolean", "Integer", "Real", "U", "B", "T", "Q"];
-/// The relations of `schema.egg`, the only facts the lowered catalogue declares.
-const SCHEMA_FACTS: [&str; 8] = [
+/// Facts declared by the portable lowered catalogue.
+const LOWERED_FACTS: [&str; 9] = [
+    "fixed-trials",
     "type-id",
     "bool-value",
     "int-value",
@@ -168,9 +169,10 @@ fn build_catalogue(config: Catalogue, rules: &RulePolicy) -> EGraph {
         // The lowered stage reads lowered heads only. Source-stage rules
         // would match them too, so they stay out of its catalogue.
         load("links", include_str!("rules/links.egg"));
+        load("fixed_counts", include_str!("rules/fixed_counts.egg"));
         load(
             "lowered-schedule",
-            "(unstable-combined-ruleset query-portable-lowered analysis links)",
+            "(unstable-combined-ruleset query-portable-lowered analysis links fixed-counts)",
         );
         return graph;
     }
@@ -230,12 +232,18 @@ pub(super) fn optimise(
     rules: &RulePolicy,
 ) -> Option<Extraction> {
     let lowered = profile == Profile::Portable && stage == Stage::Lowered;
-    if rules.is_all_disabled()
-        || roots.is_empty()
-        || terms.len() + facts.len() > MAX_INPUT_ROWS
-        // The lowered stage starts only when one of its rulesets has a term.
-        || !(lowered || has_candidates(terms, facts, profile))
-    {
+    if rules.is_all_disabled() || roots.is_empty() || terms.len() + facts.len() > MAX_INPUT_ROWS {
+        return None;
+    }
+    let candidates = if lowered {
+        facts.iter().any(|f| f.name == "fixed-trials")
+            || terms
+                .iter()
+                .any(|t| crate::lowered::link_candidate(terms, t))
+    } else {
+        has_candidates(terms, facts, profile)
+    };
+    if !candidates {
         return None;
     }
     optimise_query(terms, roots, facts, profile, stage, rules)
@@ -328,7 +336,7 @@ fn optimise_query(
             values.push(state.add(name, RawValues(args))?);
         }
         for fact in facts {
-            if config.lowered && !SCHEMA_FACTS.contains(&fact.name) {
+            if config.lowered && !LOWERED_FACTS.contains(&fact.name) {
                 continue;
             }
             let args = encode_args(&mut state, &fact.args, &values)?;
@@ -388,7 +396,10 @@ fn has_candidates(terms: &[Term], facts: &[Fact], profile: Profile) -> bool {
     let mut empty_vectors = HashSet::new();
     let mut unit_counts = HashSet::new();
     let mut discardable = HashSet::new();
+    let mut has_design = false;
     for fact in facts {
+        // Every GLM rewrite starts with a real design matrix times a vector.
+        has_design |= fact.name == "real-matrix";
         match (fact.name, fact.args.as_slice()) {
             (name, _) if name.starts_with("conjugate-") => return true,
             (_, _) if crate::gaussian::has_candidate(fact, terms) => return true,
@@ -482,7 +493,7 @@ fn has_candidates(terms: &[Term], facts: &[Fact], profile: Profile) -> bool {
             ("broadcast.Normal" | "broadcast.Bernoulli" | "broadcast.Poisson", _)
                 if stan || profile == Profile::Portable =>
             {
-                true
+                has_design
             }
             _ if !hlo => false,
             ("tile", [_, counts]) => matches!(terms[*counts], Term::Integer(1)) || unit_counts.contains(counts),

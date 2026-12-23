@@ -10,9 +10,7 @@ use flatppl_core::BuiltinId;
 use std::collections::HashMap;
 
 use crate::density::{draw_argument, resolve_ref, resolve_ref_chain};
-pub(crate) use flatppl_core::calling::{
-    bind_call_args, bind_optional_call_args, is_splattable, record_field, splat_fields,
-};
+pub(crate) use flatppl_core::calling::{bind_call_args, is_splattable, record_field, splat_fields};
 pub(crate) use flatppl_core::graph::declared_binding;
 use flatppl_core::{Binding, CallHead, Inputs, Module, Node, NodeId, Ref, RefNs, Symbol};
 pub(crate) use flatppl_infer::annotate_rebuilt;
@@ -246,39 +244,59 @@ pub(crate) fn resolve_closed_reification(m: &Module, id: NodeId) -> Option<NodeI
 /// runs; these two screens stay as the backstop for a caller that ignores
 /// inference's diagnostics.
 pub(crate) fn has_free_local(m: &Module, root: NodeId) -> bool {
-    fn walk(m: &Module, id: NodeId, bound: &mut Vec<Symbol>) -> bool {
-        if let Node::Ref(Ref {
-            ns: RefNs::Local,
-            name,
-        }) = m.node(id)
-        {
-            return !bound.contains(name);
+    // Collect each node's free names before any enclosing bindings apply.
+    // The same node can be closed in one parent and free in another.
+    fn collect(m: &Module, id: NodeId, free: &mut HashMap<NodeId, Vec<Symbol>>) {
+        if free.contains_key(&id) {
+            return;
         }
-        let declared: Vec<Symbol> = match m.node(id) {
-            Node::Call(c) if c.is_reification() => match c.inputs.as_ref() {
-                Some(Inputs::Spec(entries)) => entries
-                    .iter()
-                    .filter(|(_, r)| r.ns == RefNs::Local)
-                    .map(|(_, r)| r.name)
-                    .collect(),
-                Some(Inputs::Auto) => m
-                    .auto_inputs_of(id)
-                    .unwrap_or_default()
-                    .iter()
-                    .filter(|(_, r)| r.ns == RefNs::Local)
-                    .map(|(_, r)| r.name)
-                    .collect(),
-                None => Vec::new(),
-            },
+        let mut names = match m.node(id) {
+            Node::Ref(Ref {
+                ns: RefNs::Local,
+                name,
+            }) => vec![*name],
             _ => Vec::new(),
         };
-        let depth = bound.len();
-        bound.extend(declared);
-        let found = m.node(id).children().into_iter().any(|c| walk(m, c, bound));
-        bound.truncate(depth);
-        found
+        m.node(id).for_each_child(|child| {
+            collect(m, child, free);
+            for name in &free[&child] {
+                if !names.contains(name) {
+                    names.push(*name);
+                }
+            }
+        });
+        if !names.is_empty() {
+            let declared = declared_locals(m, id);
+            names.retain(|name| !declared.contains(name));
+        }
+        free.insert(id, names);
     }
-    walk(m, root, &mut Vec::new())
+    let mut free = HashMap::new();
+    collect(m, root, &mut free);
+    !free[&root].is_empty()
+}
+
+/// The placeholders a reification declares for its own scope. Empty for any
+/// other node.
+pub(crate) fn declared_locals(m: &Module, id: NodeId) -> Vec<Symbol> {
+    match m.node(id) {
+        Node::Call(c) if c.is_reification() => match c.inputs.as_ref() {
+            Some(Inputs::Spec(entries)) => entries
+                .iter()
+                .filter(|(_, r)| r.ns == RefNs::Local)
+                .map(|(_, r)| r.name)
+                .collect(),
+            Some(Inputs::Auto) => m
+                .auto_inputs_of(id)
+                .unwrap_or_default()
+                .iter()
+                .filter(|(_, r)| r.ns == RefNs::Local)
+                .map(|(_, r)| r.name)
+                .collect(),
+            None => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
 }
 
 /// Replace every `(%ref self n)` / `(%ref %local n)` in the subtree at `root` with
@@ -350,21 +368,23 @@ pub(crate) fn substitute_admitted(
     let map: Vec<(Symbol, NodeId)> = bound
         .iter()
         .filter(|(target, _)| match mode {
-            Substitute::All | Substitute::DeclaredDraws => true,
+            Substitute::All | Substitute::Siblings | Substitute::DeclaredDraws => true,
             Substitute::LocalOnly => target.ns == RefNs::Local,
         })
         .map(|(target, value)| (target.name, *value))
         .collect();
     match mode {
-        Substitute::All | Substitute::DeclaredDraws => substitute_dependencies(
-            m,
-            body,
-            0,
-            absorbed,
-            mode,
-            &mut vec![map],
-            &mut HashMap::new(),
-        ),
+        Substitute::All | Substitute::Siblings | Substitute::DeclaredDraws => {
+            substitute_dependencies(
+                m,
+                body,
+                0,
+                absorbed,
+                mode,
+                &mut vec![map],
+                &mut HashMap::new(),
+            )
+        }
         Substitute::LocalOnly => substitute_refs(m, body, &map),
     }
 }
@@ -380,7 +400,8 @@ fn substitute_dependencies(
     scopes: &mut Vec<Vec<(Symbol, NodeId)>>,
     memo: &mut HashMap<(NodeId, usize, bool), NodeId>,
 ) -> NodeId {
-    if scopes[scope].is_empty()
+    if !matches!(m.node(root), Node::Call(_) | Node::Ref(_))
+        || scopes[scope].is_empty()
         || (mode == Substitute::DeclaredDraws && crate::sample::is_rand_boundary(m, root))
     {
         return root;
@@ -419,17 +440,26 @@ fn substitute_dependencies(
         let absorbed = absorbed
             || matches!(m.node(root), Node::Call(c)
             if matches!(c.head, CallHead::Builtin(BuiltinId::Lawof | BuiltinId::Kernelof)));
-        let active: Vec<_> = scopes[scope]
-            .iter()
-            .copied()
-            .filter(|(name, _)| !shadows_name(m, root, *name))
-            .collect();
+        if absorbed && mode == Substitute::Siblings {
+            return root;
+        }
         let children = m.node(root).children();
-        let child_scope = if let Some(existing) = scopes.iter().position(|s| *s == active) {
-            existing
+        // Only a nested reification can shadow the boundary. Ordinary calls
+        // keep the same scope even when it contains hundreds of parameters.
+        let child_scope = if matches!(m.node(root), Node::Call(c) if c.is_reification()) {
+            let active: Vec<_> = scopes[scope]
+                .iter()
+                .copied()
+                .filter(|(name, _)| !shadows_name(m, root, *name))
+                .collect();
+            if let Some(existing) = scopes.iter().position(|s| *s == active) {
+                existing
+            } else {
+                scopes.push(active);
+                scopes.len() - 1
+            }
         } else {
-            scopes.push(active);
-            scopes.len() - 1
+            scope
         };
         let changed: Vec<_> = children
             .iter()
@@ -546,6 +576,9 @@ pub(crate) enum Substitute {
     /// `canon::inline`, the sampler, and the change-of-variables sites, none of which
     /// emit a density to finish over.
     All,
+    /// Substitute the realized values of sibling draws only up to the law that
+    /// absorbs them. Explicit kernel application arguments remain in scope.
+    Siblings,
     /// Restore a sample's declared draws, preserving values from explicit `rand`
     /// queries. Those values belong to their own state, not the law being restored.
     DeclaredDraws,
@@ -679,7 +712,29 @@ pub(crate) fn declared_body(m: &Module, node: NodeId) -> NodeId {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flatppl_core::{Call, Scalar};
+    use flatppl_core::{Call, Scalar, graph};
+
+    #[test]
+    fn shared_local_is_bound_only_under_its_own_reification() {
+        let mut m = Module::new();
+        let local = Ref {
+            ns: RefNs::Local,
+            name: m.intern("x"),
+        };
+        let mut shared = m.alloc(Node::Ref(local));
+        for _ in 0..40 {
+            shared = graph::call(&mut m, BuiltinId::Add, &[shared, shared]);
+        }
+        let closed = m.alloc(Node::Call(Call {
+            head: CallHead::Builtin(BuiltinId::Functionof),
+            args: Box::new([shared]),
+            named: Box::new([]),
+            inputs: Some(Inputs::Spec(Box::new([(local.name, local)]))),
+        }));
+        assert!(!has_free_local(&m, closed));
+        let mixed = graph::call(&mut m, BuiltinId::Tuple, &[closed, shared]);
+        assert!(has_free_local(&m, mixed));
+    }
 
     #[test]
     fn sibling_reifications_preserve_one_captured_draw() {

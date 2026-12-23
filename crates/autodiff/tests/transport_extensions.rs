@@ -4,7 +4,32 @@ use flatppl_infer::{ModuleBundle, Severity};
 fn new_real_transport_rules_roundtrip_through_printed_source() {
     for (head, kernel, parameters, select) in [
         ("touniform", "Exponential", "rate = a", &["a", "x"][..]),
+        (
+            "fromnormal",
+            "Gamma",
+            "shape = a, rate = b",
+            &["a", "b", "x"],
+        ),
         ("touniform", "Logistic", "mu = a, s = b", &["a", "b", "x"]),
+        (
+            "fromuniform",
+            "Beta",
+            "alpha = a, beta = b",
+            &["a", "b", "x"],
+        ),
+        (
+            "fromnormal",
+            "Beta",
+            "alpha = a, beta = b",
+            &["a", "b", "x"],
+        ),
+        (
+            "fromnormal",
+            "Cauchy",
+            "location = a, scale = b",
+            &["a", "b", "x"],
+        ),
+        ("fromnormal", "Logistic", "mu = a, s = b", &["a", "b", "x"]),
         (
             "tonormal",
             "LogNormal",

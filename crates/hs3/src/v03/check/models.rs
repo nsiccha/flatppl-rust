@@ -110,6 +110,10 @@ impl<'a> Check<'a> {
             return;
         };
         let Some(spec) = required_fields(group, ty) else {
+            if group == "functions" && ty == "interpolation" {
+                self.error(&format!("{p}/type"), "ROOT's standalone `interpolation` function is outside HS3 0.3. HS3 defines interpolation inside HistFactory modifiers");
+                return;
+            }
             self.error(
                 &format!("{p}/type"),
                 format!("unknown HS3 0.3 {group} type `{ty}`"),
@@ -187,6 +191,12 @@ impl<'a> Check<'a> {
             "generic" | "generic_dist" => {
                 if let Some(s) = v["expression"].as_str() {
                     let path = format!("{p}/expression");
+                    if s.contains("**") {
+                        self.diagnostics.push(crate::Diagnostic::fallback(
+                            &path,
+                            "HS3 uses `^` for exponentiation. ROOT compatibility accepts `**`",
+                        ));
+                    }
                     let mut m = Module::new();
                     if self
                         .result(&path, parse_v03(&mut Builder::new(&mut m), s))
@@ -350,7 +360,11 @@ impl<'a> Check<'a> {
     }
 
     fn histfactory(&mut self, p: &str, v: &'a Value) {
-        self.result(p, histfactory::references(v));
+        if let Some(channel) = self.result(p, histfactory::Channel::parse(v))
+            && let Some(name) = v["name"].as_str()
+        {
+            self.channels.insert(name, channel);
+        }
         self.keys(
             &format!("{p}/default_interpolation"),
             &v["default_interpolation"],
@@ -360,8 +374,40 @@ impl<'a> Check<'a> {
             let sp = format!("{p}/samples/{i}");
             self.keys(&sp, s, &["name", "data", "modifiers"]);
             self.keys(&format!("{sp}/data"), &s["data"], &["contents", "errors"]);
+            let mut labels = std::collections::BTreeMap::new();
             for (j, m) in s["modifiers"].as_array().into_iter().flatten().enumerate() {
-                self.modifier(&format!("{sp}/modifiers/{j}"), m);
+                let path = format!("{sp}/modifiers/{j}");
+                self.modifier(&path, m);
+                let Some(label) = m.get("name") else { continue };
+                let Some(label) = label.as_str() else {
+                    self.error(&format!("{path}/name"), "modifier name must be a string");
+                    continue;
+                };
+                let Some(first) = labels.insert(label, Some(m)) else {
+                    continue;
+                };
+                let path = format!("{path}/name");
+                // ROOT reuses a label for shape and normalization, or for a
+                // normalization and its scale. Only parameter references link them.
+                if let Some(first) = first
+                    && match (first["type"].as_str(), m["type"].as_str()) {
+                        (Some("normsys"), Some("histosys"))
+                        | (Some("histosys"), Some("normsys")) => {
+                            first["parameters"] == m["parameters"]
+                                && first["constraints"] == m["constraints"]
+                        }
+                        (Some("normsys"), Some("normfactor"))
+                        | (Some("normfactor"), Some("normsys")) => true,
+                        _ => false,
+                    }
+                {
+                    labels.insert(label, None);
+                    self.diagnostics.push(crate::Diagnostic::fallback(path, format!(
+                        "duplicate modifier name `{label}`. ROOT compatibility keeps both modifiers with their explicit parameter references"
+                    )));
+                } else {
+                    self.error(&path, format!("duplicate modifier name `{label}`"));
+                }
             }
         }
     }

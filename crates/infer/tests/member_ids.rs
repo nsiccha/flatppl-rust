@@ -91,6 +91,47 @@ a = sf.erf(x)
 }
 
 #[test]
+fn standard_modules_accept_a_matching_compatibility_alternative() {
+    let source = |compat, named| {
+        let call = if named {
+            format!("compat = \"{compat}\"\nh = standard_module(\"particle-physics\", compat)\n")
+        } else {
+            format!("h = standard_module(\"particle-physics\", \"{compat}\")\n")
+        };
+        call + "v = h.kallen(1.0, 2.0, 3.0)\n"
+    };
+    for (compat, named) in [("0.0, 0.1", false), ("0.1.0, 2", true)] {
+        let src = source(compat, named);
+        // Both readers and inference must resolve to the catalogue's identity.
+        let parsed = flatppl_syntax::parse(&src).unwrap();
+        let checked = inferred(&src);
+        for module in [parsed, checked] {
+            let [(id, _)] = member_refs(&module)[..] else {
+                panic!("one member reference")
+            };
+            assert_eq!(
+                module.member_of(id),
+                Some(MemberId::ParticlePhysics(members::ParticlePhysics::Kallen)),
+                "{compat}"
+            );
+        }
+    }
+    for (compat, named) in [
+        ("0.0, 0.2", false),
+        ("0.1.1, 2", true),
+        ("0.1, invalid", false),
+        ("0.1,", false),
+    ] {
+        let mut module = flatppl_syntax::parse(&source(compat, named)).unwrap();
+        let diagnostics = flatppl_infer::infer(&mut module);
+        assert!(
+            diagnostics.iter().any(|d| d.severity == Severity::Error),
+            "{compat}"
+        );
+    }
+}
+
+#[test]
 fn an_external_member_is_marked_external() {
     let ext = parse_catalogue(
         r#"Catalogue(base: [], modules: [

@@ -3,20 +3,25 @@
 //! helper call never construct this fallback body.
 
 use super::*;
+use flatppl_core::Axis;
 use flatppl_core::BuiltinId;
 use flatppl_core::graph;
 use flatppl_core::member::members::PyhfHelpers;
-use flatppl_core::{Axis, ScalarType};
+
+/// Closed reference callables, keyed by member and formal cell types.
+/// The cache belongs to one lowering pass over one module arena.
+pub(super) type Functions = HashMap<(String, Vec<Type>), NodeId>;
 
 /// Share only the closed reference callable, never its arguments or results.
-/// Declared Real formals make this independent of the first call's shape/type.
-/// The cache belongs to one lowering pass over one module arena.
+/// Formals take the element type of their arguments, so the body is independent
+/// of the first call's shape. An integer anchor gets its own body, because the
+/// real body may drop the promotion that keeps integer sums from wrapping.
 pub(super) fn lower_call(
     m: &mut Module,
     args: &[NodeId],
     member_id: PyhfHelpers,
     broadcast: bool,
-    functions: &mut HashMap<String, NodeId>,
+    functions: &mut Functions,
 ) -> Option<NodeId> {
     let member = member_id.name();
     // Direct collection calls bind whole arrays. Explicit broadcast binds
@@ -31,7 +36,9 @@ pub(super) fn lower_call(
             lower_function(m, args, member)
         };
     }
-    let function = if let Some(&function) = functions.get(member) {
+    let types: Vec<Type> = args.iter().map(|&arg| formal_type(m, arg)).collect();
+    let key = (member.to_owned(), types);
+    let function = if let Some(&function) = functions.get(&key) {
         function
     } else {
         let scope = m.node_count();
@@ -39,7 +46,7 @@ pub(super) fn lower_call(
             flatppl_infer::builtin_catalogue().module_param_names("pyhf-helpers", member)?;
         let mut inputs = Vec::with_capacity(names.len());
         let mut cells = Vec::with_capacity(names.len());
-        for (index, label) in names.iter().enumerate() {
+        for ((index, label), ty) in names.iter().enumerate().zip(&key.1) {
             let label = m.intern(label);
             let reference = Ref {
                 ns: RefNs::Local,
@@ -47,7 +54,7 @@ pub(super) fn lower_call(
             };
             inputs.push((label, reference));
             let cell = m.alloc(Node::Ref(reference));
-            m.set_type(cell, Type::Scalar(ScalarType::Real));
+            m.set_type(cell, ty.clone());
             cells.push(cell);
         }
         let body = lower_function(m, &cells, member)?;
@@ -58,7 +65,7 @@ pub(super) fn lower_call(
             named: vec![].into(),
             inputs: Some(Inputs::Spec(inputs.into())),
         }));
-        functions.insert(member.to_owned(), function);
+        functions.insert(key, function);
         function
     };
     let mut mapped_args = Vec::with_capacity(args.len() + 1);

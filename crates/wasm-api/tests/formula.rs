@@ -54,3 +54,30 @@ fn formula_template_and_recipe_survive_the_json_boundary() -> Result<(), Box<dyn
     assert!(module.structural_eq(rhs("N"), rhs("expected_N")));
     Ok(())
 }
+
+#[test]
+fn preview_table_and_generate_a_relative_data_file() -> Result<(), Box<dyn std::error::Error>> {
+    use flatppl_wasm_api::{formula_files_str, formula_table_str};
+    use serde_json::{Value, json};
+
+    let data: Value = serde_json::from_str(&formula_table_str(
+        "json",
+        br#"{"x":[1,2,null,4],"y":[2.1,4.3,6.1,8.0],"unused":[null,1,1,1]}"#,
+    )?)?;
+    let spec = json!({"formula":"y ~ x","data":data});
+    let files: Value = serde_json::from_str(&formula_files_str(&spec.to_string(), "data.json")?)?;
+    let source = files["source"].as_str().unwrap();
+    flatppl_syntax::parse(source)?;
+    assert!(source.contains(r#"load_data("data.json","#));
+    assert_eq!(files["data"]["x_1"], json!([1, 2, 4]));
+    assert_eq!(files["info"]["training_rows"], json!([0, 1, 3]));
+    assert_eq!(files["info"]["has_improper_prior"], true);
+    serde_json::from_value::<Recipe>(files["recipe"].clone())?;
+    let arrow = formula_table_str(
+        "arrow",
+        include_bytes!("../../formula/tests/fixtures/arrow/training.arrows"),
+    )?;
+    serde_json::from_str::<flatppl_formula::Table>(&arrow)?;
+    assert!(formula_table_str("json", br#"[{"x":[1]}]"#).is_err());
+    Ok(())
+}

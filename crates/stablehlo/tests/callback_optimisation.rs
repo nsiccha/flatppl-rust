@@ -27,7 +27,7 @@ fn compile(source: &str, restrict_enzyme_compatible: bool) -> Result<String, Emi
 #[test]
 fn named_callback_body_reverses_only_its_cell_axis() {
     let source = "\
-        a = [1.0, 2.0]\n\
+        a = elementof(cartpow(reals, 2))\n\
         body = reverse(reverse(a))\n\
         f = functionof(body, a = a)\n\
         x = external(cartpow(cartpow(reals, 2), 3))\n\

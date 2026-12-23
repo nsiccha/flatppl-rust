@@ -22,8 +22,8 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use flatppl_core::{
-    Axis, BindingId, Call, CallHead, Doc, Inputs, Markup, Module, NamedArg, Node, NodeId, Ref,
-    RefNs, Scalar, Span, Spelled, Symbol, Variance,
+    Axis, BindingId, BuiltinId, Call, CallHead, Doc, Inputs, Markup, Module, NamedArg, Node,
+    NodeId, Ref, RefNs, Scalar, Span, Spelled, Symbol, Variance, graph,
 };
 
 use crate::parser::is_placeholder;
@@ -87,27 +87,67 @@ pub fn print_assignment_rewrites(
     original: &Module,
     rewritten: &Module,
 ) -> String {
+    assignment_rewrites(source, assignments, original, rewritten).0
+}
+
+/// Print a complete source rewrite. Retain the original layout when every
+/// change fits in its assignment span, otherwise serialize the rewritten graph.
+pub fn print_source_rewrites(
+    source: &str,
+    assignments: &[(BindingId, Span)],
+    original: &Module,
+    rewritten: &Module,
+) -> String {
+    let (text, applied) = assignment_rewrites(source, assignments, original, rewritten);
+    let changed = original
+        .bindings()
+        .filter(|(id, b)| b.rhs != rewritten.binding(*id).rhs)
+        .count();
+    if applied == changed {
+        text
+    } else {
+        print(rewritten)
+    }
+}
+
+fn assignment_rewrites(
+    source: &str,
+    assignments: &[(BindingId, Span)],
+    original: &Module,
+    rewritten: &Module,
+) -> (String, usize) {
     let rewritten = rewritten.for_serialization();
     let printer = Printer::new(&rewritten, Syntax::Full);
+    let standard_aliases: HashSet<_> = rewritten
+        .bindings()
+        .skip(original.binding_count())
+        .filter(|(_, b)| graph::expect_call(&rewritten, b.rhs, BuiltinId::StandardModule).is_some())
+        .map(|(_, b)| b.name)
+        .collect();
     let mut out = String::with_capacity(source.len());
     let mut cursor = 0;
+    let mut applied = 0;
     let mut references = HashSet::new();
+    let mut used_aliases = HashSet::new();
     for &(binding, span) in assignments {
         let rhs = rewritten.binding(binding).rhs;
         if original.binding(binding).rhs == rhs {
             continue;
         }
         // Decomposition and serialization can introduce temporary bindings
-        // that have no declaration in the original source.
+        // without source declarations. New standard-module aliases can be
+        // declared here without changing the model's file dependencies.
         references.clear();
         rewritten.collect_referenced_names(rhs, &mut references);
         if references.iter().any(|&name| {
-            rewritten
-                .binding_by_name(name)
-                .is_some_and(|id| rewritten.binding(id).synthetic)
+            !standard_aliases.contains(&name)
+                && rewritten
+                    .binding_by_name(name)
+                    .is_some_and(|id| rewritten.binding(id).synthetic)
         }) {
             continue;
         }
+        used_aliases.extend(references.intersection(&standard_aliases).copied());
         let start = span.start as usize;
         let end = span.end as usize;
         let col = source[..start]
@@ -119,9 +159,19 @@ pub fn print_assignment_rewrites(
         out.push_str(&source[cursor..start]);
         out.push_str(&printer.body_w(rhs, col));
         cursor = end;
+        applied += 1;
     }
     out.push_str(&source[cursor..]);
-    out
+    for (_, binding) in rewritten.bindings().skip(original.binding_count()) {
+        if used_aliases.contains(&binding.name) {
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&printer.binding_text(binding));
+            out.push('\n');
+        }
+    }
+    (out, applied)
 }
 
 // ---- precedence levels (spec §05 grammar nonterminals, low → high) ----
@@ -1088,12 +1138,9 @@ fn print_scalar(s: &Scalar) -> String {
 /// Ensure a real prints with a `.`/`e` so it re-reads as a real (the shortest
 /// repr of `2.0` is `"2"`, which would re-parse as an integer).
 fn print_real(r: f64) -> String {
-    let s = format!("{r}");
-    if s.contains(['.', 'e', 'E']) || s.contains("inf") || s.contains("NaN") {
-        s
-    } else {
-        format!("{s}.0")
-    }
+    // Rust's shortest round-trip form keeps the decimal point on whole
+    // reals and uses an exponent for large bounds and tiny coefficients.
+    format!("{r:?}")
 }
 
 fn quote_string(s: &str) -> String {

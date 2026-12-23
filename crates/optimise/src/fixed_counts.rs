@@ -1,4 +1,4 @@
-//! Partition a fixed indexed Poisson score into compact site scores.
+//! Prove count summaries from fixed data without crossing query inputs.
 
 use flatppl_core::graph::{build_call, expect_builtin_call};
 use flatppl_core::{BuiltinId, ConstRef, DistId};
@@ -64,7 +64,8 @@ fn fixed_vector(
     mut id: NodeId,
     resolve: &impl Fn(NodeId) -> Option<NodeId>,
 ) -> Option<Vec<i64>> {
-    let width = vector_width(m, id, ScalarType::Integer)?;
+    let width = vector_width(m, id, ScalarType::Integer)
+        .or_else(|| vector_width(m, id, ScalarType::Boolean))?;
     if width > MAX_ROWS {
         return None;
     }
@@ -94,11 +95,12 @@ fn fixed_vector(
                 .iter()
                 .map(|&element| {
                     let element = resolve(element)?;
+                    if m.is_sample_result(element) || m.sample_origin(element).is_some() {
+                        return None;
+                    }
                     match m.node(element) {
-                        Node::Lit(Scalar::Int(value))
-                            if !m.is_sample_result(element)
-                                && m.sample_origin(element).is_none() =>
-                        {
+                        Node::Lit(Scalar::Bool(value)) => Some(i64::from(*value)),
+                        Node::Lit(Scalar::Int(value)) => {
                             Some(i64::from(i32::try_from(*value).ok()?))
                         }
                         _ => None,
@@ -123,6 +125,69 @@ fn fixed_vector(
             .value;
     }
     None
+}
+
+/// Bernoulli, binomial and geometric log scores are affine in log(p) and
+/// log(1-p). Only the constant depends on the pairing of counts and trials.
+pub(super) fn totals(
+    m: &Module,
+    family: &str,
+    n: Option<NodeId>,
+    observed: NodeId,
+    resolve: impl Fn(NodeId) -> Option<NodeId>,
+) -> Option<(i64, i64, f64)> {
+    let values = |id| {
+        let id = resolve(id)?;
+        match m.node(id) {
+            Node::Lit(Scalar::Int(n))
+                if !m.is_sample_result(id) && m.sample_origin(id).is_none() =>
+            {
+                Some(vec![i64::from(i32::try_from(*n).ok()?)])
+            }
+            _ => fixed_vector(m, id, &resolve),
+        }
+    };
+    let counts = values(observed)?;
+    let trials = match family {
+        "Bernoulli" => vec![1],
+        "Geometric" => {
+            return counts
+                .iter()
+                .all(|&k| k >= 0)
+                .then(|| (counts.len() as i64, counts.iter().sum(), 0.0));
+        }
+        "Binomial" => values(n?)?,
+        _ => return None,
+    };
+    if trials.len() != 1 && counts.len() != 1 && trials.len() != counts.len() {
+        return None;
+    }
+
+    let (mut yes, mut no, mut coefficient) = (0, 0, 0.0);
+    let mut error = 0.0;
+    // Sum log C(n,k) on the shorter side. Bound compile work even for
+    // very large trials. Leave unsupported observations to the native law.
+    let mut budget = MAX_ROWS as i64;
+    let rows = counts.len().max(trials.len());
+    for (&k, &n) in counts.iter().cycle().zip(trials.iter().cycle()).take(rows) {
+        if n < 1 || !(0..=n).contains(&k) {
+            return None;
+        }
+        yes += k;
+        no += n - k;
+        let r = k.min(n - k);
+        budget -= r;
+        if budget < 0 {
+            return None;
+        }
+        for i in 1..=r {
+            let term = ((n - r) as f64 / i as f64).ln_1p() - error;
+            let next = coefficient + term;
+            error = (next - coefficient) - term;
+            coefficient = next;
+        }
+    }
+    Some((yes, no, coefficient))
 }
 
 impl Partition {

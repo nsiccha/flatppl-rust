@@ -1,7 +1,7 @@
 //! Lower observed pairings to a log likelihood on the named parameters.
+mod constraints;
 use super::composite::Law;
 use super::data::Dataset;
-use super::document;
 use super::emit::Lower;
 use super::factors::{self, FactorSet};
 use super::{array, invalid, kind, strings};
@@ -48,17 +48,18 @@ impl Lower<'_, '_> {
         for (name, value) in distributions.iter().zip(data) {
             let obj = doc.dist(name)?;
             if let Some(dataset) = value.as_str() {
+                let source = self.b.self_ref(&self.field(dataset));
                 let dataset = doc
                     .datasets
                     .get(dataset)
                     .ok_or_else(|| Error::UnresolvedRef(dataset.to_owned()))?;
-                self.paired(obj, dataset, None, 0, &mut terms)?;
+                self.paired(obj, dataset, Some(source), None, 0, &mut terms)?;
             } else if value.is_number() {
                 let dataset = Dataset::Point {
                     axes: Vec::new(),
                     value: value.clone(),
                 };
-                self.paired(obj, &dataset, None, 0, &mut terms)?;
+                self.paired(obj, &dataset, None, None, 0, &mut terms)?;
             } else {
                 return Err(invalid(
                     "likelihood data entries must be dataset names or numbers",
@@ -75,28 +76,56 @@ impl Lower<'_, '_> {
             let measure = self.b.call("Dirac", &[point]);
             terms.push(Observation::Sample { measure, point });
         }
-        let likelihoods: Vec<_> = terms
-            .into_iter()
-            .map(|term| self.bind_observation(term, &parameters))
-            .collect();
-        Ok(if likelihoods.len() == 1 {
-            likelihoods[0]
+        // Tables cannot be fields of the record observed under a named joint.
+        if terms.len() > 1
+            && terms.iter().any(|term| {
+                matches!(term, Observation::Sample { point, .. }
+                if matches!(self.b.m.node(*point), Node::Call(call)
+                    if matches!(call.head, CallHead::Builtin(head) if head.name() == "table")))
+            })
+        {
+            let factors: Vec<_> = terms
+                .into_iter()
+                .map(|term| {
+                    let (measure, point) = self.observation(term);
+                    let kernel = self.parameter_function(measure, &parameters);
+                    self.b.call("likelihoodof", &[kernel, point])
+                })
+                .collect();
+            return Ok(self.b.call("joint_likelihood", &factors));
+        }
+        // A named joint retains each observation's shape. Reifying the product
+        // once avoids repeating the entire parameter list for every factor.
+        let (measure, point) = if terms.len() == 1 {
+            self.observation(terms.pop().unwrap())
         } else {
-            self.b.call("joint_likelihood", &likelihoods)
-        })
+            let names: Vec<_> = (1..=terms.len()).map(|i| format!("term_{i}")).collect();
+            let (measures, points): (Vec<_>, Vec<_>) = names
+                .iter()
+                .zip(terms)
+                .map(|(name, term)| {
+                    let (measure, point) = self.observation(term);
+                    ((name.as_str(), measure), (name.as_str(), point))
+                })
+                .unzip();
+            (
+                self.b.call_fields("joint", &measures),
+                self.b.call_fields("record", &points),
+            )
+        };
+        let kernel = self.parameter_function(measure, &parameters);
+        Ok(self.b.call("likelihoodof", &[kernel, point]))
     }
 
-    fn bind_observation(&mut self, term: Observation, parameters: &[String]) -> NodeId {
-        let (measure, point) = match term {
+    fn observation(&mut self, term: Observation) -> (NodeId, NodeId) {
+        match term {
             Observation::Sample { measure, point } => (measure, point),
             Observation::LogPotential(score) => {
                 let point = self.b.lit_int(0);
                 let atom = self.b.call("Dirac", &[point]);
                 (self.b.call("logweighted", &[score, atom]), point)
             }
-        };
-        let kernel = self.parameter_function(measure, parameters);
-        self.b.call("likelihoodof", &[kernel, point])
+        }
     }
 
     fn log_value(&mut self, term: Observation) -> NodeId {
@@ -135,6 +164,7 @@ impl Lower<'_, '_> {
         &mut self,
         obj: &Value,
         dataset: &Dataset,
+        source: Option<NodeId>,
         shared: Option<&mut FactorSet>,
         depth: usize,
         terms: &mut Vec<Observation>,
@@ -172,7 +202,15 @@ impl Lower<'_, '_> {
                             .datasets
                             .get(name)
                             .ok_or_else(|| Error::UnresolvedRef(name.clone()))?;
-                        self.paired(child, data, Some(&mut *shared), depth + 1, terms)?;
+                        let source = self.b.self_ref(&self.field(name));
+                        self.paired(
+                            child,
+                            data,
+                            Some(source),
+                            Some(&mut *shared),
+                            depth + 1,
+                            terms,
+                        )?;
                     } else {
                         self.register_absent(child, shared, depth + 1)?;
                     }
@@ -190,14 +228,14 @@ impl Lower<'_, '_> {
                 let mut local = FactorSet::default();
                 let shared = shared.unwrap_or(&mut local);
                 for component in &components {
-                    self.observed(component, dataset, Some(&mut *shared), terms)?;
+                    self.observed(component, dataset, source, Some(&mut *shared), terms)?;
                 }
                 Ok(())
             }
             ("array_dist", Dataset::Bins { .. }) => {
                 Err(invalid("array distributions require event data"))
             }
-            _ => self.observed(obj, dataset, shared, terms),
+            _ => self.observed(obj, dataset, source, shared, terms),
         }
     }
 
@@ -220,7 +258,7 @@ impl Lower<'_, '_> {
             }
             _ => {
                 let variates = self.doc.variates(obj, &[])?;
-                shared.insert(obj, &variates, None)?;
+                shared.insert(self.doc.identity(obj)?, &variates, None)?;
             }
         }
         Ok(())
@@ -230,14 +268,17 @@ impl Lower<'_, '_> {
         &mut self,
         obj: &Value,
         dataset: &Dataset,
+        source: Option<NodeId>,
         shared: Option<&mut FactorSet>,
         terms: &mut Vec<Observation>,
     ) -> Result<()> {
         let axes = dataset.axes().to_vec();
+        let reversed = self.doc.reversed_gaussian(obj, Some(dataset))?;
+        let obj = reversed.as_ref().unwrap_or(obj);
         let law = self.law(obj, &axes)?;
         if let Some(shared) = shared {
-            let observation = self.observation_key(obj, &law, dataset)?;
-            if !shared.insert(obj, &law.variates, Some(observation))? {
+            let observation = self.doc.observation_key(obj, &law.variates, dataset)?;
+            if !shared.insert(self.doc.identity(obj)?, &law.variates, Some(observation))? {
                 return Ok(());
             }
         }
@@ -254,14 +295,22 @@ impl Lower<'_, '_> {
                         "point data axis `{axis}` does not match variate `{variate}`"
                     )));
                 }
-                let value = self.literal(value)?;
-                terms.push(self.event(&law, &BTreeMap::from([(variate, value)]))?);
+                let value = match source {
+                    Some(source) => source,
+                    None => self.literal(value)?,
+                };
+                if let Some(term) = self.bounded_normal_observation(obj, axes, value)? {
+                    terms.push(term);
+                } else {
+                    terms.push(self.event(&law, &BTreeMap::from([(variate, value)]))?);
+                }
             }
             Dataset::Events {
                 axes,
                 entries,
                 weights,
             } => {
+                let table = source.expect("event data have a named source");
                 if law.counts {
                     return Err(invalid("bin-count distributions require binned data"));
                 }
@@ -272,37 +321,36 @@ impl Lower<'_, '_> {
                 {
                     return Err(invalid(format!("event data are missing variate `{name}`")));
                 }
-                if entries.len() > 1
+                let weight_column = weights
+                    .as_ref()
+                    .filter(|w| !w.is_empty())
+                    .map(|_| self.column(table, &super::files::weight_name(axes)));
+                let bounded = if let [v] = law.variates.as_slice()
+                    && !entries.is_empty()
+                {
+                    let x = self.b.self_ref(&self.field(v));
+                    self.bounded_normal_observation(obj, axes, x)?
+                } else {
+                    None
+                };
+                if weight_column.is_some() || bounded.is_some() {
+                    terms.push(self.event_scores(&law, axes, table, weight_column, bounded)?);
+                } else if entries.len() > 1
                     && (law.record || law.variates.len() == 1)
                     && law.coordinates.is_none()
-                    && weights
-                        .as_ref()
-                        .is_none_or(|weights| weights.iter().all(|&weight| weight == 1.0))
                 {
-                    terms.push(self.event_batch(obj, &law, axes, entries)?);
+                    terms.push(self.event_batch(obj, &law, axes, table, entries.len())?);
                 } else {
-                    let mut weighted_scores = Vec::new();
-                    for (index, row) in entries.iter().enumerate() {
-                        let weight = weights.as_ref().map_or(1.0, |w| w[index]);
-                        if weight == 0.0 {
-                            continue;
-                        }
+                    for index in 0..entries.len() {
+                        let i = self.b.lit_int((index + 1) as i64);
                         let coordinates = axes
                             .iter()
-                            .zip(row)
-                            .map(|((name, _), v)| Ok((name.clone(), self.literal(v)?)))
-                            .collect::<Result<_>>()?;
-                        let term = self.event(&law, &coordinates)?;
-                        if weight == 1.0 {
-                            terms.push(term);
-                        } else {
-                            let lp = self.log_value(term);
-                            let weight = self.b.lit_real(weight);
-                            weighted_scores.push(self.b.call("mul", &[weight, lp]));
-                        }
-                    }
-                    if !weighted_scores.is_empty() {
-                        terms.push(Observation::LogPotential(self.sum(&weighted_scores)));
+                            .map(|(name, _)| {
+                                let column = self.column(table, &self.field(name));
+                                (name.clone(), self.b.call("get", &[column, i]))
+                            })
+                            .collect();
+                        terms.push(self.event(&law, &coordinates)?);
                     }
                 }
                 if let Some(rate) = law.rate {
@@ -314,12 +362,14 @@ impl Lower<'_, '_> {
                             "an extended likelihood requires a finite nonnegative sum of event weights",
                         ));
                     }
-                    terms.push(self.extended_count(rate, count));
+                    terms.push(self.extended_count(rate, entries.len(), weight_column));
                 }
             }
-            Dataset::Bins { contents, .. } if law.counts => {
-                terms.push(self.bin_observation(&law, contents)?)
-            }
+            Dataset::Bins { contents, .. } if law.counts => terms.push(self.bin_observation(
+                &law,
+                contents,
+                source.expect("binned data have a named source"),
+            )?),
             Dataset::Bins { .. } => {
                 return Err(invalid(
                     "binned data require a distribution over bin counts",
@@ -330,6 +380,57 @@ impl Lower<'_, '_> {
         Ok(())
     }
 
+    // The weights in the data file control both the event exponents and the
+    // total count. A zero-weight event contributes zero even outside support.
+    fn event_scores(
+        &mut self,
+        law: &Law,
+        axes: &super::axes::Axes,
+        table: NodeId,
+        weights: Option<NodeId>,
+        bounded: Option<Observation>,
+    ) -> Result<Observation> {
+        let mut row = BTreeMap::new();
+        let mut columns = Vec::new();
+        let mut names = Vec::new();
+        for (i, (name, _)) in axes.iter().enumerate() {
+            let input = format!("hs3_event_{i}");
+            row.insert(name.clone(), self.b.self_ref(&input));
+            names.push(input);
+            columns.push(self.column(table, &self.field(name)));
+        }
+        let mut body = if let Some(term) = bounded {
+            let score = self.log_value(term);
+            self.replace(score, &row)
+        } else {
+            let term = self.event(law, &row)?;
+            self.log_value(term)
+        };
+        if let Some(weights) = weights {
+            names.push("hs3_weight".into());
+            columns.push(weights);
+            let w = self.b.self_ref("hs3_weight");
+            let zero = self.b.lit_real(0.0);
+            let abs = self.b.call("abs", &[w]);
+            let nonzero = self.b.call("gt", &[abs, zero]);
+            let scaled = self.b.call("mul", &[w, body]);
+            body = self.b.call("ifelse", &[nonzero, scaled, zero]);
+        }
+        // Broadcast takes one scalar operand per parameter. A tuple of
+        // parameters is valid for weighted, but cannot be broadcast.
+        for symbol in crate::expr::value_references(&self.b, body) {
+            let name = self.b.m.resolve(symbol).to_owned();
+            if !names.contains(&name) {
+                columns.push(self.b.self_ref(&name));
+                names.push(name);
+            }
+        }
+        let f = self.local_function(body, &names);
+        columns.insert(0, f);
+        let values = self.b.call("broadcast", &columns);
+        Ok(Observation::LogPotential(self.b.call("sum", &[values])))
+    }
+
     /// Batch ordinary independent rows so the model size depends on the number of
     /// columns. A conditional shape broadcasts its kernel over the observed covariates.
     fn event_batch(
@@ -337,10 +438,11 @@ impl Lower<'_, '_> {
         obj: &Value,
         law: &Law,
         axes: &super::axes::Axes,
-        rows: &[Vec<Value>],
+        table: NodeId,
+        len: usize,
     ) -> Result<Observation> {
         let mut dependencies = BTreeSet::new();
-        for reference in document::references(obj)? {
+        for reference in self.doc.references(obj)? {
             dependencies.extend(self.doc.variables_of(&reference)?);
         }
         let mut referenced = std::collections::HashSet::new();
@@ -357,13 +459,9 @@ impl Lower<'_, '_> {
         });
 
         let mut columns = BTreeMap::new();
-        for (index, (name, _)) in axes.iter().enumerate() {
+        for (name, _) in axes {
             if law.variates.contains(name) || dependencies.contains(name) {
-                let values = rows
-                    .iter()
-                    .map(|row| self.literal(&row[index]))
-                    .collect::<Result<Vec<_>>>()?;
-                columns.insert(name.clone(), self.b.array(&values));
+                columns.insert(name.clone(), self.column(table, &self.field(name)));
             }
         }
         let point = if law.record {
@@ -379,7 +477,7 @@ impl Lower<'_, '_> {
         };
         let measure = if dependencies.iter().any(|n| columns.contains_key(n)) {
             let params: Vec<_> = dependencies.into_iter().collect();
-            let kernel = self.parameter_function(law.shape, &params);
+            let kernel = self.local_function(law.shape, &params);
             let mut args = Vec::with_capacity(params.len());
             for n in &params {
                 let field = self.field(n);
@@ -400,10 +498,15 @@ impl Lower<'_, '_> {
                 inputs: None,
             }))
         } else {
-            let count = self.b.lit_int(rows.len() as i64);
+            let count = self.b.lit_int(len as i64);
             self.b.call("iid", &[law.shape, count])
         };
         Ok(Observation::Sample { measure, point })
+    }
+
+    fn column(&mut self, table: NodeId, name: &str) -> NodeId {
+        let name = self.b.str_lit(name);
+        self.b.call("get", &[table, name])
     }
 
     fn event(&mut self, law: &Law, row: &BTreeMap<String, NodeId>) -> Result<Observation> {
@@ -456,18 +559,31 @@ impl Lower<'_, '_> {
         }
     }
 
-    fn extended_count(&mut self, rate: NodeId, count: f64) -> Observation {
-        let point = self.b.lit_real(count);
-        let measure = if count.fract() == 0.0 {
-            self.b.call_kw("Poisson", &[("rate", rate)])
+    fn extended_count(
+        &mut self,
+        rate: NodeId,
+        rows: usize,
+        weights: Option<NodeId>,
+    ) -> Observation {
+        if let Some(weights) = weights {
+            let point = self.b.call("sum", &[weights]);
+            let measure = self
+                .b
+                .module_user_call("hepphys", "ContinuedPoisson", &[rate]);
+            Observation::Sample { measure, point }
         } else {
-            self.b
-                .module_user_call("hepphys", "ContinuedPoisson", &[rate])
-        };
-        Observation::Sample { measure, point }
+            let point = self.b.lit_int(rows as i64);
+            let measure = self.b.call_kw("Poisson", &[("rate", rate)]);
+            Observation::Sample { measure, point }
+        }
     }
 
-    fn bin_observation(&mut self, law: &Law, contents: &[f64]) -> Result<Observation> {
+    fn bin_observation(
+        &mut self,
+        law: &Law,
+        contents: &[f64],
+        mut observations: NodeId,
+    ) -> Result<Observation> {
         if contents.iter().any(|&count| count < 0.0) {
             return Err(invalid("Poisson bin counts must be nonnegative"));
         }
@@ -481,17 +597,6 @@ impl Lower<'_, '_> {
         } else {
             law.shape
         };
-        let values = contents
-            .iter()
-            .map(|&count| {
-                if fractional || count >= i64::MAX as f64 {
-                    self.b.lit_real(count)
-                } else {
-                    self.b.lit_int(count as i64)
-                }
-            })
-            .collect::<Vec<_>>();
-        let mut observations = self.b.array(&values);
         if !law.count_dims.is_empty() {
             let dims = law
                 .count_dims
@@ -528,8 +633,17 @@ impl Lower<'_, '_> {
         let mut local = FactorSet::default();
         match kind(obj)? {
             "array_dist" => {
+                let components = factors::array_components(obj)?;
+                // A top-level array has distinct variates. A nested array can
+                // share a constraint with another member of the same union.
+                if shared.is_none()
+                    && let Some(group) = self.constraint_array(&components)?
+                {
+                    terms.push(group);
+                    return Ok(());
+                }
                 let shared = shared.unwrap_or(&mut local);
-                for component in factors::array_components(obj)? {
+                for component in components {
                     self.auxiliary(&component, Some(&mut *shared), depth + 1, terms)?;
                 }
                 return Ok(());
@@ -551,7 +665,7 @@ impl Lower<'_, '_> {
             ));
         }
         if let Some(shared) = shared
-            && !shared.insert(obj, &law.variates, None)?
+            && !shared.insert(self.doc.identity(obj)?, &law.variates, None)?
         {
             return Ok(());
         }
@@ -561,7 +675,11 @@ impl Lower<'_, '_> {
             .map(|name| Ok((name.clone(), self.scalar(&Value::from(name.as_str()))?)))
             .collect::<Result<_>>()?;
         let point = self.event_point(&law, &coordinates)?;
-        if law
+        if !law.record
+            && let Some(term) = self.bounded_normal_observation(obj, &axes, point)?
+        {
+            terms.push(term);
+        } else if law
             .variates
             .iter()
             .all(|name| self.ctx.fixed.contains_key(name))
@@ -578,27 +696,6 @@ impl Lower<'_, '_> {
             terms.push(Observation::LogPotential(score));
         }
         Ok(())
-    }
-
-    fn observation_key(&self, obj: &Value, law: &Law, dataset: &Dataset) -> Result<Value> {
-        let mut used: BTreeSet<_> = law.variates.iter().cloned().collect();
-        if matches!(dataset, Dataset::Events { .. }) {
-            for reference in document::references(obj)? {
-                used.extend(self.doc.variables_of(&reference)?);
-            }
-        }
-        Ok(dataset.observation_key(&law.variates, &used))
-    }
-
-    fn sum(&mut self, terms: &[NodeId]) -> NodeId {
-        match terms {
-            [] => self.b.lit_real(0.0),
-            [term] => *term,
-            _ => {
-                let terms = self.b.array(terms);
-                self.b.call("sum", &[terms])
-            }
-        }
     }
 
     fn model_group(&mut self, terms: &[NodeId]) -> NodeId {

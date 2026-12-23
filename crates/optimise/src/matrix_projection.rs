@@ -82,3 +82,38 @@ pub fn plan_matrix_projection_with_rules(
         column_selector: node(*column)?,
     })
 }
+
+/// Whether fixed paired reads use sufficiently fewer dot products than the full matrix.
+pub fn plan_selected_product(
+    [product, left, right]: [NodeId; 3],
+    [rows, columns]: [NodeId; 2],
+    [m, n, k, pairs]: [u32; 4],
+    rules: &RulePolicy,
+) -> bool {
+    if u64::from(m) * u64::from(n) > i64::MAX as u64 {
+        return false;
+    }
+    let id = |node: NodeId| node.index() as i64;
+    let product_fact = [
+        id(product),
+        id(left),
+        id(right),
+        m.into(),
+        n.into(),
+        k.into(),
+    ];
+    let demand = [id(product), id(rows), id(columns), pairs.into()];
+    integer_plan_rows(
+        "selected_product.egg",
+        include_str!("rules/selected_product.egg"),
+        "selected-product",
+        &[("matrix-product", &product_fact), ("paired-read", &demand)],
+        "paired-dots",
+        rules,
+    )
+    .is_some_and(|plans| {
+        plans
+            .iter()
+            .any(|plan| plan == &[id(left), id(right), id(rows), id(columns)])
+    })
+}

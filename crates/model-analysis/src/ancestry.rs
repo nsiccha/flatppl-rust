@@ -1,5 +1,7 @@
 //! Stochastic ancestors of measures in a typed FlatPPL graph.
 
+use std::collections::HashSet;
+
 use flatppl_core::graph::draw_argument;
 use flatppl_core::{BindingId, CallHead, Module, Node, NodeId, Ref, RefNs, Symbol};
 
@@ -32,8 +34,13 @@ pub fn measure_stochastic_ancestors(
         observed: &[NodeId],
         path: &mut Vec<BindingId>,
         out: &mut Vec<StochasticAncestor>,
-    ) {
-        match m.node(node) {
+        empty: &mut HashSet<NodeId>,
+    ) -> bool {
+        if empty.contains(&node) {
+            return true;
+        }
+        let before = out.len();
+        let complete = match m.node(node) {
             Node::Ref(Ref {
                 ns: RefNs::SelfMod,
                 name,
@@ -45,13 +52,13 @@ pub fn measure_stochastic_ancestors(
                 // conditional on θ. Marginalizing it would score the obs against the
                 // model's prior predictive instead.
                 if m.is_conditioned_input(*name) {
-                    return;
+                    return true;
                 }
                 let Some(bid) = m.binding_by_name(*name) else {
-                    return;
+                    return true;
                 };
                 if path.contains(&bid) {
-                    return; // cyclic definition — stop rather than recurse forever
+                    return false;
                 }
                 path.push(bid);
                 // `declared_binding_rhs`, so a latent an earlier query pinned walks as
@@ -59,15 +66,17 @@ pub fn measure_stochastic_ancestors(
                 // pinned special case: the special case pushed its ancestor without
                 // consulting `observed`, so a SIBLING field's latent counted as an
                 // outside ancestor once pinned, and the record law refused.
-                walk(
+                let complete = walk(
                     m,
                     m.declared_binding_rhs(bid),
                     Some(*name),
                     observed,
                     path,
                     out,
+                    empty,
                 );
                 path.pop();
+                complete
             }
             Node::Call(c) => {
                 // A `draw` IS the stochastic ancestor; no need to look inside it.
@@ -79,23 +88,41 @@ pub fn measure_stochastic_ancestors(
                             prior,
                         });
                     }
-                    return;
+                    return true;
                 }
                 if matches!(c.head, CallHead::Builtin(s) if m.resolve(s) == "lawof") {
-                    return;
+                    return true;
                 }
-                for &arg in c.args.iter() {
-                    walk(m, arg, None, observed, path, out);
+                let mut complete = true;
+                for arg in c
+                    .args
+                    .iter()
+                    .copied()
+                    .chain(c.named.iter().map(|n| n.value))
+                {
+                    complete &= walk(m, arg, None, observed, path, out, empty);
                 }
-                for n in c.named.iter() {
-                    walk(m, n.value, None, observed, path, out);
-                }
+                complete
             }
-            _ => {}
+            _ => true,
+        };
+        // Only a completed empty subtree is independent of the path taken.
+        // Visit nonempty subtrees again to keep draw occurrence order and names.
+        if complete && out.len() == before {
+            empty.insert(node);
         }
+        complete
     }
     let mut out = Vec::new();
-    walk(m, node, None, observed, &mut Vec::new(), &mut out);
+    walk(
+        m,
+        node,
+        None,
+        observed,
+        &mut Vec::new(),
+        &mut out,
+        &mut HashSet::new(),
+    );
     out
 }
 
@@ -106,4 +133,88 @@ pub fn sole_named_ancestor(ancestors: &[StochasticAncestor]) -> Option<(Symbol, 
     rest.iter()
         .all(|other| other == first)
         .then_some((name, first.prior))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flatppl_core::{Binding, BuiltinId, DistId, Scalar, graph};
+
+    #[test]
+    fn shared_deterministic_paths_keep_draw_occurrences_and_attribution() {
+        let mut m = Module::new();
+        let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
+        let one = m.alloc(Node::Lit(Scalar::Real(1.0)));
+        let prior = graph::call(&mut m, BuiltinId::Dist(DistId::Normal), &[zero, one]);
+        let draw = graph::call(&mut m, BuiltinId::Draw, &[prior]);
+        let name = m.intern("z");
+        let binding = m.add_binding(Binding {
+            name,
+            rhs: draw,
+            doc: None,
+            public: false,
+            synthetic: false,
+        });
+        let named = m.alloc(Node::Ref(Ref {
+            ns: RefNs::SelfMod,
+            name,
+        }));
+        let mut fixed = one;
+        for _ in 0..40 {
+            fixed = graph::call(&mut m, BuiltinId::Add, &[fixed, fixed]);
+        }
+        let law = graph::call(&mut m, BuiltinId::Lawof, &[named]);
+        let root = graph::call(&mut m, BuiltinId::Tuple, &[named, fixed, draw, law, named]);
+        m.pin_binding_to_query_point(binding, zero);
+        let named_draw = StochasticAncestor {
+            draw,
+            name: Some(name),
+            prior,
+        };
+        let inline_draw = StochasticAncestor {
+            name: None,
+            ..named_draw
+        };
+        assert_eq!(
+            measure_stochastic_ancestors(&m, root, &[]),
+            [named_draw, inline_draw, named_draw]
+        );
+        assert!(measure_stochastic_ancestors(&m, root, &[draw]).is_empty());
+        m.push_conditioned_inputs(&[name]);
+        assert_eq!(measure_stochastic_ancestors(&m, root, &[]), [inline_draw]);
+    }
+
+    #[test]
+    fn a_cycle_cut_does_not_hide_a_draw_from_another_path() {
+        let mut m = Module::new();
+        let a = m.intern("a");
+        let b = m.intern("b");
+        let [a_ref, b_ref] = [a, b].map(|name| {
+            m.alloc(Node::Ref(Ref {
+                ns: RefNs::SelfMod,
+                name,
+            }))
+        });
+        let zero = m.alloc(Node::Lit(Scalar::Real(0.0)));
+        let one = m.alloc(Node::Lit(Scalar::Real(1.0)));
+        let prior = graph::call(&mut m, BuiltinId::Dist(DistId::Normal), &[zero, one]);
+        let draw = graph::call(&mut m, BuiltinId::Draw, &[prior]);
+        let a_rhs = graph::call(&mut m, BuiltinId::Tuple, &[b_ref, draw]);
+        for (name, rhs) in [(a, a_rhs), (b, a_ref)] {
+            m.add_binding(Binding {
+                name,
+                rhs,
+                doc: None,
+                public: false,
+                synthetic: false,
+            });
+        }
+        let root = graph::call(&mut m, BuiltinId::Tuple, &[a_ref, b_ref]);
+        let expected = StochasticAncestor {
+            draw,
+            name: None,
+            prior,
+        };
+        assert_eq!(measure_stochastic_ancestors(&m, root, &[]), [expected; 2]);
+    }
 }

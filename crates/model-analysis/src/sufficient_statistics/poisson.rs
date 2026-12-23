@@ -1,7 +1,80 @@
-//! A data-centered primitive anchor retains accurate large-count scoring.
+//! Rate projection and data-centered scoring for Poisson factors.
 
-use super::{Expr, Factor, Reducer, map, materialize, num, op, relative_log};
-use flatppl_core::{Dim, Module, NodeId, ScalarType, Type};
+use super::{Expr, Factor, Reducer, call, map, materialize, num, op, per_cell, relative_log};
+use flatppl_core::{Dim, Module, Node, NodeId, Phase, ScalarType, Type};
+
+/// Return a flat rate vector for one additive observed log-likelihood term
+/// in a lowered browser target. Its only live input is the parameter vector.
+pub fn browser_poisson_rates(m: &mut Module, term: NodeId) -> Option<NodeId> {
+    let (law, name, rate, observed, cells) = if let Some(sum) = call(m, term, "sum") {
+        let [cells] = *sum.args else { return None };
+        let factor = per_cell(m, term, &Default::default())?;
+        let [(name, rate)] = *factor.parameters else {
+            return None;
+        };
+        (factor.constructor, name, rate, factor.observed, cells)
+    } else {
+        let [kernel, params, observed] = *call(m, term, "builtin_logdensityof")?.args else {
+            return None;
+        };
+        let Node::Const(law) = m.node(kernel) else {
+            return None;
+        };
+        let [field] = &*call(m, params, "record")?.named else {
+            return None;
+        };
+        (*law, field.name, field.value, observed, term)
+    };
+    if m.resolve(law) != "Poisson"
+        || m.resolve(name) != "rate"
+        || m.phase_of(observed) != Some(Phase::Fixed)
+    {
+        return None;
+    }
+    let rates = match m.type_of(cells)? {
+        Type::Scalar(_) => op("vector", [Expr::Node(rate)]),
+        Type::Array { shape, .. } => {
+            // An iid law uses singleton rate axes broadcast over the observations.
+            let values = if let Type::Array { shape: axes, .. } = m.type_of(rate)?
+                && axes == shape
+                && !shape.contains(&Dim::Dynamic)
+            {
+                Expr::Node(rate)
+            } else {
+                map(
+                    "add",
+                    [
+                        Expr::Node(rate),
+                        op("zeros", [op("sizeof", [Expr::Node(observed)])]),
+                    ],
+                )
+            };
+            flatten(values, shape)?
+        }
+        _ => return None,
+    };
+    Some(materialize(m, rates))
+}
+
+// Map over rows so the last axis varies fastest without unrolling cells.
+pub(super) fn flatten(value: Expr, shape: &[Dim]) -> Option<Expr> {
+    let [first, rest @ ..] = shape else {
+        return None;
+    };
+    if rest.is_empty() {
+        return Some(value);
+    }
+    let Dim::Static(n) = first else { return None };
+    let rows = op("indicesof", [op("zeros", [Expr::Integer((*n).into())])]);
+    let selectors = [Expr::Held(0), Expr::Local]
+        .into_iter()
+        .chain(std::iter::repeat_n(Expr::Constant("all"), rest.len()));
+    let row = flatten(op("get", selectors), rest)?;
+    Some(op(
+        "joinblocks",
+        [super::multivariate::held_cells(row, rows, [value])],
+    ))
+}
 
 pub(super) fn reduce(r: &mut Reducer, m: &mut Module, f: &Factor) -> Option<NodeId> {
     if m.resolve(f.constructor) != "Poisson"

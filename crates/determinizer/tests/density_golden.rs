@@ -523,22 +523,23 @@ lp = logdensityof(mix, [0.5, 0.2])";
     );
 }
 
-// A joint of a Lebesgue and a counting factor has a mixed product reference.
-// Two such components could share it, but no reference here names it, so the
-// superposition refuses rather than add densities against unproven references.
+// A common product reference may have both continuous and discrete factors.
 #[test]
-fn a_superposition_of_mixed_reference_joints_refuses() {
+fn matching_mixed_products_share_their_reference() {
     let src = "\
 mix = superpose(weighted(0.3, joint(Exponential(1.0), Poisson(2.0))), \
 weighted(0.7, joint(Exponential(3.0), Poisson(4.0))))
 lp = logdensityof(mix, [0.5, 2])";
-    let mut m = flatppl_syntax::parse(src).unwrap();
-    let _ = flatppl_infer::infer(&mut m);
-    let err = determinize(&m).expect_err("a mixed product reference must refuse");
-    assert!(
-        err.reason.contains("fixed common reference"),
-        "expected the common-reference refusal, got: {}",
-        err.reason
+    let text = flatppl_syntax::print(&determinize_src(src));
+    assert_eq!(
+        text.matches("builtin_logdensityof(Exponential").count(),
+        2,
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("builtin_logdensityof(Poisson").count(),
+        2,
+        "{text}"
     );
 }
 
@@ -2938,4 +2939,30 @@ fn an_autoinputs_reification_reaching_an_undeclared_placeholder_refuses_to_score
             );
         }
     }
+}
+
+#[test]
+fn score_reused_as_an_observation_stays_shared() {
+    use flatppl_core::{BuiltinId, graph};
+    let mut m = flatppl_syntax::parse("lp = logdensityof(Normal(0, 1), 0.5)").unwrap();
+    let (bid, inner) = m.bindings().map(|(bid, b)| (bid, b.rhs)).next().unwrap();
+    let law = graph::expect_call(&m, inner, BuiltinId::Logdensityof)
+        .unwrap()
+        .args[0];
+    let outer = graph::call(&mut m, BuiltinId::Logdensityof, &[law, inner]);
+    let sum = graph::call(&mut m, BuiltinId::Add, &[inner, outer]);
+    m.set_binding_rhs(bid, sum);
+    let out = flatppl_determinizer::determinize_with_options(
+        &m,
+        &Default::default(),
+        None,
+        &flatppl_determinizer::LoweringOptions {
+            disable_optimizations: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let sum = graph::expect_call(&out, out.binding(bid).rhs, BuiltinId::Add).unwrap();
+    let outer = graph::expect_call(&out, sum.args[1], BuiltinId::BuiltinLogdensityof).unwrap();
+    assert_eq!(sum.args[0], outer.args[2]);
 }

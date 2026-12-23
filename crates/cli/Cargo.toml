@@ -32,7 +32,7 @@ default = ["convert", "infer", "prepare", "fmtlint", "optimise", "determinize", 
 convert = ["dep:flatppl-flatpir", "infer"]
 # `infer` resolves cross-module deps from the cache only (no network), so it
 # links `flatppl-fileaccess` WITHOUT its `net` feature — no TLS stack.
-infer = ["dep:flatppl-infer", "dep:flatppl-flatpir", "dep:flatppl-fileaccess", "flatppl-bundle/source"]
+infer = ["dep:flatppl-infer", "dep:flatppl-flatpir", "flatppl-fileaccess/cache", "flatppl-bundle/source"]
 optimise = ["dep:flatppl-optimise", "infer"]
 # `prepare` is the only network-touching verb: it readies a model for offline use
 # by fetching its remote deps into the cache, so it turns on
@@ -41,7 +41,8 @@ prepare = ["dep:flatppl-fileaccess", "dep:flatppl-flatpir", "flatppl-fileaccess/
 hs3 = ["dep:flatppl-hs3", "dep:flatppl-pyhf", "dep:flatppl-flatpir"]
 formula = ["dep:flatppl-formula", "convert"]
 formula-arrow = ["formula", "flatppl-formula/arrow"]
-fmtlint = ["dep:flatppl-lint"]
+# Lint needs local module resolution, even in the lean formatter build.
+fmtlint = ["dep:flatppl-lint", "dep:flatppl-infer", "dep:flatppl-fileaccess", "flatppl-bundle/source"]
 # `determinize` legalizes a FlatPPL model to the deterministic FlatPDL profile
 # (eliminate the measure layer), refusing constructs it cannot lower. It needs
 # `infer` too: before lowering it assembles the cross-module bundle (resolve
@@ -82,7 +83,7 @@ flatppl-host = { path = "../host", optional = true }
 flatppl-mathdoc = { path = "../mathdoc", optional = true, default-features = false, features = ["document"] }
 # Source resolution + remote cache. `net` (TLS) is enabled only via the `prepare`
 # feature, so `infer` (cache-only) and the lean `flatppl-fmt` stay TLS-free.
-flatppl-fileaccess = { path = "../fileaccess", optional = true }
+flatppl-fileaccess = { path = "../fileaccess", optional = true, default-features = false }
 clap = { workspace = true }
 clap_complete = { workspace = true }
 ariadne = { workspace = true }

@@ -339,6 +339,12 @@ fn converts_through_flatpir_json() {
     );
     let parsed: serde_json::Value = serde_json::from_str(&json).expect("output is valid JSON");
     assert!(parsed.get("%module").is_some(), "got:\n{json}");
+    // Compact: no layout whitespace outside strings, and one final newline.
+    assert_eq!(
+        json,
+        serde_json::to_string(&parsed).unwrap() + "\n",
+        "got:\n{json}"
+    );
 
     // .flatpir.json → FlatPIR
     let status = bin().arg("convert").arg(&js).arg(&pir).status().unwrap();

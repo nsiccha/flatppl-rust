@@ -1831,3 +1831,22 @@ fn equal_loads_share_one_instance() {
     assert_eq!(imported(&alias, "t"), 1);
     assert_eq!(imported(&alias, "prior"), 0);
 }
+
+#[test]
+fn later_score_resolves_imported_truncation_bounds() {
+    let mut bundle = ModuleBundle::new();
+    bundle.insert(
+        "helpers.flatppl",
+        Arc::new(parse("window = interval(-1, 1)")),
+    );
+    let mut model = parse(
+        "h = load_module(\"helpers.flatppl\")\nx = elementof(reals)\ninputs = x\n\
+         outputs = [logdensityof(Normal(0, 1), x), \
+                    logdensityof(normalize(truncate(Normal(0, 1), h.window)), x)]",
+    );
+    let roots = [model.intern("inputs"), model.intern("outputs")];
+    let out = determinize_with_roots(&model, &bundle, Some(&roots)).unwrap();
+    let pir = flatppl_flatpir::write(&out);
+    assert_eq!(pir.matches("builtin_logdensityof").count(), 2);
+    assert!(pir.contains("builtin_touniform"));
+}

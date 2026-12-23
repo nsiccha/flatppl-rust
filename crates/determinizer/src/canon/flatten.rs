@@ -46,8 +46,9 @@ pub(crate) fn flatten_structural(m: &mut Module) -> bool {
                 } else {
                     rebuild_with_children(m, id, &replacements)
                 });
-            } else if let Some(replacement) =
-                project(m, id, &promoted).or_else(|| project_packed(m, id, &promoted))
+            } else if let Some(replacement) = project(m, id, &promoted)
+                .or_else(|| project_packed(m, id, &promoted))
+                .or_else(|| project_slice_element(m, id, &promoted))
             {
                 mapped[id.index()] = Some(replacement);
             } else {
@@ -143,6 +144,85 @@ fn project_packed(m: &mut Module, id: NodeId, promoted: &HashSet<Symbol>) -> Opt
     m.vector_element(container, usize::try_from(index).ok()?)
 }
 
+/// An element read of a slice composes the indices: `get0(get0(x, I), j) -> get0(x, I[j])`,
+/// with either base on either read, for a statically known index vector `I` (a literal
+/// vector, or `indicesof`/`indicesof0` of a fixed-length vector) and a literal in-bounds
+/// `j`. Allocates the direct read, so it is a leaf for this sweep.
+fn project_slice_element(m: &mut Module, id: NodeId, promoted: &HashSet<Symbol>) -> Option<NodeId> {
+    let (outer, [slice, position]) = index_read(m, id)?;
+    let Node::Lit(Scalar::Int(position)) = m.node(position) else {
+        return None;
+    };
+    let position = usize::try_from(position - outer).ok()?;
+    let slice = authored_container(m, slice, promoted);
+    let (inner, [vector, indices]) = index_read(m, slice)?;
+    let index = index_vector_cell(m, authored_container(m, indices, promoted), position)?;
+    let op = if inner == 0 {
+        BuiltinId::Get0
+    } else {
+        BuiltinId::Get
+    };
+    let index = m.alloc(Node::Lit(Scalar::Int(index)));
+    Some(flatppl_core::graph::call(m, op, &[vector, index]))
+}
+
+/// The base and the two arguments of a one-selector `get` (1) or `get0` (0).
+fn index_read(m: &Module, id: NodeId) -> Option<(i64, [NodeId; 2])> {
+    let Node::Call(c) = m.node(id) else {
+        return None;
+    };
+    let base = match c.head {
+        CallHead::Builtin(BuiltinId::Get) => 1,
+        CallHead::Builtin(BuiltinId::Get0) => 0,
+        _ => return None,
+    };
+    let [container, selector] = *c.args else {
+        return None;
+    };
+    c.named.is_empty().then_some((base, [container, selector]))
+}
+
+/// Cell `position` (from 0) of a statically known integer index vector.
+fn index_vector_cell(m: &Module, indices: NodeId, position: usize) -> Option<i64> {
+    if let Node::Packed(flatppl_core::Packed::Int(cells)) = m.node(indices) {
+        return cells.get(position).copied();
+    }
+    let Node::Call(c) = m.node(indices) else {
+        return None;
+    };
+    match c.head {
+        CallHead::Builtin(BuiltinId::Vector) => match m.node(*c.args.get(position)?) {
+            Node::Lit(Scalar::Int(index)) => Some(*index),
+            _ => None,
+        },
+        CallHead::Builtin(op @ (BuiltinId::Indicesof | BuiltinId::Indicesof0)) => {
+            let [value] = *c.args else {
+                return None;
+            };
+            (position < static_length(m, value)?)
+                .then(|| position as i64 + i64::from(op == BuiltinId::Indicesof))
+        }
+        _ => None,
+    }
+}
+
+/// The length of a vector with one static axis.
+fn static_length(m: &Module, value: NodeId) -> Option<usize> {
+    if let Some(flatppl_core::Type::Array { shape, .. }) = m.type_of(value)
+        && let [flatppl_core::Dim::Static(len)] = **shape
+    {
+        return usize::try_from(len).ok();
+    }
+    let zeros = expect_builtin(m, value, "zeros")?;
+    let [count] = *zeros.args else {
+        return None;
+    };
+    match m.node(count) {
+        Node::Lit(Scalar::Int(count)) => usize::try_from(*count).ok(),
+        _ => None,
+    }
+}
+
 /// Resolve a compile-time object tuple without changing canonical RNG tuple
 /// projections, whose shared constructor carries sampling provenance.
 pub(crate) fn project_tuple(m: &Module, id: NodeId, promoted: &HashSet<Symbol>) -> Option<NodeId> {
@@ -169,7 +249,11 @@ pub(crate) fn project_tuple(m: &Module, id: NodeId, promoted: &HashSet<Symbol>) 
 
 /// Follow a bare-name alias chain to the authored container. A declared input
 /// overrides its authored constructor at runtime, so the chain stops there.
-fn authored_container(m: &Module, mut container: NodeId, promoted: &HashSet<Symbol>) -> NodeId {
+pub(crate) fn authored_container(
+    m: &Module,
+    mut container: NodeId,
+    promoted: &HashSet<Symbol>,
+) -> NodeId {
     for _ in 0..m.binding_count() {
         let Node::Ref(Ref {
             ns: RefNs::SelfMod,

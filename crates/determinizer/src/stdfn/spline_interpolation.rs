@@ -5,17 +5,13 @@ use flatppl_core::BuiltinId;
 use flatppl_core::graph;
 
 pub(super) fn lower(m: &mut Module, args: &[NodeId], member: &str) -> Option<(NodeId, NodeId)> {
-    let (x, knots, values, policy) = match args {
-        [x, knots, values] => (*x, *knots, *values, "constant".into()),
-        [x, knots, values, policy] => {
-            let policy = match m.node(resolve_ref(m, *policy).0) {
-                Node::Lit(Scalar::Str(s)) => s.clone(),
-                _ => return None,
-            };
-            (*x, *knots, *values, policy)
-        }
-        _ => return None,
+    let &[x, knots, values, policy] = args else {
+        return None;
     };
+    let Node::Lit(Scalar::Str(policy)) = m.node(resolve_ref(m, policy).0) else {
+        return None;
+    };
+    let policy = policy.clone();
     if !matches!(policy.as_ref(), "constant" | "linear" | "error") {
         return None;
     }

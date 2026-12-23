@@ -15,11 +15,11 @@ fn lower(source: &str) -> Module {
 #[test]
 fn retained_splines_emit_source_products_and_keep_primal_calls() {
     for (member, args, output) in [
-        ("interp_linear", "x, t, y", "curve"),
-        ("interp_cubic", "x, t, y", "curve"),
-        ("interp_pchip", "x, t, y", "curve"),
+        ("interp_linear", r#"x, t, y, "constant""#, "curve"),
+        ("interp_cubic", r#"x, t, y, "constant""#, "curve"),
+        ("interp_pchip", r#"x, t, y, "constant""#, "curve"),
         ("bspline_basis", "x, t, 1", "sum(curve)"),
-        ("bspline_derivative", "x, t, 1", "sum(curve)"),
+        ("bspline_derivative", "x, t, 1, 1", "sum(curve)"),
         ("bspline_integral", "x, 1.5, t, 1", "sum(curve)"),
         ("bspline_penalty", "t, 1, 0", "curve[1, 2]"),
     ] {

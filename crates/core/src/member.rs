@@ -16,6 +16,43 @@ pub enum MemberRef {
     External,
 }
 
+/// §04 standard-module requirements are unions of compatibility ranges.
+pub fn version_satisfies(version: &str, compat: &str) -> bool {
+    fn parts(text: &str) -> Option<([u64; 3], usize)> {
+        let mut version = [0; 3];
+        let mut len = 0;
+        for part in text.trim().split('.') {
+            if !part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            *version.get_mut(len)? = part.parse().ok()?;
+            len += 1;
+        }
+        Some((version, len))
+    }
+
+    let Some((version, _)) = parts(version) else {
+        return false;
+    };
+    let mut matched = false;
+    for requirement in compat.split(',') {
+        let Some((lower, len)) = parts(requirement) else {
+            return false;
+        };
+        // The major, minor or patch is breaking according to the first
+        // nonzero component, limited to the precision of the requirement.
+        let prefix = if lower[0] != 0 || len == 1 {
+            1
+        } else if lower[1] != 0 || len == 2 {
+            2
+        } else {
+            3
+        };
+        matched |= version >= lower && version[..prefix] == lower[..prefix];
+    }
+    matched
+}
+
 impl StdModule {
     /// The module `standard_module(name, version)` names. `None` for an
     /// unknown name or a version the catalogue does not provide.

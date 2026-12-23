@@ -9,7 +9,7 @@ use super::{
 use flatppl_core::{Dim, Module, Node, NodeId, Scalar, ScalarType, Type, ValueSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Atom {
+pub(super) enum Atom {
     Integer(i64),
     Real(u64),
     Boolean(bool),
@@ -28,7 +28,7 @@ struct Column {
     real: bool,
 }
 
-fn literal_atom(value: &Scalar) -> Option<Atom> {
+pub(super) fn literal_atom(value: &Scalar) -> Option<Atom> {
     match value {
         Scalar::Int(value) => Some(Atom::Integer(*value)),
         Scalar::Real(value) if value.is_finite() => Some(Atom::Real(value.to_bits())),
@@ -37,7 +37,7 @@ fn literal_atom(value: &Scalar) -> Option<Atom> {
     }
 }
 
-fn atom(m: &Module, r: &Reducer, id: NodeId, depth: usize) -> Option<Atom> {
+pub(super) fn atom(m: &Module, r: &Reducer, id: NodeId, depth: usize) -> Option<Atom> {
     if depth > 64 {
         return None;
     }

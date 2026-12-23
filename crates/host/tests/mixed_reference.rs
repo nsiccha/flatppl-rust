@@ -15,7 +15,11 @@ fn mixed_density_requires_fixed_atoms_after_callback_substitution()
         None,
         None,
     )?;
-    assert!(moving.compile(&EmitOptions::default()).is_err());
+    let error = moving
+        .compile(&EmitOptions::default())
+        .err()
+        .expect("unbounded input atom");
+    assert!(error.to_string().contains("no density exists"), "{error}");
     let named = context.parse(
         "alpha = external(posreals)\nbeta = external(posreals)\n\
         x = external(reals)\nz = elementof(reals)\n\
@@ -25,6 +29,11 @@ fn mixed_density_requires_fixed_atoms_after_callback_substitution()
         None,
         None,
     )?;
-    named.compile(&EmitOptions::default())?;
+    // A named real kernel ranges over all real locations, even at K(0.0).
+    let error = named
+        .compile(&EmitOptions::default())
+        .err()
+        .expect("moving real kernel");
+    assert!(error.to_string().contains("no density exists"), "{error}");
     Ok(())
 }

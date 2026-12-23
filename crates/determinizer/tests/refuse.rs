@@ -76,8 +76,8 @@ lp = logdensityof(d, [0.5, -0.3, 1.2])";
         "refusal explains the non-scalar component: {err:?}"
     );
     assert!(
-        err.reason.contains("cat-slice"),
-        "refusal points at the missing cat-slice routing: {err:?}"
+        err.reason.contains("unsupported positional joint"),
+        "refusal points at the unsupported positional joint: {err:?}"
     );
 }
 
@@ -103,8 +103,9 @@ lp = logdensityof(d, [0.5, -0.3])";
     let err = determinize(&m)
         .expect_err("a joint component with an unresolved/deferred domain must refuse");
     assert!(
-        err.reason.contains("not confirmed scalar"),
-        "refusal explains the domain kind is not confirmed scalar: {err:?}"
+        err.reason
+            .contains("cannot split the point into the required component shapes"),
+        "refusal explains the missing component shapes: {err:?}"
     );
     assert!(
         err.reason.contains("unknown") || err.reason.contains("deferred"),

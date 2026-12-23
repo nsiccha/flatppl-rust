@@ -32,6 +32,85 @@ pub(crate) fn version(document: &Value) -> Result<Version> {
     }
 }
 
+pub(crate) fn is_root(doc: &Value) -> bool {
+    doc["metadata"]["packages"]
+        .as_array()
+        .is_some_and(|p| p.iter().any(|v| v["name"] == "ROOT"))
+}
+
+/// A data column for the mean can also be a covariate. Prefer x when present.
+pub(crate) fn observes_mean(obj: &Value, observed: impl Fn(&str) -> bool) -> bool {
+    matches!(obj["type"].as_str(), Some("gaussian_dist" | "normal_dist"))
+        && obj["mean"].as_str().is_some_and(&observed)
+        && obj["x"].as_str().is_some_and(|x| !observed(x))
+}
+
+fn has_reverse_pair(doc: &Value) -> bool {
+    let named = |key: &str| {
+        doc[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|obj| Some((obj["name"].as_str()?, obj)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let models = named("distributions");
+    let datasets = named("data");
+    for likelihood in doc["likelihoods"].as_array().into_iter().flatten() {
+        let Some(pdfs) = likelihood["distributions"].as_array() else {
+            continue;
+        };
+        for (i, pdf) in pdfs.iter().enumerate() {
+            if let Some(obj) = pdf.as_str().and_then(|n| models.get(n))
+                && let Some(data) = likelihood["data"][i].as_str().and_then(|n| datasets.get(n))
+                && let Some(axes) = data["axes"].as_array()
+                && observes_mean(obj, |v| axes.iter().any(|a| a["name"] == v))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The legacy emitter has one global observable per distribution. Route ROOT
+/// 0.2 responses through the paired importer. Entries supply the observations
+/// and domains supply the ranges. Drop the redundant snapshot fields and
+/// require the rest of the document to pass the 0.3 checks.
+pub(crate) fn upgrade_root_response(doc: &mut Value) -> bool {
+    let version = doc["metadata"]["hs3_version"].as_str().unwrap_or_default();
+    if !version.starts_with("0.2") || !is_root(doc) || !has_reverse_pair(doc) {
+        return false;
+    }
+
+    fn items<'a>(obj: &'a mut Value, key: &str) -> &'a mut [Value] {
+        obj.get_mut(key)
+            .and_then(Value::as_array_mut)
+            .map_or(&mut [], Vec::as_mut_slice)
+    }
+    for data in items(doc, "data") {
+        if data["type"] == "unbinned" && data["entries"].is_array() {
+            for axis in items(data, "axes")
+                .iter_mut()
+                .filter_map(Value::as_object_mut)
+            {
+                axis.remove("value");
+            }
+        }
+    }
+    for point in items(doc, "parameter_points") {
+        for p in items(point, "parameters")
+            .iter_mut()
+            .filter_map(Value::as_object_mut)
+        {
+            p.remove("min");
+            p.remove("max");
+        }
+    }
+    doc["metadata"]["hs3_version"] = Value::from("0.3");
+    true
+}
+
 /// serde_json::Value normally keeps the last member when a name occurs twice.
 pub(crate) fn parse(text: &str) -> Result<Value> {
     let mut reader = serde_json::Deserializer::from_str(text);

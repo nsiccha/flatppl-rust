@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use flatppl_core::NodeId;
+use flatppl_core::{NodeId, Symbol};
 
 use crate::histfactory::{INTERP_HISTOSYS_DEFAULT, Interpolation};
 use flatppl_convert::Builder;
@@ -24,6 +24,7 @@ pub(crate) fn shifted_nominals(
     nominals: &[String],
     modifiers: &[Vec<Interpolation>],
     pyhf_helpers: Option<&str>,
+    pending: &mut Vec<Pending>,
 ) -> Vec<Shifted> {
     let mut results: Vec<_> = nominals
         .iter()
@@ -37,19 +38,20 @@ pub(crate) fn shifted_nominals(
         for (sample, rows) in modifiers.iter().enumerate() {
             if let Some(row) = rows.first() {
                 let nominal = results[sample].template;
-                results[sample] =
-                    match pyhf_helpers.filter(|_| row.function == INTERP_HISTOSYS_DEFAULT) {
-                        Some(alias) => {
-                            let head = b.module_call(alias, "histosys_shift");
-                            let shift =
-                                b.call("broadcast", &[head, row.lo, nominal, row.hi, row.alpha]);
-                            add_shift(b, nominal, shift)
-                        }
-                        None => Shifted {
-                            template: row.apply(b, nominal),
-                            delta: None,
-                        },
-                    };
+                results[sample] = match pyhf_helpers
+                    .filter(|_| row.function == INTERP_HISTOSYS_DEFAULT)
+                {
+                    Some(alias) => {
+                        let head = b.module_call(alias, "histosys_shift");
+                        let alpha = row.alpha(b);
+                        let shift = b.call("broadcast", &[head, row.lo, nominal, row.hi, alpha]);
+                        add_shift(b, nominal, shift)
+                    }
+                    None => Shifted {
+                        template: row.apply(b, nominal),
+                        delta: None,
+                    },
+                };
             }
         }
         return results;
@@ -70,34 +72,32 @@ pub(crate) fn shifted_nominals(
             .iter()
             .map(|(sample, _)| b.self_ref(&nominals[*sample]))
             .collect();
-        let alpha: Vec<_> = rows.iter().map(|(_, row)| row.alpha).collect();
         let lo = b.array(&lo);
         let lo = b.call("rowstack", &[lo]);
         let hi = b.array(&hi);
         let hi = b.call("rowstack", &[hi]);
         let nominal = b.array(&nominal);
         let nominal = b.call("rowstack", &[nominal]);
-        let alpha = b.array(&alpha);
-        let zero = b.lit_int(0);
-        let one = b.lit_int(1);
-        let alpha = b.call("addaxes", &[alpha, zero, one]);
-        let shifts = match pyhf_helpers.filter(|_| function == INTERP_HISTOSYS_DEFAULT) {
-            Some(alias) => {
-                let head = b.module_call(alias, "histosys_shift");
-                b.call("broadcast", &[head, lo, nominal, hi, alpha])
-            }
-            None => {
-                let head = b.module_call("hepphys", function);
-                let interpolated = b.call("broadcast", &[head, lo, nominal, hi, alpha]);
-                let sub = b.call_head("sub");
-                b.call("broadcast", &[sub, interpolated, nominal])
-            }
-        };
-        let name = b.bind_unique_doc(
-            &format!("{channel}_histosys_shifts"),
-            shifts,
-            "Additive histosys shifts: modifier rows in sample order, bin columns.",
+        // The alphas exist once every channel names its parameters, so the
+        // binding takes its value in `finish`.
+        let name = b.alloc_name(&format!("{channel}_histosys_shifts"));
+        let unset = b.lit_int(0);
+        b.bind_doc(
+            &name,
+            unset,
+            &["Additive histosys shifts: modifier rows in sample order, bin columns."],
         );
+        pending.push(Pending {
+            name: name.clone(),
+            function,
+            helper: pyhf_helpers
+                .filter(|_| function == INTERP_HISTOSYS_DEFAULT)
+                .map(str::to_owned),
+            lo,
+            nominal,
+            hi,
+            params: rows.iter().map(|(_, row)| row.param).collect(),
+        });
         let shifts = b.self_ref(&name);
 
         let mut offset = 0;
@@ -120,6 +120,46 @@ pub(crate) fn shifted_nominals(
         }
     }
     results
+}
+
+/// A batched shifts binding whose alphas wait for every channel.
+pub(crate) struct Pending {
+    name: String,
+    function: &'static str,
+    helper: Option<String>,
+    lo: NodeId,
+    nominal: NodeId,
+    hi: NodeId,
+    params: Vec<Symbol>,
+}
+
+/// Give every batched shifts binding its value once all channels have named
+/// their parameters (see [`crate::alphas::gathered`]).
+pub(crate) fn finish(b: &mut Builder, pending: &[Pending]) {
+    let params: Vec<_> = pending.iter().map(|p| p.params.clone()).collect();
+    let alphas = crate::alphas::gathered(b, "histosys", &params);
+    for (p, alpha) in pending.iter().zip(alphas) {
+        let zero = b.lit_int(0);
+        let one = b.lit_int(1);
+        let alpha = b.call("addaxes", &[alpha, zero, one]);
+        let shifts = match &p.helper {
+            Some(alias) => {
+                let head = b.module_call(alias, "histosys_shift");
+                b.call("broadcast", &[head, p.lo, p.nominal, p.hi, alpha])
+            }
+            None => {
+                let head = b.module_call("hepphys", p.function);
+                let interpolated = b.call("broadcast", &[head, p.lo, p.nominal, p.hi, alpha]);
+                let sub = b.call_head("sub");
+                b.call("broadcast", &[sub, interpolated, p.nominal])
+            }
+        };
+        let name = b.sym(&p.name);
+        let binding =
+            b.m.binding_by_name(name)
+                .expect("bound by shifted_nominals");
+        b.m.set_binding_rhs(binding, shifts);
+    }
 }
 
 fn add_shift(b: &mut Builder, nominal: NodeId, delta: NodeId) -> Shifted {

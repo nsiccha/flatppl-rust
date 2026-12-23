@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
+use flatppl_core::graph::standard_member_of_ref;
 use flatppl_core::{
     BindingId, Call, CallHead, Inputs, Module, NamedKind, Node, NodeId, Phase, Ref, RefNs, Scalar,
     Symbol, Type, ValueSet,
@@ -122,6 +123,9 @@ impl BodyMemo {
                         pending.push(module.binding(binding).rhs);
                     }
                 }
+                // A standard member has a fixed signature for this session.
+                // Its call arguments still contribute to the substitution key.
+                Node::Ref(_) if standard_member_of_ref(module, node).is_some() => continue,
                 Node::Ref(Ref {
                     ns: RefNs::Module(_),
                     ..
@@ -130,7 +134,7 @@ impl BodyMemo {
                     inputs: Some(Inputs::Auto),
                     ..
                 }) => {
-                    // Import resolution and inferred interfaces use enclosing state.
+                    // File imports and inferred interfaces can read enclosing state.
                     return Self {
                         reachable: None,
                         results: Vec::new(),
@@ -443,6 +447,13 @@ impl<'m, 's> Inferencer<'m, 's> {
     /// sees it, and each call would substitute the body again. Fail the binding
     /// before the trace starts.
     fn refuse_recursive_callables(&mut self) {
+        // A lowered gradient can have many bindings sharing the same large
+        // expression. Only build the reference graph if there is a callable
+        // binding to check.
+        let callable = |rhs| matches!(self.module.node(rhs), Node::Call(c) if c.is_reification());
+        if !self.module.bindings().any(|(_, b)| callable(b.rhs)) {
+            return;
+        }
         let bindings: Vec<(BindingId, NodeId)> =
             self.module.bindings().map(|(id, b)| (id, b.rhs)).collect();
         let index: HashMap<BindingId, usize> = bindings
@@ -469,9 +480,8 @@ impl<'m, 's> Inferencer<'m, 's> {
                 self.module.for_each_child(id, |child| stack.push(child));
             }
         }
-        let callable = |i: usize| matches!(self.module.node(bindings[i].1), Node::Call(c) if c.is_reification());
         let mut reported = HashSet::new();
-        for start in (0..bindings.len()).filter(|&i| callable(i)) {
+        for start in (0..bindings.len()).filter(|&i| callable(bindings[i].1)) {
             // A path back to `start` through the reference graph.
             let mut parent = vec![usize::MAX; bindings.len()];
             let mut stack = edges[start].clone();
@@ -531,6 +541,32 @@ impl<'m, 's> Inferencer<'m, 's> {
     }
 
     fn finish_module(&mut self) -> Vec<Diagnostic> {
+        // Check the declared boundary after tracing the whole module. A
+        // substitution at a call site can temporarily make a valid input fixed.
+        for index in 0..self.module.node_count() {
+            let id = flatppl_core::Idx::from_usize(index);
+            if let Node::Call(call) = self.module.node(id)
+                && call.is_reification()
+                && let Some((ty, _)) = self.inferred.get(&id)
+                && !matches!(ty, Type::Failed(_))
+                && let Some(Inputs::Spec(entries)) = &call.inputs
+            {
+                for (_, target) in entries.iter() {
+                    if target.ns == RefNs::SelfMod
+                        && let Some(binding) = self.module.binding_by_name(target.name)
+                        && self.lookup_phase(self.module.binding(binding).rhs) == Some(Phase::Fixed)
+                    {
+                        self.diags.push(Diagnostic::error_at(
+                            id,
+                            format!(
+                                "boundary input `{}` has fixed phase; use a parametric or stochastic node (spec §04)",
+                                self.module.resolve(target.name)
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
         // Level-aware flush into the module's annotation side-tables.
         for (&node, catalogue) in &self.module_catalogue_refs {
             let member = match catalogue.id {
@@ -1836,4 +1872,75 @@ pub(crate) fn join_phase(a: Phase, b: Phase) -> Phase {
         (Parametric, _) | (_, Parametric) => Parametric,
         (Fixed, Fixed) => Fixed,
     }
+}
+
+#[test]
+fn nested_calls_can_reuse_standard_members_but_not_file_imports() {
+    let module = flatppl_syntax::parse(
+        r#"sf = standard_module("special-functions", "0.1")
+lib = load_module("functions.flatppl")
+f(x) = sf.digamma(x)
+g(x) = lib.digamma(x)
+known(x) = f(x) + f(x)
+loaded(x) = g(x) + g(x)
+"#,
+    )
+    .unwrap();
+    let reusable = |name| {
+        let (_, binding) = module
+            .bindings()
+            .find(|(_, b)| module.resolve(b.name) == name)
+            .unwrap();
+        BodyMemo::new(&module, binding.rhs).reachable.is_some()
+    };
+    assert!(reusable("known"));
+    assert!(!reusable("loaded"));
+}
+
+#[test]
+fn standard_member_reuse_distinguishes_ordered_and_named_callbacks() {
+    // Both callbacks have type function(u, v). Only the first admits
+    // positional arguments. The matrix shape alone cannot tell them apart.
+    let mut module = flatppl_syntax::parse(
+        r#"d = standard_module("distances", "0.1")
+u = elementof(cartpow(reals, 2))
+v = elementof(cartpow(reals, 2))
+ordered_distance(u, v) = d.euclidean(u, v)
+named_distance = functionof(d.euclidean(u, v))
+pd(f, x) = d.pairwise_distance(f, x)
+x = [[1.0,2.0], [3.0,4.0]]
+a = pd(ordered_distance, x)
+b = pd(named_distance, x)
+c = pd(ordered_distance, x)
+"#,
+    )
+    .unwrap();
+    let bundle = crate::ModuleBundle::new();
+    let session = InferSession::new(&bundle);
+    let mut inf = Inferencer::new(&mut module, Level::Shape, &session);
+    inf.initialize_module();
+    let mut work = Vec::new();
+    inf.schedule_bindings(&mut work);
+    inf.drain_work(&mut work);
+
+    let (_, binding) = inf
+        .module
+        .bindings()
+        .find(|(_, b)| inf.module.resolve(b.name) == "pd")
+        .unwrap();
+    let Node::Call(call) = inf.module.node(binding.rhs) else {
+        unreachable!()
+    };
+    let memo = &inf.body_memos[&call.args[0]];
+    let interfaces: Vec<_> = memo
+        .results
+        .iter()
+        .flat_map(|result| &result.seeds)
+        .filter_map(|seed| seed.interface.as_ref())
+        .collect();
+    assert_eq!(interfaces.len(), 2, "{interfaces:?}");
+    for interface in &interfaces {
+        assert_eq!(interface.names, ["u", "v"]);
+    }
+    assert_ne!(interfaces[0].ordered, interfaces[1].ordered);
 }

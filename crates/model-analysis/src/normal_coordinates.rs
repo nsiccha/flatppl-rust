@@ -61,6 +61,35 @@ fn used_names(m: &Module) -> HashSet<Symbol> {
     used
 }
 
+// A supplied value may be fixed in the companion unless a retained
+// callable binds it. The boundary must stay parametric even through aliases.
+fn fix_query_inputs(m: &Module, q: &mut Module, inputs: &[NodeId]) {
+    let mut bound = HashSet::new();
+    for index in 0..m.node_count() {
+        if let Node::Call(c) = m.node(NodeId::from_usize(index))
+            && let Some(Inputs::Spec(entries)) = &c.inputs
+        {
+            for (_, r) in entries.iter() {
+                if r.ns == RefNs::SelfMod {
+                    bound.extend(m.alias_target(r.name));
+                }
+            }
+        }
+    }
+    for &input in inputs {
+        let Node::Ref(r) = m.node(input) else {
+            unreachable!()
+        };
+        let target = m.alias_target(r.name).unwrap();
+        if !bound.contains(&target)
+            && let Some(args) = call(m, m.binding(target).rhs, "elementof")
+        {
+            let fixed = op(q, "external", &args);
+            q.set_binding_rhs(target, fixed);
+        }
+    }
+}
+
 fn private_value(m: &mut Module, value: NodeId, used: &mut HashSet<Symbol>) -> NodeId {
     let name = (used.len()..)
         .map(|i| m.intern(&format!("__normal_value_{i}")))
@@ -658,21 +687,7 @@ pub fn prepare_normal_coordinate_at_path(
     }
     let original = binding(m, "outputs").unwrap();
     let mut q = m.clone();
-    // A query argument is a supplied value. Fix its phase in this companion
-    // snapshot, preserving its exact set and binding identity. Otherwise a map
-    // inserted into a callback can turn a formerly fixed capture into an
-    // undeclared parametric input. Retained Auto callbacks refuse rather than
-    // silently retracing their interface after this phase change.
-    for &input in &inputs {
-        let Node::Ref(r) = m.node(input) else {
-            unreachable!()
-        };
-        let target = m.alias_target(r.name).unwrap();
-        if let Some(args) = call(m, m.binding(target).rhs, "elementof") {
-            let fixed = op(&mut q, "external", &args);
-            q.set_binding_rhs(target, fixed);
-        }
-    }
+    fix_query_inputs(m, &mut q, &inputs);
     // Printed companions must not capture a fresh module reference inside an
     // existing lexical binder with the same spelling.
     let used = used_names(m);
@@ -869,6 +884,7 @@ pub fn prepare_normal_coordinates(
 
     let mut q = m.clone();
     let mut used = used_names(m);
+    fix_query_inputs(m, &mut q, &inputs);
     let mut raw_roots = HashMap::new();
     let mut raw_aliases = HashMap::new();
     let mut raw_environment = HashMap::new();
@@ -878,11 +894,6 @@ pub fn prepare_normal_coordinates(
         let Node::Ref(r) = *m.node(input) else {
             unreachable!()
         };
-        let target = m.alias_target(r.name).unwrap();
-        if let Some(args) = call(m, m.binding(target).rhs, "elementof") {
-            let fixed = op(&mut q, "external", &args);
-            q.set_binding_rhs(target, fixed);
-        }
         let alias = (0..)
             .map(|i| q.intern(&format!("__normal_input_{i}")))
             .find(|name| !used.contains(name))

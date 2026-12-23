@@ -114,3 +114,52 @@ fn unit_products_keep_broadcast_expansion_and_promoted_values() {
         );
     }
 }
+
+#[test]
+fn uniform_score_pullbacks_match_the_point_and_the_pushforward_matches_the_score() {
+    use flatppl_core::{Dim, ScalarType, Type};
+
+    for (query, reverse) in [
+        ("gradient(lp,x).x", true),
+        ("untangent(vjp(lp,1.0,x)).x", true),
+        ("jvp(lp,tangent((x=[1.0,2.0,3.0])),x)", false),
+    ] {
+        let source = format!(
+            "x=elementof(cartpow(reals,3))\nlp=logdensityof(Uniform(stdsimplex(3)),x)\ninputs=x\noutputs={query}"
+        );
+        let mut m = flatppl_syntax::parse(&source).unwrap();
+        let diagnostics = flatppl_infer::infer(&mut m);
+        assert!(
+            diagnostics.iter().all(|d| d.severity != Severity::Error),
+            "{diagnostics:?}"
+        );
+        let prepared = flatppl_determinizer::prepare_graph_requests(
+            &m,
+            &ModuleBundle::new(),
+            None,
+            &Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
+        let mut out = flatppl_autodiff::lower_graph_requests(&prepared).unwrap();
+        prepare_source(&mut out);
+        let text = flatppl_syntax::print(&out);
+        let result = lower(&text);
+        let output = result
+            .binding(
+                result
+                    .binding_by_name(result.symbol("outputs").unwrap())
+                    .unwrap(),
+            )
+            .rhs;
+        let ty = result.type_of(output);
+        if reverse {
+            assert!(
+                matches!(ty, Some(Type::Array {shape, ..}) if shape.as_ref() == [Dim::Static(3)]),
+                "{text}"
+            );
+        } else {
+            assert_eq!(ty, Some(&Type::Scalar(ScalarType::Real)), "{text}");
+        }
+    }
+}

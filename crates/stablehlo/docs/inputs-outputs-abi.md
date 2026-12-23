@@ -94,9 +94,8 @@ results for multiple outputs).
 
 A record-valued output — a `record(...)`, a §07 table reduction such as
 `sum(data)`, a table row `data[i]` — contributes **one result per tensor leaf,
-depth-first in declared field order**, the same flattening the inputs use. The
-CLI writes no metadata, so this order is the ABI. `flatppl-host`'s query
-`Schema` records the field path of each leaf:
+depth-first in declared field order**, the same flattening the inputs use.
+`flatppl-host` records each leaf's path in the query `Schema`.
 
 ```
 data = elementof(cartpow(cartprod(x = reals, y = reals), 4))
@@ -110,6 +109,27 @@ func.func @logdensity(%arg0: tensor<4xf32>, %arg1: tensor<4xf32>)
 ```
 
 The results are `m.x`, `m.y`, `first.x`, `first.y`.
+
+### Machine-readable signature
+
+Use `flatppl stablehlo model.flatppl --metadata abi.json -o model.mlir`
+in logdensity mode. The emitter writes the function name (`entry`) and
+the ordered `inputs` and `outputs` as JSON. Each leaf has a dotted `name`,
+a physical `dtype` and a `shape`. A scalar has shape `[]`.
+A runtime dimension uses `null`. A tuple path uses one-based positions.
+
+For a declared `x = external(cartpow(reals, [n, 2]))` with an input `n`,
+the input entry for `x` at double precision is
+
+```json
+{"name":"x","dtype":"f64","shape":[null,2],"extent_inputs":["n",null],"parameter":false}
+```
+
+An `extent_inputs` entry names a scalar input used directly as an axis
+length. A `null` entry carries no such constraint. The `parameter` flag
+marks leaves of `elementof` inputs. With `--ad-wrt`, the output list also
+includes the derivative leaves. The separate `runtime_status` entry is
+either `null` or an object with `index`, `dtype`, `shape` and `codes`.
 
 ## Random states (`--mode sample`)
 

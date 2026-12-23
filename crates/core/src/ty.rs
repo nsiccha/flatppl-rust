@@ -427,6 +427,7 @@ impl ValueSet {
                 (_, Dim::Dynamic) => None,
             },
             ValueSet::CartProd(parts) => parts.iter().map(ValueSet::chart_deficit).sum(),
+            ValueSet::RecordSet(fields) => fields.iter().map(|(_, set)| set.chart_deficit()).sum(),
             _ => Some(0),
         }
     }

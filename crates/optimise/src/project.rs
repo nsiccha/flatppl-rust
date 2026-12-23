@@ -1,7 +1,7 @@
 //! Project typed expressions, retaining the original arena identity of every boundary.
 
 use crate::engine::{self, Fact, FactArg, Term};
-use crate::fixed_poisson::Partition;
+use crate::fixed_counts::{self, Partition};
 use crate::selectors::{self, Selectors};
 use crate::types::{TypeFacts, dimensions, fact};
 use crate::{Dtype, Profile, RulePolicy, Stage, Target, concat, conjugacy, gaussian};
@@ -378,6 +378,7 @@ struct Project<'a> {
     concats: Vec<(usize, concat::Witness, Vec<usize>)>,
     poisson: Vec<(usize, usize, Partition)>,
     fixed_poisson: bool,
+    fixed_counts: bool,
     glm_operands: HashSet<NodeId>,
     glm_shaped: HashSet<usize>,
     /// StableHLO projects only the calls of a law with a link parameter by
@@ -402,6 +403,9 @@ impl<'a> Project<'a> {
             selectors: Selectors::default(),
             concats: vec![],
             poisson: vec![],
+            fixed_counts: sufficient_statistics
+                && profile == Profile::Portable
+                && stage == Stage::Lowered,
             glm_shaped: HashSet::new(),
             linked: if matches!(profile, Profile::StableHlo { .. }) && stage == Stage::Lowered {
                 crate::lowered::linked_nodes(m)
@@ -663,6 +667,57 @@ impl<'a> Project<'a> {
         false
     }
 
+    fn count_fact(&self, cells: usize) -> Option<Fact> {
+        let Term::Call(law, args) = &self.terms[cells] else {
+            return None;
+        };
+        let [params, y] = *args.as_slice() else {
+            return None;
+        };
+        let family = law.strip_prefix("broadcast.density.")?;
+        let Term::Call(record, fields) = &self.terms[params] else {
+            return None;
+        };
+        let (n, p) = match (family, record.as_str(), fields.as_slice()) {
+            ("Binomial", "broadcast.record.kn.kp" | "broadcast.record.fn.fp", &[n, p])
+            | ("Binomial", "broadcast.record.kp.kn" | "broadcast.record.fp.fn", &[p, n]) => {
+                (Some(self.origins[n]), p)
+            }
+            ("Bernoulli" | "Geometric", "broadcast.record.kp" | "broadcast.record.fp", &[p]) => {
+                (None, p)
+            }
+            _ => return None,
+        };
+        let p = match &self.terms[p] {
+            Term::Call(op, xs) if op == "vector" && xs.len() == 1 => xs[0],
+            _ => p,
+        };
+        if self.m.type_of(self.origins[p])? != &Type::Scalar(ScalarType::Real) {
+            return None;
+        }
+        let (yes, no, coefficient) =
+            fixed_counts::totals(self.m, family, n, self.origins[y], |id| {
+                self.cuts.resolve(self.m, id)
+            })?;
+        let (law, outcome) = if family == "Geometric" {
+            ("density.Geometric", 0)
+        } else {
+            ("density.Bernoulli", 1)
+        };
+        Some(fact(
+            "fixed-trials",
+            cells,
+            [
+                FactArg::Expr(p),
+                FactArg::Str(law),
+                FactArg::Int(outcome),
+                FactArg::Int((yes as f64).to_bits() as i64),
+                FactArg::Int((no as f64).to_bits() as i64),
+                FactArg::Int(coefficient.to_bits() as i64),
+            ],
+        ))
+    }
+
     fn project(&mut self, id: NodeId, depth: usize) -> Option<usize> {
         let i = self.project_node(id, depth)?;
         if self.glm_operands.contains(&id) || glm_node(self.m, id, self.profile) {
@@ -863,6 +918,14 @@ impl<'a> Project<'a> {
                     }
                     _ => {}
                 }
+            }
+            if self.fixed_counts
+                && let Term::Call(head, children) = term
+                && head == "sum"
+                && let [cells] = children.as_slice()
+                && let Some(summary) = self.count_fact(*cells)
+            {
+                self.facts.push(summary);
             }
             if self.fixed_poisson
                 && let Term::Call(head, children) = term
@@ -1226,6 +1289,12 @@ pub(super) fn optimise(
         outputs,
         roots,
     } = prepare(m, names, profile, stage, sufficient_statistics)?;
+    if lowered
+        && rules.disables_ruleset("links")
+        && !project.facts.iter().any(|f| f.name == "fixed-trials")
+    {
+        return None;
+    }
     let transposed_cells = project.transposed_cells();
     let affine_transports = gaussian::partial_transports(&project.facts);
     let vector_selectors = match profile {

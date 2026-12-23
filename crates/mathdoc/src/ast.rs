@@ -419,6 +419,11 @@ impl Math {
             }
             other => other,
         };
+        let op = Math::product_op(&lhs, &rhs);
+        Math::binary(op, lhs, rhs)
+    }
+
+    pub(crate) fn product_op(lhs: &Math, rhs: &Math) -> BinOp {
         // Juxtaposition needs symbols that separate by themselves (`2x`,
         // `β xᵢ`). A multi-letter name on either side would fuse with its
         // neighbour (`cpar`, `c exp(−x)` without a gap), so it takes a dot.
@@ -427,12 +432,11 @@ impl Math {
             || (lhs.ends_with_number() && rhs.starts_with_number())
             || lhs.ends_with_word()
             || rhs.starts_with_word();
-        let op = if explicit {
+        if explicit {
             BinOp::Dot
         } else {
             BinOp::Juxtapose
-        };
-        Math::binary(op, lhs, rhs)
+        }
     }
 
     /// Multiplication with an explicit `·` (measures: `w · M`).

@@ -5,8 +5,8 @@
 //! `flatppl-hs3` and `flatppl-formula` importers + the `flatppl-syntax` printer, and the
 //! `flatppl-mathdoc` math renderer), built to wasm and consumed in-browser by
 //! the web gallery's "Convert to FlatPPL" command and by the viewer's Math
-//! pane. The logic lives in the libraries; this crate only adapts
-//! string-in / string-out to the JS boundary.
+//! pane. The libraries handle conversion. This crate passes source text,
+//! JSON and ZIP bytes across the JS boundary.
 //!
 //! It is the **browser member of the host-binding family** — the same
 //! library crates also link into PyO3 / jlrs / cxx hosts (see the workspace
@@ -18,11 +18,15 @@
 //! a host build.
 
 pub mod bundle;
+mod identity;
 pub use bundle::{ZipBundle, pack_bundle};
+pub use identity::graph_hash_str;
 mod derivatives;
 pub use derivatives::expand_derivatives_str;
 mod inference;
 pub use inference::prepare_inference_target_str;
+mod optimise;
+pub use optimise::optimise_source_str;
 
 /// Convert a model document to FlatPPL source text.
 ///
@@ -49,6 +53,17 @@ pub fn convert_str(input: &str, from: &str, to: &str) -> Result<String, String> 
         }
     };
     Ok(flatppl_syntax::print(&module))
+}
+
+/// Keep the same workspace layout as `flatppl convert --from hs3 model.json model.zip`.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn hs3_archive(input: &str) -> Result<Vec<u8>, String> {
+    let (converted, mut files) =
+        flatppl_hs3::read_hs3_workspace(input, flatppl_hs3::Hs3Mode::RootCompatible)
+            .map_err(|e| format!("hs3 import: {e}"))?;
+    let source = flatppl_syntax::print(&converted.module);
+    files.insert("main.flatppl".into(), source.into_bytes());
+    flatppl_bundle::pack(files, flatppl_bundle::Compression::Deflated).map_err(|e| e.to_string())
 }
 
 /// Import a formula as an unbound source template, prepared training constants,
@@ -86,6 +101,43 @@ pub fn prepare_formula_str(recipe: &str, data_ipc: &[u8], mode: &str) -> Result<
     let data =
         flatppl_formula::prepare_data(&recipe, &table, mode).map_err(|error| error.to_string())?;
     serde_json::to_string(&data).map_err(|error| error.to_string())
+}
+
+/// Read a local table for preview and column overrides before formula import.
+pub fn formula_table_str(format: &str, bytes: &[u8]) -> Result<String, String> {
+    let table = match format {
+        "arrow" => {
+            flatppl_formula::Table::from_arrow_ipc(bytes).map_err(|error| error.to_string())?
+        }
+        "json" => flatppl_formula::read_json_table(
+            std::str::from_utf8(bytes).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?,
+        _ => return Err(format!("unknown table format '{format}'")),
+    };
+    serde_json::to_string(&table).map_err(|error| error.to_string())
+}
+
+/// Produce an editable, file-backed module using the same binding as the CLI.
+pub fn formula_files_str(input: &str, source: &str) -> Result<String, String> {
+    #[derive(serde::Serialize)]
+    struct Files {
+        source: String,
+        data: serde_json::Value,
+        recipe: flatppl_formula::Recipe,
+        info: flatppl_formula::ModelInfo,
+    }
+    let converted = convert_formula(input, None)?;
+    let (module, data) = converted
+        .with_data_source(source)
+        .map_err(|error| error.to_string())?;
+    serde_json::to_string(&Files {
+        source: flatppl_syntax::print(&module),
+        data,
+        recipe: converted.recipe,
+        info: converted.info,
+    })
+    .map_err(|error| error.to_string())
 }
 
 fn convert_formula(
@@ -128,9 +180,8 @@ pub fn export_math_str(request: &str) -> Result<String, String> {
     flatppl_mathdoc::json::export_math(request)
 }
 
-/// The wasm/JS boundary. Conversion, formula preparation and math functions
-/// return strings carrying the same source/JSON contracts as their Rust cores; a
-/// returned `Err` becomes a JavaScript `Error` object carrying the message.
+/// The wasm/JS boundary. HS3 workspace imports return ZIP bytes. Other
+/// operations return source or JSON. Errors become JavaScript exceptions.
 #[cfg(target_arch = "wasm32")]
 mod wasm {
     use wasm_bindgen::prelude::*;
@@ -138,6 +189,11 @@ mod wasm {
     #[wasm_bindgen]
     pub fn convert(input: &str, from: &str, to: &str) -> Result<String, JsError> {
         super::convert_str(input, from, to).map_err(|e| JsError::new(&e))
+    }
+
+    #[wasm_bindgen]
+    pub fn import_hs3(input: &str) -> Result<Vec<u8>, JsError> {
+        super::hs3_archive(input).map_err(|e| JsError::new(&e))
     }
 
     #[wasm_bindgen]
@@ -151,8 +207,23 @@ mod wasm {
     }
 
     #[wasm_bindgen]
+    pub fn optimise_source(request: &str) -> Result<String, JsError> {
+        super::optimise_source_str(request).map_err(|error| JsError::new(&error))
+    }
+
+    #[wasm_bindgen]
     pub fn import_formula(input: &str, data_ipc: Option<Vec<u8>>) -> Result<String, JsError> {
         super::import_formula_str(input, data_ipc.as_deref()).map_err(|error| JsError::new(&error))
+    }
+
+    #[wasm_bindgen]
+    pub fn formula_table(format: &str, bytes: &[u8]) -> Result<String, JsError> {
+        super::formula_table_str(format, bytes).map_err(|error| JsError::new(&error))
+    }
+
+    #[wasm_bindgen]
+    pub fn formula_files(input: &str, source: &str) -> Result<String, JsError> {
+        super::formula_files_str(input, source).map_err(|error| JsError::new(&error))
     }
 
     #[wasm_bindgen]
@@ -163,6 +234,16 @@ mod wasm {
     #[wasm_bindgen]
     pub fn export_math(request: &str) -> Result<String, JsError> {
         super::export_math_str(request).map_err(|e| JsError::new(&e))
+    }
+
+    #[wasm_bindgen]
+    pub fn input_digest(bytes: &[u8]) -> String {
+        flatppl_graph_hash::digest_bytes(bytes)
+    }
+
+    #[wasm_bindgen]
+    pub fn graph_hash(request: &str) -> Result<String, JsError> {
+        super::graph_hash_str(request).map_err(|error| JsError::new(&error))
     }
 
     #[wasm_bindgen]
@@ -183,6 +264,21 @@ mod tests {
         let source = r#"{"metadata":{"hs3_version":"0.3"},"distributions":[{"name":"g","type":"gaussian_dist","x":"x","mean":"mu","sigma":1}],"likelihoods":[{"name":"L","distributions":["g"],"data":[0]}]}"#;
         let out = convert_str(source, "hs3", "flatppl").unwrap();
         assert!(out.contains("L = likelihoodof("), "{out}");
+    }
+
+    #[test]
+    fn hs3_archive_loads_the_observation_from_its_own_data_file() {
+        let input = r#"{
+          "metadata":{"hs3_version":"0.3"},
+          "distributions":[{"name":"g","type":"gaussian_dist","x":"x","mean":"mu","sigma":1}],
+          "data":[{"name":"obs","type":"point","value":2.5}],
+          "likelihoods":[{"name":"L","distributions":["g"],"data":["obs"]}]
+        }"#;
+        let bytes = super::hs3_archive(input).unwrap();
+        let archive = super::ZipBundle::open("example.zip", &bytes).unwrap();
+        let source = String::from_utf8(archive.read("main.flatppl").unwrap()).unwrap();
+        assert!(source.contains(r#"load_data("data/obs.json""#), "{source}");
+        assert_eq!(archive.read("data/obs.json").unwrap(), b"2.5");
     }
 
     #[test]

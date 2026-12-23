@@ -181,6 +181,29 @@ pub(super) fn linked_law(terms: &[crate::engine::Term], term: &crate::engine::Te
                 && fields.iter().any(|&field| link_term(terms, field).is_some()))
 }
 
+/// The module trigger sees dead nodes and can follow references across a
+/// projection boundary. Check the surviving terms before loading the rules.
+pub(super) fn link_candidate(terms: &[crate::engine::Term], term: &crate::engine::Term) -> bool {
+    use crate::engine::Term;
+    if linked_law(terms, term) || reduced_log_rate_term(terms, term) {
+        return true;
+    }
+    let Term::Call(head, children) = term else {
+        return false;
+    };
+    // The guard and gather rules can also fire outside a density.
+    match (
+        head.strip_prefix("broadcast.").unwrap_or(head),
+        children.as_slice(),
+    ) {
+        ("ifelse", &[_, _, x]) | ("get" | "get0", &[x, _]) => link_term(terms, x).is_some(),
+        ("log", &[x]) => {
+            matches!(&terms[x], Term::Call(op, _) if op == "ifelse" || op == "broadcast.ifelse")
+        }
+        _ => false,
+    }
+}
+
 /// The link of a projected term, through a reducer's guard with a literal.
 fn link_term(terms: &[crate::engine::Term], mut id: usize) -> Option<&'static str> {
     use crate::engine::Term;
@@ -402,23 +425,42 @@ fn link_family(family: &str) -> bool {
         .any(|(_, families)| families.contains(&family))
 }
 
-/// Whether a loaded lowered ruleset can match a density in the module: a law
-/// of one of its families with a link parameter.
-pub(super) fn trigger(m: &Module, rules: &RulePolicy) -> bool {
+fn count_sum(m: &Module, call: &Call) -> bool {
+    let [cells] = *call.args else {
+        return false;
+    };
+    matches!(m.node(cells), Node::Call(call)
+        if builtin(m, call) == Some("broadcast")
+        && matches!(call.args.as_ref(), [op, law, _, _]
+            if constant(m, *op) == Some("builtin_logdensityof")
+            && matches!(constant(m, *law), Some("Binomial" | "Bernoulli" | "Geometric"))))
+}
+
+pub(super) fn has_counts(m: &Module) -> bool {
+    (0..m.node_count()).any(|i| {
+        matches!(m.node(NodeId::from_usize(i)), Node::Call(c)
+        if builtin(m, c) == Some("sum") && count_sum(m, c))
+    })
+}
+
+/// Whether a loaded lowered ruleset can match a density in the module.
+pub(super) fn trigger(m: &Module, rules: &RulePolicy, sufficient_statistics: bool) -> bool {
+    let counts = sufficient_statistics && rules.enables_ruleset("fixed-counts");
     let families: Vec<&str> = RULESETS
         .iter()
         .filter(|(ruleset, _)| rules.enables_ruleset(ruleset))
         .flat_map(|(_, families)| families.iter().copied())
         .collect();
-    !families.is_empty()
+    (counts || !families.is_empty())
         && (0..m.node_count()).any(|i| {
-            if reduced_log_rate(m, NodeId::from_usize(i)) {
+            if !families.is_empty() && reduced_log_rate(m, NodeId::from_usize(i)) {
                 return true;
             }
             let Node::Call(c) = m.node(NodeId::from_usize(i)) else {
                 return false;
             };
             match (builtin(m, c), c.args.as_ref()) {
+                (Some("sum"), _) if counts => count_sum(m, c),
                 (Some("builtin_logdensityof"), [family, params, _]) => {
                     constant(m, *family).is_some_and(|f| families.contains(&f))
                         && has_link_field(m, *params)

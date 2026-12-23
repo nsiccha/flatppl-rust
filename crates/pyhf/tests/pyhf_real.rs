@@ -80,8 +80,8 @@ fn multichan_old_converts() {
     assert!(
         text.contains("staterror_channel1_delta = [0.05, 0.1]")
             && text.contains(
-                "staterror_channel1_constraint = \
-                 functionof(broadcast(Normal, staterror_channel1, staterror_channel1_delta))"
+                "broadcast(Normal, cat([syst1], [syst2], [syst3], [lumi], staterror_channel1), \
+                 cat([1.0], [1.0], [1.0], [0.1], staterror_channel1_delta))"
             ),
         "expected a Gaussian staterror constraint with sigma [0.05, 0.1], got:\n{text}"
     );

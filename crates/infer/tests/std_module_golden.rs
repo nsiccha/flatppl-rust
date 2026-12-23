@@ -8,7 +8,7 @@
 //! These models are built from the real surface form so the parser lowering
 //! to `RefNs::Module` is exercised end to end. No fixtures are read.
 
-use flatppl_core::{Dim, Mass, ScalarType, Type, ValueSet};
+use flatppl_core::{Dim, Mass, Phase, ScalarType, Type, ValueSet};
 use flatppl_infer::{Level, ModuleBundle, Severity, infer_module};
 
 /// Parse `src`, infer at `level` with an empty bundle (standard modules are
@@ -43,6 +43,81 @@ fn errors(diags: &[flatppl_infer::Diagnostic]) -> Vec<&flatppl_infer::Diagnostic
         .iter()
         .filter(|d| d.severity == Severity::Error)
         .collect()
+}
+
+#[test]
+fn repeated_standard_calls_keep_the_argument_shape() {
+    let source = r#"sf = standard_module("special-functions", "0.1")
+f(x) = sf.erf.(x)
+g(x) = f(x) + f(x)
+pair = g([1.0, 2.0])
+triple = g([1.0, 2.0, 3.0])
+"#;
+    let (module, diagnostics) = infer_src(source, Level::Shape);
+    assert!(errors(&diagnostics).is_empty(), "{diagnostics:?}");
+    for (name, n) in [("pair", 2), ("triple", 3)] {
+        assert_eq!(
+            binding_ty(&module, name),
+            Some(&Type::Array {
+                shape: Box::new([Dim::Static(n)]),
+                elem: Box::new(Type::Scalar(ScalarType::Real)),
+            })
+        );
+    }
+}
+
+#[test]
+fn repeated_standard_calls_keep_the_argument_phase() {
+    let source = r#"sf = standard_module("special-functions", "0.1")
+f(x) = sf.erf(x)
+g(x) = f(x) + f(x)
+t = elementof(reals)
+c ~ Normal(0.0, 1.0)
+a = g(1.0)
+b = g(t)
+d = g(c)
+e = g(2.0)
+"#;
+    let (module, diagnostics) = infer_src(source, Level::Shape);
+    assert!(errors(&diagnostics).is_empty(), "{diagnostics:?}");
+    for (name, phase) in [
+        ("a", Phase::Fixed),
+        ("b", Phase::Parametric),
+        ("d", Phase::Stochastic),
+        ("e", Phase::Fixed),
+    ] {
+        let (_, binding) = module
+            .bindings()
+            .find(|(_, b)| module.resolve(b.name) == name)
+            .unwrap();
+        assert_eq!(module.phase_of(binding.rhs), Some(phase), "{name}");
+    }
+}
+
+#[test]
+fn repeated_standard_calls_accept_lambda_and_member_distances() {
+    let source = r#"d = standard_module("distances", "0.1")
+pd(f, x) = d.pairwise_distance(f, x)
+g(f, x) = pd(f, x) .+ pd(f, x)
+pair = [[1.0, 2.0], [3.0, 4.0]]
+triple = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+a = g((u, v) -> d.euclidean(u, v), triple)
+b = g((u, v) -> d.euclidean(u, v), pair)
+c = g(d.euclidean, triple)
+e = g(d.euclidean, pair)
+"#;
+    let (module, diagnostics) = infer_src(source, Level::Shape);
+    assert!(errors(&diagnostics).is_empty(), "{diagnostics:?}");
+    for (name, n) in [("a", 3), ("b", 2), ("c", 3), ("e", 2)] {
+        assert_eq!(
+            binding_ty(&module, name),
+            Some(&Type::Array {
+                shape: Box::new([Dim::Static(n), Dim::Static(n)]),
+                elem: Box::new(Type::Scalar(ScalarType::Real)),
+            }),
+            "{name}"
+        );
+    }
 }
 
 #[test]

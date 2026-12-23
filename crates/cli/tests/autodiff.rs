@@ -30,10 +30,7 @@ fn autodiff_emits_flatppl_only_when_requested() {
 
     let derivative = run("autodiff");
     assert!(derivative.contains("offset = 2.0 * 3.0"), "{derivative}");
-    assert!(
-        derivative.contains("d_x = 1.0 * x + 1.0 * x"),
-        "{derivative}"
-    );
+    assert!(derivative.contains("d_x = x + x"), "{derivative}");
     assert!(flatppl_syntax::parse(&derivative).is_ok(), "{derivative}");
     let plain = run("determinize");
     assert!(plain.contains("offset = 6.0"), "{plain}");
@@ -327,4 +324,133 @@ fn explain_rules_reports_the_requested_keys_on_stderr() {
             .any(|line| line == "rule\tPullback\tsqrt\t1\t0"),
         "{forward}"
     );
+}
+
+/// Source AD has no rules for the retained pyhf helpers, so a source
+/// derivative reads their portable bodies. The value module keeps the calls.
+#[test]
+fn stablehlo_source_derivatives_expand_pyhf_helpers() {
+    let dir = common::Scratch::new("pyhf-source-derivative");
+    let model = dir.path("model.flatppl");
+    std::fs::write(
+        &model,
+        "pyhf = standard_module(\"pyhf-helpers\", \"0.1\")\n\
+         theta = elementof(cartpow(reals, 3))\n\
+         a = theta[1]\nh = theta[2]\nk = theta[3]\n\
+         n1 = [1.0, 2.0]\nn2 = [3.0, 4.0]\n\
+         delta = pyhf.histosys_shift.([0.5, 1.5], n1, [1.5, 2.5], h)\n\
+         f = pyhf.normsys_factor(0.9, 1.1, k)\n\
+         shifts = array(cat(delta, fill(0.0, 2)), [2, 1, 2], [1, 2, 3])\n\
+         factors = array(cat(fill(a, 2), fill(f, 2)), [2, 1, 2], [1, 2, 3])\n\
+         inputs = theta\n\
+         outputs = sum(pyhf.expected_counts(pyhf.sample_yields(rowstack([n1, n2]), shifts, factors)))\n",
+    )
+    .unwrap();
+    for mode in ["gradient", "jvp", "vjp"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_flatppl"))
+            .arg("stablehlo")
+            .arg(&model)
+            .args(["--dtype", "f64", "--ad-mode", mode, "--ad-wrt", "theta"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[cfg(feature = "stablehlo")]
+#[test]
+fn dynamic_observation_gradients_keep_their_tensor_signature() {
+    let dir = common::Scratch::new("dynamic-observations");
+    let model = dir.path("model.flatppl");
+    let metadata = dir.path("signature.json");
+    for (param, source, shape) in [
+        (
+            "mu",
+            r#"data = external(cartpow(cartprod(y = reals), n))
+mu = elementof(reals)
+score(y, m) = logdensityof(Normal(m, 1.0), y)
+total = sum(broadcast(score, data.y, mu))
+inputs = (n, data, mu)"#,
+            serde_json::json!([]),
+        ),
+        (
+            "beta",
+            r#"x = external(cartpow(reals, [n, 2]))
+counts = external(cartpow(nonnegintegers, n))
+beta = elementof(cartpow(reals, 2))
+score(rate, y) = logdensityof(Poisson(rate), y)
+total = sum(broadcast(score, exp.(x * beta), counts))
+inputs = (n, x, beta, counts)"#,
+            serde_json::json!([2]),
+        ),
+    ] {
+        std::fs::write(
+            &model,
+            format!("n = external(posintegers)\n{source}\noutputs = total\n"),
+        )
+        .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_flatppl"))
+            .arg("stablehlo")
+            .arg(&model)
+            .args([
+                "--dtype",
+                "f64",
+                "--ad-wrt",
+                param,
+                "--restrict-enzyme-compatible=false",
+                "--metadata",
+            ])
+            .arg(&metadata)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let abi: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&metadata).unwrap()).unwrap();
+        assert_eq!(abi["inputs"][1]["extent_inputs"][0], "n");
+        assert_eq!(abi["inputs"][1]["shape"][0], serde_json::Value::Null);
+        assert_eq!(abi["inputs"][2]["parameter"], true);
+        assert_eq!(abi["outputs"][0]["name"], "total");
+        assert_eq!(abi["outputs"][1]["name"], format!("d_{param}"));
+        assert_eq!(abi["outputs"][1]["shape"], shape);
+        assert_eq!(abi["outputs"][1]["dtype"], "f64");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("stablehlo.dynamic_broadcast_in_dim")
+        );
+    }
+}
+
+#[cfg(feature = "stablehlo")]
+#[test]
+fn metadata_keeps_derivative_names_when_results_alias_inputs() {
+    let dir = common::Scratch::new("aliased-gradients");
+    let model = dir.path("product.flatppl");
+    std::fs::write(
+        &model,
+        "a = elementof(reals)\nb = elementof(reals)\nq = a * b\ninputs = (a, b)\noutputs = q\n",
+    )
+    .unwrap();
+    let path = dir.path("signature.json");
+    let out = Command::new(env!("CARGO_BIN_EXE_flatppl"))
+        .arg("stablehlo")
+        .arg(&model)
+        .args(["--ad-wrt", "a", "--ad-wrt", "b", "--metadata"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let abi: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(abi["outputs"][1]["name"], "d_a");
+    assert_eq!(abi["outputs"][2]["name"], "d_b");
 }

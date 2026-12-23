@@ -39,7 +39,7 @@ pub(in crate::linalg) fn field(m: &mut Module, value: NodeId, name: &str) -> Nod
 }
 
 fn diagonal_nonzero(m: &mut Module, a: NodeId) -> NodeId {
-    let diagonal = graph::call(m, BuiltinId::Diag, &[a]);
+    let diagonal = graph::main_diagonal(m, a);
     let magnitude = tensor::broadcast(m, BuiltinId::Abs, &[diagonal]);
     let minimum = graph::call(m, BuiltinId::Minimum, &[magnitude]);
     let zero = real(m, 0.0);

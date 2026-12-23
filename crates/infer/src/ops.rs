@@ -277,7 +277,7 @@ fn op_rule(
 
     // Written sizes, after `arity_check` (which needs the call as written) and
     // ahead of the per-op rules, which read the size to build a shape.
-    if let Some(ty) = written_size_check(inf, &name, args, named) {
+    if let Some(ty) = written_size_check(inf, id, &name, args, named) {
         return Ready((ty, joined));
     }
     if let Some(ty) = op.and_then(|op| single_point_linspace_check(inf, id, op, args, named)) {
@@ -467,11 +467,18 @@ fn op_rule(
             stack_type(arg_ty(args, 0), op == Some(BuiltinId::Colstack))
         }
         Some(BuiltinId::Conv | BuiltinId::Crosscorr) => convolution_type(inf, id, &name, args),
-        Some(BuiltinId::Get | BuiltinId::Get0) if refuse_real_index(inf, &name, args) => {
+        Some(BuiltinId::Get | BuiltinId::Get0) if refuse_real_index(inf, &name, args, 1) => {
             Type::Failed(format!("{name}: real-typed index").into())
         }
         Some(BuiltinId::Get) => get_type(inf, args, /*base=*/ 1),
         Some(BuiltinId::Get0) => get_type(inf, args, /*base=*/ 0),
+        Some(BuiltinId::Scatter | BuiltinId::Scatter0)
+            if refuse_real_index(inf, &name, args, 2) =>
+        {
+            Type::Failed(format!("{name}: real-typed index").into())
+        }
+        Some(BuiltinId::Scatter) => scatter_type(inf, id, &name, args, /*base=*/ 1),
+        Some(BuiltinId::Scatter0) => scatter_type(inf, id, &name, args, /*base=*/ 0),
         // §07 gives every comparison ("Operator-equivalent functions") and every
         // logical connective ("Logic and conditionals") a SCALAR domain, so a
         // non-scalar operand has no §07 meaning — see [`refuse_nonscalar_operand`],
@@ -583,15 +590,11 @@ fn op_rule(
                 || Box::new([Dim::Dynamic]) as Box<[Dim]>,
                 |a| count_dims(inf, a.0),
             ),
-            elem: Box::new(Type::Scalar(
-                arg_ty(args, 0)
-                    .and_then(|t| match t {
-                        Type::Scalar(s) => Some(*s),
-                        Type::Array { .. } => elem_scalar_kind_of(t),
-                        _ => None,
-                    })
-                    .unwrap_or(ScalarType::Real),
-            )),
+            elem: match arg_ty(args, 0) {
+                Some(Type::Array { elem, .. }) => elem.clone(),
+                Some(s @ Type::Scalar(_)) => Box::new(s.clone()),
+                _ => Box::new(Type::Scalar(ScalarType::Real)),
+            },
         },
         // tile(A, size) keeps A's rank and element kind; only the sizes change.
         Some(BuiltinId::Tile) => match (args.first(), args.get(1)) {
@@ -943,6 +946,8 @@ fn op_rule(
             }
             if bad {
                 Type::Failed("superpose argument is not a measure".into())
+            } else if let Some(failed) = crate::boundary::refuse_mismatched_summands(inf, args) {
+                failed
             } else {
                 fresh_measure(arg_ty(args, 0))
             }
@@ -4117,6 +4122,177 @@ fn get_array_type(
             elem: Box::new(elem),
         }
     }
+}
+
+/// §07 `scatter(values, size, selectors...)`: an array of shape `size` with one
+/// selector per axis. Each index vector or `all` gives `values` one axis, in
+/// selector order. The element kind is the kind of `values`.
+fn scatter_type(
+    inf: &mut Inferencer<'_, '_>,
+    id: NodeId,
+    name: &str,
+    args: &[ArgInfo],
+    base: i64,
+) -> Type {
+    let [
+        (values_node, values_ty, _),
+        (size_node, size_ty, _),
+        selectors @ ..,
+    ] = args
+    else {
+        return Type::Deferred;
+    };
+    let rank = match (inf.module.node(*size_node), size_ty) {
+        (Node::Call(c), _) if matches!(c.head, CallHead::Builtin(BuiltinId::Vector)) => {
+            c.args.len()
+        }
+        (_, Type::Scalar(ScalarType::Integer)) => 1,
+        (_, Type::Array { shape, .. }) if matches!(**shape, [Dim::Static(_)]) => {
+            let [Dim::Static(r)] = **shape else {
+                unreachable!()
+            };
+            r as usize
+        }
+        _ => return Type::Deferred,
+    };
+    if selectors.len() != rank {
+        let message = format!(
+            "`{name}` has {} selector(s) for a `size` with {rank} axis/axes, but spec §07 \
+             `scatter` takes one selector per axis",
+            selectors.len()
+        );
+        return failed_get(inf, id, message);
+    }
+    let shape = count_dims(inf, *size_node);
+    if shape.len() != rank {
+        return Type::Deferred;
+    }
+    let keyword = |inf: &Inferencer<'_, '_>, node: NodeId, kw: BuiltinId| {
+        matches!(inf.module.node(node), Node::Const(sym)
+            if inf.module.const_of(*sym) == Some(ConstRef::Builtin(kw)))
+    };
+    let mut expected: Vec<Dim> = Vec::new();
+    for (axis, (&dim, (node, ty, _))) in shape.iter().zip(selectors).enumerate() {
+        let k = axis + 1;
+        if keyword(inf, *node, BuiltinId::All) {
+            expected.push(dim);
+            continue;
+        }
+        if keyword(inf, *node, BuiltinId::Only) {
+            if let Dim::Static(n) = dim
+                && n != 1
+            {
+                let message = format!(
+                    "`{name}`'s selector {k} is `only`, but axis {k} has length {n}; `only` \
+                     selects the element of an axis of length one (spec §07 `scatter`)"
+                );
+                return failed_get(inf, *node, message);
+            }
+            continue;
+        }
+        // Literal positions are range-checked against a static extent.
+        let written: Vec<(NodeId, i64)> = match inf.module.node(*node).clone() {
+            Node::Call(c) if matches!(c.head, CallHead::Builtin(BuiltinId::Vector)) => c
+                .args
+                .iter()
+                .filter_map(|&a| written_int(inf, a).map(|v| (a, v)))
+                .collect(),
+            _ => written_int(inf, *node)
+                .map(|v| (*node, v))
+                .into_iter()
+                .collect(),
+        };
+        if let Dim::Static(n) = dim {
+            let last = i64::from(n) - 1 + base;
+            if let Some(&(at, v)) = written.iter().find(|&&(_, v)| v < base || v > last) {
+                let message = format!(
+                    "`{name}`'s selector {k} holds index {v}, outside {base}..={last} for axis \
+                     {k} of length {n} (spec §07 `scatter`)"
+                );
+                return failed_get(inf, at, message);
+            }
+        }
+        match ty {
+            Type::Scalar(ScalarType::Integer) => {}
+            Type::Array { shape: idx, elem } if idx.len() == 1 => match elem.as_ref() {
+                Type::Scalar(ScalarType::Integer) => expected.push(idx[0]),
+                Type::Deferred | Type::Any | Type::Var(_) => return Type::Deferred,
+                _ => return scatter_bad_selector(inf, name, k, *node),
+            },
+            Type::Array { shape: idx, elem }
+                if matches!(elem.as_ref(), Type::Scalar(ScalarType::Integer)) =>
+            {
+                let message = format!(
+                    "`{name}`'s selector {k} is an index array with {} axes, but spec §07 \
+                     `scatter` gives each index array one axis of `values`; use an index vector",
+                    idx.len()
+                );
+                return failed_get(inf, *node, message);
+            }
+            Type::Deferred | Type::Any | Type::Var(_) | Type::Failed(_) => return Type::Deferred,
+            _ => return scatter_bad_selector(inf, name, k, *node),
+        }
+    }
+    let (got, elem): (&[Dim], &Type) = match values_ty {
+        Type::Scalar(_) => (&[], values_ty),
+        Type::Array { shape, elem } => (shape, elem.as_ref()),
+        Type::Deferred | Type::Any | Type::Var(_) | Type::Failed(_) => return Type::Deferred,
+        _ => {
+            let message = format!("`{name}`'s `values` must be a number or a numeric array");
+            return failed_get(inf, *values_node, message);
+        }
+    };
+    let fits = got.len() == expected.len()
+        && got
+            .iter()
+            .zip(&expected)
+            .all(|(a, b)| a == b || *a == Dim::Dynamic || *b == Dim::Dynamic);
+    if !fits {
+        let show = |dims: &[Dim]| {
+            let parts: Vec<String> = dims
+                .iter()
+                .map(|d| match d {
+                    Dim::Static(n) => n.to_string(),
+                    Dim::Dynamic => "?".into(),
+                })
+                .collect();
+            if parts.is_empty() {
+                "a scalar".to_string()
+            } else {
+                format!("shape [{}]", parts.join(", "))
+            }
+        };
+        let message = format!(
+            "`{name}`'s `values` must be {}, one element for each selected position (spec \
+             §07 `scatter`), but it has {}",
+            show(&expected),
+            show(got)
+        );
+        return failed_get(inf, *values_node, message);
+    }
+    let elem = match elem {
+        Type::Scalar(s @ (ScalarType::Real | ScalarType::Integer | ScalarType::Complex)) => *s,
+        Type::Deferred | Type::Any | Type::Var(_) | Type::Failed(_) => return Type::Deferred,
+        _ => {
+            let message = format!(
+                "`{name}`'s `values` must hold real, integer or complex numbers (spec §07 \
+                 `scatter` sums the values placed at one position)"
+            );
+            return failed_get(inf, *values_node, message);
+        }
+    };
+    Type::Array {
+        shape,
+        elem: Box::new(Type::Scalar(elem)),
+    }
+}
+
+fn scatter_bad_selector(inf: &mut Inferencer<'_, '_>, name: &str, k: usize, node: NodeId) -> Type {
+    let message = format!(
+        "`{name}`'s selector {k} must be an integer index, an integer vector, `all` or `only` \
+         (spec §07 `scatter`)"
+    );
+    failed_get(inf, node, message)
 }
 
 /// A single-axis power of a RECORD set is the set of tables, so its member is
@@ -8033,6 +8209,7 @@ fn broadcast_type(
     // type, a scalar rides along unchanged (every current §09 sig has a fixed
     // cell type, but lowering against the cell args keeps a future
     // `RealOrComplexOfArg` / `DomainMap` row correct).
+    let head_node = resolve_binding_refs(inf, head_node);
     if inf.module_catalogue_ref(head_node).is_some() {
         // A cell is an ordinary call (§04): a table contributes its row record, keyword
         // cells bind by name, and a sole record cell auto-splats.
@@ -8044,6 +8221,9 @@ fn broadcast_type(
             .iter()
             .map(|(s, n, t, p)| (*s, *n, cell_arg(t), *p))
             .collect();
+        if let Some(ty) = user_arity_check(inf, id, head_node, &cell_args, &cell_named) {
+            return Ready(ty);
+        }
         let bound = crate::callable::interface(inf, head_node).and_then(|interface| {
             normalize_arguments(
                 inf.module,
@@ -8219,9 +8399,11 @@ fn broadcast_type(
                 .iter()
                 .map(|(name, node, ty, phase)| (*name, *node, cell_arg(ty), *phase))
                 .collect();
-            let cells = op_id
-                .and_then(|op| normalize_keyword_args(inf.module, op, &cells, &cell_named))
-                .unwrap_or(cells);
+            if let Some(ty) = arity_check(inf, id, op, &cells, &cell_named) {
+                return Ready(ty);
+            }
+            let cells =
+                normalize_keyword_args(inf.module, op, &cells, &cell_named).unwrap_or(cells);
             if let Some(ty) =
                 op_id.and_then(|op| refuse_argument_outside_declared_shape(inf, op, &cells, true))
             {
@@ -8311,8 +8493,8 @@ fn broadcast_type(
             "complex" | "cis" | "real" | "imag" | "conj" | "abs" | "abs2" | "exp" | "log" | "sqrt"
             | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "asinh"
             | "acosh" | "atanh" | "invlogit" | "invprobit" | "logit" | "log1p" | "expm1"
-            | "log1mexp" | "softplus" | "logaddexp" | "loggamma" | "boolean" | "floor" | "ceil"
-            | "round",
+            | "log1mexp" | "softplus" | "logaddexp" | "loggamma" | "boolean" | "integer" | "floor"
+            | "ceil" | "round",
             _,
         ) => op_id
             .and_then(|op| function_result(inf, op, &cells))
@@ -8489,6 +8671,8 @@ const WRITTEN_SIZE_ARGS: &[(&str, &str, usize, &str)] = &[
     ("onehot", "n", 1, "§07 \"Array and table generation\""),
     ("linspace", "n", 2, "§07 \"Array and table generation\""),
     ("extlinspace", "n", 2, "§07 \"Array and table generation\""),
+    ("scatter", "size", 1, "§07 \"Field and element access\""),
+    ("scatter0", "size", 1, "§07 \"Field and element access\""),
     ("tile", "size", 1, "§07 \"Array and table operations\""),
     (
         "splitblocks",
@@ -8518,6 +8702,7 @@ const WRITTEN_SIZE_ARGS: &[(&str, &str, usize, &str)] = &[
 /// depend on optimizer strength".
 fn written_size_check(
     inf: &mut Inferencer<'_, '_>,
+    id: NodeId,
     name: &str,
     args: &[ArgInfo],
     named: &[NamedInfo],
@@ -8556,6 +8741,10 @@ fn written_size_check(
     }
     // A written size vector contributes one axis per element; a scalar size is
     // the single axis. Either way the elements are read as written.
+    // A pass that folds a computed size to a literal builds a new call node.
+    if !inf.module.is_source_node(id) {
+        return None;
+    }
     let axes = written_ints(inf, size_node)
         .unwrap_or_else(|| vec![(size_node, written_int(inf, size_node))]);
     let multi = axes.len() > 1;
@@ -10394,12 +10583,19 @@ fn written_literal(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<f64> {
     }
 }
 
-/// Refuse a real or complex index (or an array of them) in a `get` / `get0` selector.
+/// Refuse a real or complex index (or an array of them) in a `get` / `get0` /
+/// `scatter` / `scatter0` selector. Selectors start at argument `first`.
 /// An index is an integer by TYPE, alongside the separate 1-based rule: `v[1.0]` writes
 /// a real, whatever number it holds.
-fn refuse_real_index(inf: &mut Inferencer<'_, '_>, name: &str, args: &[ArgInfo]) -> bool {
+fn refuse_real_index(
+    inf: &mut Inferencer<'_, '_>,
+    name: &str,
+    args: &[ArgInfo],
+    first: usize,
+) -> bool {
     let mut refused = false;
-    for (i, (node, ty, _)) in args.iter().enumerate().skip(1) {
+    for (pos, (node, ty, _)) in args.iter().enumerate().skip(first) {
+        let i = pos + 1 - first;
         let elem = match ty {
             Type::Array { shape, elem } if shape.len() == 1 => elem.as_ref(),
             other => other,
@@ -11248,9 +11444,28 @@ fn distribution_domain(
     let Sig::Distribution { .. } = sig else {
         return None;
     };
+    // Uniform has the variate type of its support, including arrays and records.
+    if support_is_structural(sig) {
+        let node = lebesgue_counting_support_node(inf, args, named);
+        let domain = set_element_type(inf, node);
+        if !matches!(domain, Type::Deferred | Type::Any) {
+            return Some(domain);
+        }
+    }
     if matches!(op, BuiltinId::Dist(DistId::LKJ | DistId::LKJCholesky)) {
         let n = named_or_positional_node(inf.module, named, args, "n", 0);
         return Some(lkj_matrix_domain(inf, n));
+    }
+    if matches!(
+        op,
+        BuiltinId::Dist(DistId::Wishart | DistId::InverseWishart)
+    ) {
+        let scale = named_or_positional_node(inf.module, named, args, "scale", 1);
+        let n = match scale.and_then(|id| inf.lookup_type(id)) {
+            Some(Type::Array { shape, .. }) if shape.len() == 2 => shape[0],
+            _ => Dim::Dynamic,
+        };
+        return Some(square_matrix_domain(n));
     }
     // Build a context whose `param_dim` delegates to the existing helper
     // so that VectorFromParam dims (MvNormal/Dirichlet/Multinomial) resolve
@@ -11329,8 +11544,10 @@ fn kernel_variate(
         && let [inner] = call.args.as_ref()
     {
         let inner = *inner;
-        let cell = kernel_variate(inf, inner, None)?;
-        if !matches!(cell, Type::Scalar(_)) {
+        let mut cell = kernel_variate(inf, inner, None)?;
+        let matrix = matches!(inf.module.node(inner), Node::Const(sym)
+            if matches!(inf.module.resolve(*sym), "Wishart" | "InverseWishart"));
+        if !matrix && !matches!(cell, Type::Scalar(_)) {
             return None;
         }
         let input = resolve_binding_refs(inf, kernel_input_node?);
@@ -11341,7 +11558,16 @@ fn kernel_variate(
         for (_, ty) in fields {
             match ty {
                 Type::Scalar(_) => {}
-                Type::Array { shape: s, elem } if matches!(elem.as_ref(), Type::Scalar(_)) => {
+                Type::Array { shape: s, elem } => {
+                    match elem.as_ref() {
+                        Type::Scalar(_) => {}
+                        Type::Array {
+                            shape: dimensions, ..
+                        } if matrix && dimensions.len() == 2 => {
+                            cell = square_matrix_domain(dimensions[0]);
+                        }
+                        _ => return None,
+                    }
                     shape = Some(match shape {
                         None => s.clone(),
                         Some(previous) => broadcast_shape_join(&previous, s)?,
@@ -11405,6 +11631,13 @@ fn kernel_variate(
     let Sig::Distribution { .. } = sig else {
         return None;
     };
+    if matches!(name, "Wishart" | "InverseWishart") {
+        return Some(square_matrix_domain(record_field_dim(
+            inf,
+            kernel_input_node,
+            "scale",
+        )));
+    }
     if matches!(name, "LKJ" | "LKJCholesky") {
         let input = kernel_input_node.map(|node| resolve_binding_refs(inf, node));
         let n = input.and_then(|node| match inf.module.node(node) {
@@ -11423,7 +11656,10 @@ fn kernel_variate(
 /// §08 LKJ and LKJCholesky produce n-by-n matrices. Retain the catalogue's
 /// dynamic fallback when the existing fixed-size resolver cannot prove n.
 fn lkj_matrix_domain(inf: &mut Inferencer<'_, '_>, n: Option<NodeId>) -> Type {
-    let dimension = n.map_or(Dim::Dynamic, |node| resolve_dim(inf, node));
+    square_matrix_domain(n.map_or(Dim::Dynamic, |node| resolve_dim(inf, node)))
+}
+
+fn square_matrix_domain(dimension: Dim) -> Type {
     Type::Array {
         shape: Box::new([dimension, dimension]),
         elem: Box::new(Type::Scalar(ScalarType::Real)),
@@ -11434,8 +11670,7 @@ fn lkj_matrix_domain(inf: &mut Inferencer<'_, '_>, n: Option<NodeId>) -> Type {
 /// (`MvNormal` `mu`, `Dirichlet` `alpha`, `Multinomial` `p`). The kernel_input is a
 /// `record(...)` call whose fields are its `named` args (`NamedKind::Field`); read the
 /// named field's value type. `Dim::Dynamic` if the input is absent / not a record /
-/// lacks the field / the field is not an array — the honest under-approximation (matrix
-/// dists never call this; a not-yet-inferred field also yields `Dynamic`).
+/// lacks the field / the field is not an array.
 fn record_field_dim(inf: &Inferencer<'_, '_>, rec: Option<NodeId>, kwarg: &str) -> Dim {
     let Some(rec) = rec else { return Dim::Dynamic };
     let rec = resolve_binding_refs(inf, rec);
@@ -11687,6 +11922,28 @@ pub(crate) fn call_valueset(
             },
             _ => ValueSet::Unknown,
         },
+        // A fixed scalar affine map preserves interval bounds, including the
+        // half-line of a scaled, truncated prior. Reflections swap the ends.
+        BuiltinId::Locscale => {
+            let [(base, _, _), (shift, _, _), (scale, _, _)] = args else {
+                return Ready(ValueSet::Unknown);
+            };
+            let (Some((lo, hi)), Some(a), Some(b)) = (
+                interval_limits(&inf.lookup_valueset(*base)),
+                written_scalar(inf, *shift),
+                written_scalar(inf, *scale),
+            ) else {
+                return Ready(ValueSet::Unknown);
+            };
+            if !a.is_finite() || !b.is_finite() || b == 0.0 {
+                ValueSet::Unknown
+            } else if lo == f64::NEG_INFINITY && hi == f64::INFINITY {
+                ValueSet::Reals
+            } else {
+                let (l, h) = if b > 0.0 { (lo, hi) } else { (hi, lo) };
+                ValueSet::Interval(a + b * l, a + b * h)
+            }
+        }
         // The image of a general function is not known statically.
         BuiltinId::Pushfwd => ValueSet::Unknown,
         // A sum of measures is supported on the union of their supports.
@@ -11916,20 +12173,22 @@ fn kernel_support(inf: &mut Inferencer<'_, '_>, node: NodeId) -> ValueSet {
     }
 }
 
+fn interval_limits(set: &ValueSet) -> Option<(f64, f64)> {
+    use ValueSet::*;
+    match set {
+        Reals => Some((f64::NEG_INFINITY, f64::INFINITY)),
+        PosReals | NonNegReals => Some((0.0, f64::INFINITY)),
+        UnitInterval => Some((0.0, 1.0)),
+        Interval(lo, hi) => Some((*lo, *hi)),
+        _ => None,
+    }
+}
+
 /// `a ∩ b` when both are intervals or named real sets, elementwise through
 /// matching `cartpow`, `cartprod` and records. `None` where the §03 vocabulary
 /// has no form for the intersection; the caller then keeps the truncation set.
 fn intersect_intervals(a: &ValueSet, b: &ValueSet) -> Option<ValueSet> {
     use ValueSet::*;
-    fn limits(set: &ValueSet) -> Option<(f64, f64)> {
-        match set {
-            Reals => Some((f64::NEG_INFINITY, f64::INFINITY)),
-            PosReals | NonNegReals => Some((0.0, f64::INFINITY)),
-            UnitInterval => Some((0.0, 1.0)),
-            Interval(lo, hi) => Some((*lo, *hi)),
-            _ => None,
-        }
-    }
     if a.subset_of(b) {
         return Some(a.clone());
     }
@@ -11956,7 +12215,7 @@ fn intersect_intervals(a: &ValueSet, b: &ValueSet) -> Option<ValueSet> {
                 .map(|fields| RecordSet(fields.into()))
         }
         _ => {
-            let ((a_lo, a_hi), (b_lo, b_hi)) = (limits(a)?, limits(b)?);
+            let ((a_lo, a_hi), (b_lo, b_hi)) = (interval_limits(a)?, interval_limits(b)?);
             let (lo, hi) = (a_lo.max(b_lo), a_hi.min(b_hi));
             (lo <= hi).then_some(Interval(lo, hi))
         }
@@ -12168,7 +12427,8 @@ fn distribution_support(
     // Currently only Uniform; the static catalogue approximation (Unknown) is
     // not used here — the concrete arg-dependent value is what inference needs.
     if support_is_structural(sig) {
-        return set_expr_valueset(inf, args.first().map(|a| a.0));
+        let node = lebesgue_counting_support_node(inf, args, named);
+        return set_expr_valueset(inf, node);
     }
     // All other distributions: lower via the catalogue to get the support ValueSet.
     // A `BinCounts` support reads its edges by position, so bind keywords first.

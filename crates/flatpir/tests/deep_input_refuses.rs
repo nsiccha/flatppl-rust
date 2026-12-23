@@ -69,14 +69,15 @@ fn a_sexpr_within_the_limit_still_reads() {
 }
 
 #[test]
-fn shallow_breadth_is_bounded_before_module_validation() {
-    let src = format!("(%module {})", "()".repeat(300_000));
-    let err = flatppl_flatpir::read(&src).expect_err("form breadth must be bounded");
-    let msg = format!("{err:?}");
-    assert!(
-        msg.contains("s-expression count exceeds") && msg.contains("262144"),
-        "the refusal must name the breadth limit: {msg}"
-    );
+fn breadth_is_not_charged_as_depth() {
+    // A wide flat module exceeds the former 262144-form cap without deep
+    // nesting. Its allocation is bounded by the input bytes.
+    let binds: String = (0..100_000)
+        .map(|i| format!("(%bind x{i} {i}.0)"))
+        .collect();
+    let module = flatppl_flatpir::read(&format!("(%module {binds})"))
+        .expect("a wide flat module is not deep and must read");
+    assert_eq!(module.bindings().count(), 100_000);
 }
 
 #[test]
@@ -117,5 +118,38 @@ fn json_within_the_limit_still_reads() {
     assert!(
         flatppl_flatpir::from_json(&v).is_ok(),
         "a depth of 20 is inside every limit and must read back"
+    );
+}
+
+/// The JSON encoding nests up to two levels per FlatPIR list. A module the
+/// s-expression reader accepts must also read back from its own JSON.
+#[test]
+fn json_depth_is_counted_in_flatpir_levels() {
+    let levels = 60;
+    let src = format!(
+        "(%module (%public x) (%bind x {}1.0{}))",
+        "(%meta (%deferred %fixed %deferred) (neg ".repeat(levels),
+        "))".repeat(levels)
+    );
+    let module = flatppl_flatpir::read(&src).expect("the s-expression form is within the limit");
+    let text = flatppl_flatpir::to_json(&module).to_string();
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&text).is_err(),
+        "the JSON form must nest past the parser's own limit for this test to bite"
+    );
+    let back = flatppl_flatpir::read_json(&text).expect("its JSON form must read back");
+    assert_eq!(
+        flatppl_flatpir::write(&back),
+        flatppl_flatpir::write(&module)
+    );
+}
+
+#[test]
+fn deep_json_text_refuses_with_the_limit() {
+    let text = format!("{}1{}", "[".repeat(1000), "]".repeat(1000));
+    let err = flatppl_flatpir::read_json(&text).expect_err("deep JSON must refuse");
+    assert!(
+        format!("{err:?}").contains("JSON nesting is deeper"),
+        "the refusal must name the limit: {err:?}"
     );
 }

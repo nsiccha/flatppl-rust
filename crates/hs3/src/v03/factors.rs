@@ -115,9 +115,40 @@ fn validate_parameter(fields: &[&str], key: &str, value: &Value) -> Result<()> {
     Ok(())
 }
 
+#[derive(PartialEq, Eq, Hash)]
+pub(super) enum Identity {
+    Binned(usize),
+    Ordinary(Value),
+}
+
+/// Different axes imply different factors. Only compare full templates
+/// within a group of matching axes, once for the whole workspace.
+pub(super) fn binned_ids(distributions: &[Value]) -> Result<BTreeMap<&str, usize>> {
+    let mut groups = HashMap::<Value, Vec<_>>::new();
+    for obj in distributions {
+        if let Some(axes) = obj.get("axes") {
+            let mut key = axes.clone();
+            canonical_numbers(&mut key);
+            groups.entry(key).or_default().push(obj);
+        }
+    }
+    let mut ids = BTreeMap::new();
+    for group in groups.into_values() {
+        let mut unique = HashMap::new();
+        for obj in &group {
+            let mut id = ids.len();
+            if group.len() > 1 {
+                id = *unique.entry(identity(obj)?).or_insert(id);
+            }
+            ids.insert(super::name(obj)?, id);
+        }
+    }
+    Ok(ids)
+}
+
 #[derive(Default)]
 pub(super) struct FactorSet {
-    observations: HashMap<(Value, Vec<String>), Option<Value>>,
+    observations: HashMap<(Identity, Vec<String>), Option<Value>>,
     variates: BTreeSet<String>,
 }
 
@@ -126,11 +157,10 @@ impl FactorSet {
     /// Its first observation must still contribute to the union's likelihood.
     pub(super) fn insert(
         &mut self,
-        obj: &Value,
+        identity: Identity,
         variates: &[String],
         mut observation: Option<Value>,
     ) -> Result<bool> {
-        let identity = identity(obj)?;
         if let Some(data) = &mut observation {
             canonical_numbers(data);
         }
@@ -162,13 +192,13 @@ impl FactorSet {
 }
 
 /// Object labels do not establish factor identity. The type tag does.
-pub(super) fn identity(obj: &Value) -> Result<Value> {
+pub(super) fn identity(obj: &Value) -> Result<Identity> {
     let mut id = obj.clone();
     id.as_object_mut()
         .ok_or_else(|| invalid("expected distribution object"))?
         .remove("name");
     canonical_numbers(&mut id);
-    Ok(id)
+    Ok(Identity::Ordinary(id))
 }
 
 /// HS3 numbers are compared exactly in the implementation's representation.
@@ -198,13 +228,15 @@ mod tests {
         let x = ["x".to_owned()];
         let y = ["y".to_owned()];
         let mut factors = FactorSet::default();
-        assert!(factors.insert(&parts[0], &x, None).unwrap());
-        assert!(factors.insert(&parts[1], &y, Some(json!([3]))).unwrap());
-        assert!(factors.insert(&same, &x, Some(json!([2]))).unwrap());
-        assert!(!factors.insert(&parts[0], &x, Some(json!([2.0]))).unwrap());
-        assert!(factors.insert(&same, &x, Some(json!([3]))).is_err());
+        let mut add =
+            |factor: &Value, vars: &[String], data| factors.insert(identity(factor)?, vars, data);
+        assert!(add(&parts[0], &x, None).unwrap());
+        assert!(add(&parts[1], &y, Some(json!([3]))).unwrap());
+        assert!(add(&same, &x, Some(json!([2]))).unwrap());
+        assert!(!add(&parts[0], &x, Some(json!([2.0]))).unwrap());
+        assert!(add(&same, &x, Some(json!([3]))).is_err());
         let different = json!({"type":"gaussian_dist","x":"x","mean":"mu","sigma":2});
-        assert!(factors.insert(&different, &x, None).is_err());
+        assert!(add(&different, &x, None).is_err());
     }
 
     #[test]

@@ -5,19 +5,21 @@ use flatppl_core::BuiltinId;
 use flatppl_core::graph;
 use flatppl_core::{Module, NodeId};
 
-use crate::{Emitter, Error, Step, callbacks, real, rules::special_call, tensor};
+use crate::{Emitter, Step, callbacks, real, rules::special_call, tensor};
 use flatppl_core::member::members::SpecialFunctions;
 
-pub(super) fn contribution(
-    emitter: &mut Emitter,
-    step: &Step<'_>,
-    bar: NodeId,
-) -> Result<NodeId, Error> {
-    let [shape, argument] = step.args.as_slice() else {
-        unreachable!("gamma shape rules have two operands");
+pub(super) fn contribution(emitter: &mut Emitter, step: &Step<'_>, bar: NodeId) -> NodeId {
+    let (a, x) = match *step.args.as_slice() {
+        [shape, argument] => (emitter.primal(shape), emitter.primal(argument)),
+        [shape, rate, _] if step.op == "Gamma from normal" => {
+            // At a quantile x, differentiate P(shape, rate*x) at fixed x.
+            let rate = emitter.primal(rate);
+            let value = emitter.primal(step.node);
+            let x = graph::call(&mut emitter.module, BuiltinId::Mul, &[rate, value]);
+            (emitter.primal(shape), x)
+        }
+        _ => unreachable!("gamma shape rule operands"),
     };
-    let a = emitter.primal(*shape);
-    let x = emitter.primal(*argument);
     let log_mass = match step.op {
         "log_gammainc" | "log_gammaincc" => Some(emitter.primal(step.node)),
         _ => None,
@@ -26,7 +28,7 @@ pub(super) fn contribution(
     let pointwise = step.pointwise(&emitter.module);
     let module = &mut emitter.module;
     if !pointwise {
-        return Ok(scalar_contribution(module, step.op, a, x, bar, log_mass));
+        return scalar_contribution(module, step.op, a, x, bar, log_mass);
     }
 
     let mut entries = Vec::new();
@@ -40,7 +42,7 @@ pub(super) fn contribution(
     let function = crate::source::named_callback(module, function);
     let mut arguments = vec![function, a, x, bar];
     arguments.extend(log_mass);
-    Ok(graph::call(module, BuiltinId::Broadcast, &arguments))
+    graph::call(module, BuiltinId::Broadcast, &arguments)
 }
 
 /// A shape pullback shared by the incomplete tails and distribution rules.

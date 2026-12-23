@@ -551,7 +551,7 @@ impl LoadedModule {
                 self.source(),
             )
         })?;
-        flatppl_autodiff::lower_graph_requests(&prepared)
+        flatppl_autodiff::lower_graph_requests_with(&prepared, lowering, rules)
             .map(std::borrow::Cow::Owned)
             .map_err(|error| {
                 Diagnostic::new("autodiff", self.source_name(), error.to_string()).at(
@@ -807,6 +807,81 @@ impl Context {
             coordinate_inputs: plan.coordinate_inputs,
             paths: plan.paths,
         })
+    }
+
+    /// Evaluate a native-coordinate score and its exact terms in one query.
+    pub fn prepare_inspection(
+        &mut self,
+        module: &LoadedModule,
+    ) -> Result<(Arc<LoadedModule>, Vec<crate::InspectionTerm>), Diagnostic> {
+        let fail = |message| Diagnostic::new("prepare_inspection", module.source_name(), message);
+        if !self.owns(module) {
+            return Err(fail(
+                "the module belongs to a different context".to_string(),
+            ));
+        }
+        let roots = ["inputs", "outputs"]
+            .into_iter()
+            .filter_map(|s| module.typed.symbol(s))
+            .collect::<Vec<_>>();
+        let typed = module.lower_expression_requests(
+            &roots,
+            &Default::default(),
+            &RulePolicy::default(),
+        )?;
+        let (mut query, terms) =
+            flatppl_determinizer::inspection_query(&typed, &module.bundle).map_err(fail)?;
+        crate::load_fixed_data(&mut query, |source| module.read_data(source))
+            .map_err(|error| fail(error.to_string()))?;
+        Ok((self.prepared_query(module, query)?, terms))
+    }
+
+    /// Evaluate a deterministic quantity with draw bindings supplied by a record.
+    /// Keep imports, fixed data and other expressions in their original context.
+    pub fn inspection_projection(
+        &mut self,
+        module: &LoadedModule,
+        output: &str,
+        domain: &str,
+        fields: &[(String, String)],
+    ) -> Result<Arc<LoadedModule>, Diagnostic> {
+        use flatppl_core::{Ref, calling};
+        let fail =
+            |message| Diagnostic::new("inspection_projection", module.source_name(), message);
+        if !self.owns(module) {
+            return Err(fail(
+                "the module belongs to a different context".to_string(),
+            ));
+        }
+        let mut m = (*module.definition.parsed).clone();
+        let root = m
+            .symbol(output)
+            .filter(|s| m.binding_by_name(*s).is_some())
+            .ok_or_else(|| fail(format!("unknown quantity {output}")))?;
+        let point = (0..)
+            .map(|i| format!("__inspection_point_{i}"))
+            .find(|s| m.symbol(s).is_none())
+            .unwrap();
+        let name = m.intern(&point);
+        let reference = m.alloc(Node::Ref(Ref {
+            ns: RefNs::SelfMod,
+            name,
+        }));
+        for (binding, key) in fields {
+            if let Some(bid) = m.symbol(binding).and_then(|s| m.binding_by_name(s)) {
+                let key = m.intern(key);
+                let access = calling::project_field(&mut m, reference, key);
+                m.set_binding_rhs(bid, access);
+            }
+        }
+        let keep = inspect::reachable(&m, &[root]);
+        m.retain_bindings(&keep);
+        let source = format!(
+            "{}\n{point}=elementof({domain})\ninputs={point}\noutputs={output}\n",
+            flatppl_syntax::print(&m)
+        );
+        let query = flatppl_syntax::parse(&source).map_err(|e| fail(e.message))?;
+        self.prepared_query(module, query)
     }
 
     /// Export ordinary scalar term queries plus their original-tree combiner.

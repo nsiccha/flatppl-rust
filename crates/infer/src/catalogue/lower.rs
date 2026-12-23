@@ -54,11 +54,7 @@ fn dim_of(e: &DimExpr, ctx: &LowerCtx) -> Dim {
             let [Dim::Static(rows), Dim::Static(cols)] = dims.as_slice() else {
                 return Dim::Dynamic;
             };
-            let offset = if (ctx.arg_type)(*offset).is_none() {
-                0
-            } else if let Some(offset) = (ctx.written_integer)(*offset) {
-                offset
-            } else {
+            let Some(offset) = (ctx.written_integer)(*offset) else {
                 return Dim::Dynamic;
             };
             let remaining =

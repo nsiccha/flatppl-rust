@@ -204,3 +204,50 @@ outputs = land(land(abs(g.t.v[1] - 1.0) < 1e-12, abs(g.t.v[2] - 4.0) < 1e-12), l
 ",
     );
 }
+
+#[test]
+fn the_regression_draw_example_compiles_in_both_modes() {
+    let source = "\
+x = external(reals)
+a = elementof(reals)
+b = elementof(reals)
+mu = a + b * x
+y ~ Normal(mu, 1.0)
+dy = jvp(y, tangent((mu = 1.0)), mu)
+g = gradient(y, a, b)
+inputs = (x, a, b)
+outputs = (dy, g)
+";
+    let scratch = common::Scratch::new("graph-regression-draw");
+    let file = scratch.path("query.flatppl");
+    fs::write(&file, source).unwrap();
+    for mode in ["logdensity", "sample"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_flatppl"))
+            .args(["stablehlo", "--mode", mode])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let hlo = String::from_utf8(output.stdout).unwrap();
+        assert!(!hlo.contains("rng_bit_generator"), "{hlo}");
+        if mode == "sample" {
+            assert!(hlo.contains("@sample(%key"), "{hlo}");
+        }
+    }
+    // FlatPDL has no form for the draw itself, so retaining every binding refuses.
+    let output = Command::new(env!("CARGO_BIN_EXE_flatppl"))
+        .arg("determinize")
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("FlatPDL cannot hold a `draw`"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

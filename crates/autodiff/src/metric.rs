@@ -40,7 +40,7 @@ pub(super) fn lower(module: &mut Module, node: NodeId) -> Option<NodeId> {
             }
         }
         let selectors = if rank == 2 && site.axes[0].name == site.axes[1].name {
-            array = graph::call(module, BuiltinId::Diag, &[array]);
+            array = graph::main_diagonal(module, array);
             vec![plain_axis(module, site.axes[0])]
         } else {
             site.axes

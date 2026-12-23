@@ -6,6 +6,7 @@ mod data;
 mod document;
 mod emit;
 mod factors;
+mod files;
 mod histfactory;
 mod primitives;
 pub(crate) use primitives::{derivative, integral};
@@ -15,17 +16,18 @@ use crate::{Diagnostic, Hs3Mode};
 use crate::{Error, Result};
 use document::{Context, Workspace};
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 
-struct Checked {
-    workspace: Workspace,
+struct Checked<'a> {
+    workspace: Workspace<'a>,
     contexts: Vec<Context>,
     warnings: Vec<Diagnostic>,
 }
 
-fn prepare(value: &Value, mode: Hs3Mode) -> Result<Checked> {
-    let mut diagnostics = check::validate(value);
-    let structural_errors = !diagnostics.is_empty();
-    let workspace = match Workspace::parse(value) {
+fn prepare(value: &Value, mode: Hs3Mode) -> Result<Checked<'_>> {
+    let (mut diagnostics, channels) = check::validate(value);
+    let structural_errors = diagnostics.iter().any(|d| !d.root_compatible);
+    let workspace = match Workspace::parse(value, mode, channels) {
         Ok(w) => w,
         Err(_) if structural_errors => return Err(Error::Validation(diagnostics)),
         Err(e) => return Err(e),
@@ -43,7 +45,7 @@ fn prepare(value: &Value, mode: Hs3Mode) -> Result<Checked> {
     }
     if diagnostics
         .iter()
-        .any(|d| mode == Hs3Mode::Strict || !d.root_default)
+        .any(|d| mode == Hs3Mode::Strict || !d.root_compatible)
     {
         return Err(Error::Validation(diagnostics));
     }
@@ -57,8 +59,12 @@ fn prepare(value: &Value, mode: Hs3Mode) -> Result<Checked> {
 pub(crate) fn check_document(value: &Value) -> Result<()> {
     prepare(value, Hs3Mode::Strict).map(|_| ())
 }
-pub(crate) fn convert(value: &Value, mode: Hs3Mode) -> Result<crate::Hs3Conversion> {
-    let checked = prepare(value, mode)?;
+pub(crate) fn convert(
+    value: &Value,
+    mode: Hs3Mode,
+    files: Option<&mut files::Files>,
+) -> Result<crate::Hs3Conversion> {
+    let mut checked = prepare(value, mode)?;
     if let Some(data) = value["data"].as_array() {
         for observation in data {
             if let Some(err) = data::unsupported_observation(observation) {
@@ -66,7 +72,39 @@ pub(crate) fn convert(value: &Value, mode: Hs3Mode) -> Result<crate::Hs3Conversi
             }
         }
     }
-    let module = emit::module(&checked.workspace, &checked.contexts)?;
+    let doc = &checked.workspace;
+    let mut observed = BTreeMap::new();
+    if mode == Hs3Mode::RootCompatible
+        && doc.likelihoods.is_empty()
+        && doc.root
+        && let Some(axes) = doc.root_event_axes()
+    {
+        let columns = axes.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
+        for (n, obj) in &doc.distributions {
+            let deps = doc.variables_of(n)?;
+            let vars = doc.variates(obj, &columns)?;
+            let used: axes::Axes = axes
+                .iter()
+                .filter(|(k, _)| vars.contains(k) && deps.contains(k))
+                .cloned()
+                .collect();
+            if !used.is_empty() {
+                observed.insert(n.clone(), used);
+            }
+        }
+        if !observed.is_empty() {
+            let names = observed
+                .values()
+                .flatten()
+                .map(|(k, _)| k.as_str())
+                .collect::<BTreeSet<_>>();
+            let names = names.into_iter().collect::<Vec<_>>().join(", ");
+            checked.warnings.push(Diagnostic::fallback("/data", format!(
+                "no likelihood pairs these data. ROOT compatibility uses the common event axes ({names}) matching `default_domain` for standalone distributions"
+            )));
+        }
+    }
+    let module = emit::module(doc, &checked.contexts, observed, files)?;
     Ok(crate::Hs3Conversion {
         module,
         warnings: checked.warnings,
