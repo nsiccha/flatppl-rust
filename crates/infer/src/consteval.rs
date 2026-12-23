@@ -56,7 +56,8 @@ pub(crate) enum FixedValue {
     Vec(Vec<FixedValue>),
 }
 
-/// Integer arithmetic (`add`/`sub`/`mul`). `None` on overflow or a non-integer
+/// Integer arithmetic (`add`/`sub`/`mul`/`div`/`mod`) and the two-argument
+/// extrema (`min`/`max`). `None` on overflow, a zero divisor or a non-integer
 /// operand — the driver maps that to `Dynamic` (an implemented op that cannot
 /// represent its result is dynamic, *not* an op-gap).
 fn eval_arith(op: &str, a: &FixedValue, b: &FixedValue) -> Option<FixedValue> {
@@ -69,6 +70,8 @@ fn eval_arith(op: &str, a: &FixedValue, b: &FixedValue) -> Option<FixedValue> {
         "mul" => x.checked_mul(*y)?,
         "div" => floor_div(*x, *y)?,
         "mod" => floor_mod(*x, *y)?,
+        "min" => *x.min(y),
+        "max" => *x.max(y),
         _ => return None,
     }))
 }
@@ -170,7 +173,7 @@ fn eval_call(inf: &mut Inferencer<'_, '_>, node: NodeId, c: &Call, depth: u32) -
         "sizeof" => sizeof_observer(inf, c),
 
         // Pure value ops (the liftable core).
-        op @ ("add" | "sub" | "mul" | "div" | "mod") => binary(inf, c, depth, op),
+        op @ ("add" | "sub" | "mul" | "div" | "mod" | "min" | "max") => binary(inf, c, depth, op),
         "neg" => unary_neg(inf, c, depth),
         op @ ("prod" | "sum") => reduce(inf, c, depth, op),
         "get" => index(inf, c, depth, 1),
@@ -735,7 +738,7 @@ impl Filter<'_, '_, '_> {
                             FixedValue::Vec(_) => None,
                         }
                     }
-                    op @ ("add" | "sub" | "mul" | "div" | "mod") => {
+                    op @ ("add" | "sub" | "mul" | "div" | "mod" | "min" | "max") => {
                         let [a, b] = *c.args else { return None };
                         let a = self.number(a, param, depth + 1)?;
                         let b = self.number(b, param, depth + 1)?;
