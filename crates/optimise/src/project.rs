@@ -778,11 +778,13 @@ impl<'a> Project<'a> {
         // Distinct physical numeric operations may accumulate adjoints in different orders.
         // Keep a separate occurrence opaque, even when its operands are identical.
         // A predicate has no adjoint, so its occurrences share one term, which the
-        // link rules rewrite once.
-        let predicate =
-            matches!(&term, Term::Call(head, _) if head == "iszero" || head == "broadcast.iszero");
+        // link rules rewrite once. The link and the record of a link law share one
+        // too: the rules replace both, and an opaque one would hide its law.
+        let shared = matches!(&term, Term::Call(head, _)
+            if head == "iszero" || head == "broadcast.iszero"
+                || (self.lowered_head(id) && crate::lowered::link_parameter_head(head)));
         let term =
-            if matches!(term, Term::Call(_, _)) && !predicate && self.indices.contains_key(&term) {
+            if matches!(term, Term::Call(_, _)) && !shared && self.indices.contains_key(&term) {
                 Term::Leaf(id.index())
             } else {
                 term

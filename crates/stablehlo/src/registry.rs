@@ -2878,6 +2878,11 @@ fn continued_poisson_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Va
 
     let zero = e.scalar(0.0);
     let in_support = e.compare("GE", v, &zero);
+    // A rate written as exp(eta) in a form the link rules do not reach, such as
+    // a broadcast callback, still scores from its log.
+    if let Some(eta) = e.log_operand(&rate) {
+        return poisson_log_score(e, &eta, v, &in_support);
+    }
     let safe = e.scalar(1.0);
     mask_support(e, v, &in_support, &safe, |e, v| {
         let zero_rate = e.compare("EQ", &rate, &zero);
@@ -3375,7 +3380,12 @@ fn categorical_score(
     idx: &Value,
     base: i64,
 ) -> Result<Value, EmitError> {
-    categorical_select(e, id, probs, idx, base, false)
+    // A probability written as softmax(eta) in a form the link rules do not
+    // reach, such as a broadcast callback, still scores from its log.
+    match e.log_operand(probs) {
+        Some(logs) => categorical_select(e, id, &logs, idx, base, true),
+        None => categorical_select(e, id, probs, idx, base, false),
+    }
 }
 
 /// `Categorical(softmax(eta))` at one category: `logsoftmax(eta)` selected, so a
@@ -3593,6 +3603,7 @@ fn categorical_row_score(
     let width = e.int_value_const(n as i64);
     let row_start = e.mul(&gathered.index, &width);
     let flat_index = e.add(&row_start, &category);
+    let logs = e.log_operand(&gathered.rows);
     // `row_gather` admits only static [m, n] rows.
     let MlirTy::Ranked(dims) = &gathered.rows.ty else {
         unreachable!("row_gather admits only ranked rows");
@@ -3601,11 +3612,16 @@ fn categorical_row_score(
         .iter()
         .map(|d| d.expect("static rows"))
         .product::<u64>();
-    let flat = e.reshape(&gathered.rows, MlirTy::Ranked(vec![Some(cells)]));
+    let rows = logs.as_ref().unwrap_or(&gathered.rows);
+    let flat = e.reshape(rows, MlirTy::Ranked(vec![Some(cells)]));
     let selected = e.gather(&flat, &flat_index, 0);
-    let one = e.scalar(1.0);
-    let safe_prob = e.select(&valid, &selected, &one);
-    let score = e.log(&safe_prob);
+    let score = if logs.is_some() {
+        selected
+    } else {
+        let one = e.scalar(1.0);
+        let safe_prob = e.select(&valid, &selected, &one);
+        e.log(&safe_prob)
+    };
     let outside = e.inf(MlirTy::Scalar);
     let outside = e.neg(&outside);
     Ok(e.select(&valid, &score, &outside))

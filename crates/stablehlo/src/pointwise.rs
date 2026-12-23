@@ -133,16 +133,62 @@ impl Pointwise {
     }
 }
 
+/// What a link-law density reads in place of the rounded value of a link.
+#[derive(Clone, Copy, PartialEq)]
+enum Inverse {
+    /// The logit of an `invlogit`.
+    Logit,
+    /// The log of an `exp` or of a `softmax`.
+    Log,
+}
+
+impl Inverse {
+    /// The value whose inverse is zero, which a summary may select as a stand-in.
+    fn stand_in(self) -> f64 {
+        match self {
+            Self::Logit => 0.5,
+            Self::Log => 1.0,
+        }
+    }
+}
+
 impl Emitter<'_> {
     /// Recover a logit through layout operations that only copy its probability.
     /// Group summaries may select the exact stand-in probability 0.5 (logit 0).
     pub(crate) fn invlogit_operand(&mut self, p: &Value) -> Option<Value> {
-        self.invlogit_view(p, &mut HashMap::new())
+        self.inverse_view(p, Inverse::Logit, &mut HashMap::new())
     }
 
-    fn invlogit_view(
+    /// Recover the log of an `exp` or `softmax` value through layout operations
+    /// that only copy it. The log stays finite where the value underflows.
+    pub(crate) fn log_operand(&mut self, p: &Value) -> Option<Value> {
+        self.inverse_view(p, Inverse::Log, &mut HashMap::new())
+    }
+
+    /// `softmax` writes `exp(shifted) / sum`, whose log is `shifted - log(sum)`.
+    pub(crate) fn remember_softmax(&mut self, p: &Value) {
+        self.softmaxes.insert(p.ssa.clone());
+    }
+
+    fn softmax_log(&mut self, exponentials: &Value, sums: &Value) -> Option<Value> {
+        let Pointwise::Unary(_, shifted) = self.pointwise.get(&exponentials.ssa)?.op.clone() else {
+            return None;
+        };
+        // Take one log per sum, not one per category.
+        let log_sums = match self.pointwise.get(&sums.ssa).map(|p| p.op.clone()) {
+            Some(Pointwise::Broadcast(sum, dims)) if !shape(&sums.ty).contains(&None) => {
+                let log_sum = self.log(&sum);
+                self.expand_axes(&log_sum, &dims, sums.ty.clone(), self.axes_of(sums))
+            }
+            _ => self.log(sums),
+        };
+        Some(self.sub(&shifted, &log_sums))
+    }
+
+    fn inverse_view(
         &mut self,
         p: &Value,
+        inverse: Inverse,
         seen: &mut HashMap<String, Option<Value>>,
     ) -> Option<Value> {
         if let Some(result) = seen.get(&p.ssa) {
@@ -150,36 +196,45 @@ impl Emitter<'_> {
         }
         let op = self.pointwise.get(&p.ssa)?.op.clone();
         if let Pointwise::Unary(op, z) = op {
-            return (op == "stablehlo.logistic").then(|| self.axes_view(&z, self.axes_of(p)));
+            let link = match inverse {
+                Inverse::Logit => "stablehlo.logistic",
+                Inverse::Log => "stablehlo.exponential",
+            };
+            return (op == link).then(|| self.axes_view(&z, self.axes_of(p)));
         }
         seen.insert(p.ssa.clone(), None);
-        let logit = match op {
+        let operand = match op {
+            Pointwise::Binary(_, exponentials, sums)
+                if inverse == Inverse::Log && self.softmaxes.contains(&p.ssa) =>
+            {
+                self.softmax_log(&exponentials, &sums)?
+            }
             Pointwise::Reshape(input) => {
-                let z = self.invlogit_view(&input, seen)?;
+                let z = self.inverse_view(&input, inverse, seen)?;
                 self.reshape_axes(&z, p.ty.clone(), self.axes_of(p))
             }
             Pointwise::Broadcast(input, dims) if !shape(&p.ty).contains(&None) => {
-                let z = self.invlogit_view(&input, seen)?;
+                let z = self.inverse_view(&input, inverse, seen)?;
                 self.expand_axes(&z, &dims, p.ty.clone(), self.axes_of(p))
             }
             Pointwise::Slice(input, starts, limits, strides) => {
-                let z = self.invlogit_view(&input, seen)?;
+                let z = self.inverse_view(&input, inverse, seen)?;
                 self.slice(&z, &starts, &limits, &strides)
             }
             Pointwise::Transpose(input, perm) => {
-                let z = self.invlogit_view(&input, seen)?;
+                let z = self.inverse_view(&input, inverse, seen)?;
                 self.transpose(&z, &perm)
             }
             Pointwise::Concat(parts, axis) => {
-                let logits = parts
+                let operands = parts
                     .iter()
-                    .map(|v| self.invlogit_view(v, seen))
+                    .map(|v| self.inverse_view(v, inverse, seen))
                     .collect::<Option<Vec<_>>>()?;
-                self.concatenate_parts(logits, axis, p.ty.clone(), self.axes_of(p))
+                self.concatenate_parts(operands, axis, p.ty.clone(), self.axes_of(p))
             }
             Pointwise::Gather(input, axis, indices) => {
                 let cell_axis = axis.checked_sub(self.batch_rank(&input))?;
-                let z = self.invlogit_view(&input, seen)?;
+                let z = self.inverse_view(&input, inverse, seen)?;
                 let ty = MlirTy::Ranked(vec![Some(indices.len() as u64)]);
                 let cells = indices
                     .into_iter()
@@ -189,28 +244,28 @@ impl Emitter<'_> {
                 self.gather_axis(&z, &index, 0, cell_axis)
             }
             Pointwise::Select(test, yes, no) => {
-                let half = |e: &Self, v: &Value| {
+                let stand_in = |e: &Self, v: &Value| {
                     matches!(
                         e.constants.get(&v.ssa),
-                        Some(flatppl_core::Packed::Real(data)) if **data == [0.5]
+                        Some(flatppl_core::Packed::Real(data)) if **data == [inverse.stand_in()]
                     )
                 };
                 let (a, b) = match (
-                    self.invlogit_view(&yes, seen),
-                    self.invlogit_view(&no, seen),
+                    self.inverse_view(&yes, inverse, seen),
+                    self.inverse_view(&no, inverse, seen),
                 ) {
                     (Some(a), Some(b)) => (a, b),
-                    (Some(a), None) if half(self, &no) => (a, self.constant_like(0.0, &no)),
-                    (None, Some(b)) if half(self, &yes) => (self.constant_like(0.0, &yes), b),
+                    (Some(a), None) if stand_in(self, &no) => (a, self.constant_like(0.0, &no)),
+                    (None, Some(b)) if stand_in(self, &yes) => (self.constant_like(0.0, &yes), b),
                     _ => return None,
                 };
                 self.select(&test, &a, &b)
             }
             _ => return None,
         };
-        let logit = self.axes_view(&logit, self.axes_of(p));
-        seen.insert(p.ssa.clone(), Some(logit.clone()));
-        Some(logit)
+        let operand = self.axes_view(&operand, self.axes_of(p));
+        seen.insert(p.ssa.clone(), Some(operand.clone()));
+        Some(operand)
     }
 
     pub(super) fn remember_pointwise(&mut self, ssa: &str, shape_source: &Value, op: Pointwise) {

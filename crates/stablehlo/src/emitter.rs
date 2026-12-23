@@ -248,6 +248,8 @@ pub struct Emitter<'m> {
     pure_ops: HashMap<(String, Option<Axes>), String>,
     /// Typed numeric producers; their SSA operands never change.
     pointwise: HashMap<String, pointwise::Producer>,
+    // Quotients that hold a softmax, so a density can take their exact log.
+    softmaxes: HashSet<String>,
     /// Expanded results belong to the current region, just like pure_ops.
     expanded: HashMap<(String, Vec<Option<u64>>, Axes), Value>,
     axes: HashMap<String, Axes>,
@@ -338,6 +340,7 @@ impl<'m> Emitter<'m> {
             inference_module: None,
             pure_ops: HashMap::new(),
             pointwise: HashMap::new(),
+            softmaxes: HashSet::new(),
             expanded: HashMap::new(),
             axes: HashMap::new(),
             constants: HashMap::new(),

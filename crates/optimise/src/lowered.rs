@@ -230,6 +230,13 @@ pub(super) fn unstable_head(head: &str) -> bool {
     link_law_head(head) || matches!(head, "iszero" | "broadcast.iszero")
 }
 
+/// The head of a link or of a parameter record: what a link rule matches below
+/// its law.
+pub(super) fn link_parameter_head(head: &str) -> bool {
+    let head = head.strip_prefix("broadcast.").unwrap_or(head);
+    head.starts_with("record.") || LINKS.contains(&head)
+}
+
 /// A lowered density head of a family the link rules read.
 pub(super) fn link_law_head(head: &str) -> bool {
     let head = head.strip_prefix("broadcast.").unwrap_or(head);
