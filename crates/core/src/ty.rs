@@ -413,14 +413,20 @@ impl ValueSet {
 
     /// The dimensions this set lacks against its scalar cell count: one per
     /// `stdsimplex(n)`/`zerosum(n)` factor, whose §03 reference measure is the
-    /// coordinate Lebesgue measure of its n − 1 free coordinates. `None` for
-    /// such a factor repeated a dynamic number of times, and for
-    /// `corrcholesky(n)`, a lower-dimensional set §03 gives no reference
-    /// measure (the support of `LKJCholesky`).
+    /// coordinate Lebesgue measure of its n − 1 free coordinates, and
+    /// n(n + 1)/2 per `corrcholesky(n)` factor, whose reference measure is the
+    /// one of `LKJCholesky` (§08): coordinate Lebesgue measure on the
+    /// n(n − 1)/2 strictly lower-triangular entries. `None` for a
+    /// `corrcholesky(n)` of dynamic size and for a lower-dimensional factor
+    /// repeated a dynamic number of times.
     pub fn chart_deficit(&self) -> Option<u64> {
         match self {
             ValueSet::StdSimplex(_) | ValueSet::ZeroSum(_) => Some(1),
-            ValueSet::CorrCholesky(_) => None,
+            ValueSet::CorrCholesky(Dim::Static(n)) => {
+                let n = u64::from(*n);
+                Some(n * (n + 1) / 2)
+            }
+            ValueSet::CorrCholesky(Dim::Dynamic) => None,
             ValueSet::CartPow(inner, n) => match (inner.chart_deficit()?, n) {
                 (0, _) => Some(0),
                 (d, Dim::Static(n)) => Some(d * u64::from(*n)),
@@ -759,6 +765,18 @@ impl fmt::Display for ValueSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn correlation_factors_lack_their_diagonal_and_upper_triangle() {
+        let factor = |n| ValueSet::CorrCholesky(Dim::Static(n));
+        assert_eq!(factor(1).chart_deficit(), Some(1));
+        assert_eq!(factor(3).chart_deficit(), Some(6));
+        let pair = ValueSet::CartPow(Box::new(factor(3)), Dim::Static(2));
+        assert_eq!(pair.chart_deficit(), Some(12));
+        assert_eq!(ValueSet::CorrCholesky(Dim::Dynamic).chart_deficit(), None);
+        let unknown = ValueSet::CartPow(Box::new(factor(3)), Dim::Dynamic);
+        assert_eq!(unknown.chart_deficit(), None);
+    }
 
     #[test]
     fn cartpow_over_nests_multi_axis() {
