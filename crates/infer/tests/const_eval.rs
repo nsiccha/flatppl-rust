@@ -71,18 +71,18 @@ fn prod_of_sizeof_resolves_iid_count() {
 // ---- the op-gap vs %dynamic distinction (§17.1) ----
 
 /// A fixed op the evaluator cannot fold at a shape position is a LOUD diagnostic
-/// (never a silent `%dynamic` that hides the gap). `max` is fixed-phase and
+/// (never a silent `%dynamic` that hides the gap). `pow` is fixed-phase and
 /// integer-valued but not (yet) in the const-eval table, so it must report —
 /// mentioning the op and that a shape needs it.
 ///
-/// (When `max` joins the const-eval table this flips to assert resolution — a
+/// (When `pow` joins the const-eval table this flips to assert resolution — a
 /// deliberate gap-documenting test, per the testing conventions.)
 #[test]
 fn op_gap_at_shape_position_is_a_loud_diagnostic() {
-    let ds = diags_at("x ~ iid(Normal(0.0, 1.0), max(6, 2))", Level::Shape);
+    let ds = diags_at("x ~ iid(Normal(0.0, 1.0), pow(6, 2))", Level::Shape);
     assert!(
         ds.iter()
-            .any(|d| d.message.contains("max") && d.message.contains("shape")),
+            .any(|d| d.message.contains("pow") && d.message.contains("shape")),
         "an unfoldable fixed op at a shape position should emit a loud diagnostic, got: {:?}",
         ds.iter().map(|d| &d.message).collect::<Vec<_>>()
     );
@@ -102,6 +102,52 @@ fn div_mod_resolve_at_shape_position() {
         out.contains("(%array 1 (1) (%scalar real))"),
         "mod(7, 2) should resolve to dim 1, got:\n{out}"
     );
+}
+
+/// `min`/`max` of two integers fold at a shape position. Both operand orders, so
+/// an extremum that returns its first or last operand shows; the operands may be
+/// shape observers, and `max(1, …)` clamps a size that would be negative.
+#[test]
+fn min_max_resolve_at_shape_position() {
+    for (size, dim) in [
+        ("min(6, 2)", 2),
+        ("min(2, 6)", 2),
+        ("max(6, 2)", 6),
+        ("max(2, 6)", 6),
+        ("min(2, lengthof(v))", 2),
+        ("min(7, lengthof(v))", 5),
+        ("max(2, lengthof(v) - 1)", 4),
+        ("max(1, lengthof(v) - 9)", 1),
+        ("min(sizeof(A)[1], sizeof(A)[2])", 3),
+    ] {
+        let src = format!(
+            "v = [1.0, 2.0, 3.0, 4.0, 5.0]\nA = fill(0.0, [3, 7])\n\
+             x ~ iid(Normal(0.0, 1.0), {size})"
+        );
+        let out = ir_at(&src, Level::Shape);
+        assert!(
+            out.contains(&format!(
+                "(%bind x (%meta ((%array 1 ({dim}) (%scalar real))"
+            )),
+            "{size} should resolve to dim {dim}, got:\n{out}"
+        );
+    }
+}
+
+/// An extremum of a size that varies between evaluations stays `%dynamic` with
+/// no diagnostic, whichever operand is fixed.
+#[test]
+fn min_max_of_a_parametric_size_stays_dynamic() {
+    for size in ["min(2, n)", "max(n, 2)"] {
+        let src = format!("n = elementof(posintegers)\nx ~ iid(Normal(0.0, 1.0), {size})");
+        let out = ir_at(&src, Level::Shape);
+        assert!(
+            out.contains("(%array 1 (%dynamic) (%scalar real))"),
+            "{size} should stay %dynamic, got:\n{out}"
+        );
+        let ds = diags_at(&src, Level::Shape);
+        assert!(ds.is_empty(), "{size}: {ds:?}");
+    }
 }
 
 /// Indexing a fixed shape vector folds (1-based `get`): `sizeof(A)[2]` selects
@@ -137,16 +183,16 @@ fn cat_folds_a_fixed_shape_vector() {
 
 /// The op-gap doctrine applies at EVERY shape-demand site, not just `iid`/
 /// `zeros`: a gapped `addaxes` axis count reports loudly instead of silently
-/// deferring. `max` is unfolded, so `addaxes(v, max(1, 0), 0)` must diagnose.
+/// deferring. `pow` is unfolded, so `addaxes(v, pow(1, 2), 0)` must diagnose.
 #[test]
 fn addaxes_gap_count_is_a_loud_diagnostic() {
     let ds = diags_at(
-        "v = [1.0, 2.0, 3.0]\nx = addaxes(v, max(1, 0), 0)",
+        "v = [1.0, 2.0, 3.0]\nx = addaxes(v, pow(1, 2), 0)",
         Level::Shape,
     );
     assert!(
         ds.iter()
-            .any(|d| d.message.contains("max") && d.message.contains("shape")),
+            .any(|d| d.message.contains("pow") && d.message.contains("shape")),
         "a gapped addaxes count should emit a loud diagnostic, got: {:?}",
         ds.iter().map(|d| &d.message).collect::<Vec<_>>()
     );
@@ -174,11 +220,11 @@ fn parametric_size_stays_dynamic_without_a_gap_error() {
 /// `%dynamic` wins over a gap: if a size expression mixes a genuinely-dynamic
 /// operand with an unfoldable op, the result is `%dynamic` with NO error — we
 /// only nag about an op-gap when the value would otherwise be fully known. Here
-/// `add(n, max(6, 2))` has a parametric `n` (dynamic) and an unfoldable
-/// `max` (gap); dynamic dominates, so no diagnostic fires.
+/// `add(n, pow(6, 2))` has a parametric `n` (dynamic) and an unfoldable
+/// `pow` (gap); dynamic dominates, so no diagnostic fires.
 #[test]
 fn dynamic_dominates_a_gap_no_error() {
-    let src = "n = elementof(nonnegintegers)\nx ~ iid(Normal(0.0, 1.0), add(n, max(6, 2)))";
+    let src = "n = elementof(nonnegintegers)\nx ~ iid(Normal(0.0, 1.0), add(n, pow(6, 2)))";
     let ds = diags_at(src, Level::Shape);
     assert!(
         !ds.iter().any(|d| d.message.contains("shape")),
@@ -209,6 +255,8 @@ fn lengthof_a_fixed_filter_resolves_a_shape() {
         ("x -> x < 0.0 || x > 4.0", 2),
         ("x -> x >= 0.5 && x <= 1.0", 2),
         ("fn(_ in interval(-3.0, -1.0))", 1),
+        ("x -> x > min(0, 1)", 4),
+        ("x -> x > max(0, 1)", 2),
     ] {
         let src = format!(
             "data = [1.0, 5.0, -2.0, 0.5, 1.5]\nwindow = interval(0.0, 2.0)\n\

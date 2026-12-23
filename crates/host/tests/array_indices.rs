@@ -14,6 +14,34 @@ fn onehot_has_a_static_length_with_a_runtime_index() -> Result<(), Box<dyn std::
 }
 
 #[test]
+fn an_extremum_of_a_static_length_sizes_an_index_range() -> Result<(), Box<dyn std::error::Error>> {
+    // Leading ranges `1:min(k, n)` of a runtime vector of 5 cells, read inside a function.
+    for (size, len) in [
+        ("min(2, lengthof(p))", 2),
+        ("min(7, lengthof(p))", 5),
+        ("max(2, lengthof(p) - 1)", 4),
+    ] {
+        let query = Context::default().parse(
+            &format!(
+                "x = elementof(cartpow(reals, 5))\n\
+                 leading(p) = p[indicesof(zeros({size}))]\n\
+                 inputs = x\noutputs = leading(x)"
+            ),
+            None,
+            None,
+        )?;
+        let exported = query.compile(&EmitOptions::default())?;
+        let schema = serde_json::to_value(exported)?;
+        assert_eq!(
+            schema["output"]["shape"],
+            serde_json::json!([len]),
+            "{size}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn index_vectors_construct_a_batched_lag_matrix() -> Result<(), Box<dyn std::error::Error>> {
     let query = Context::default().parse(
         "y = external(cartpow(reals, 5))\n\
