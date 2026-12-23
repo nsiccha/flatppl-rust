@@ -537,7 +537,9 @@ pub(crate) fn lower_softmax(
     match which {
         Softmax::Plain => {
             let d = splat(e, &s, &v);
-            Ok(e.div(&ex, &d))
+            let p = e.div(&ex, &d);
+            e.remember_softmax(&p);
+            Ok(p)
         }
         Softmax::Log => {
             let log_s = e.log(&s);

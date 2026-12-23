@@ -165,11 +165,40 @@ fn the_grouped_arm_reads_its_log_rates_through_the_guard() {
         // The second region is the grouped arm.
         let grouped = case.split_once("}, {").expect("the case has two regions").1;
         let grouped = grouped.split_once("stablehlo.return").unwrap().0;
-        let defined_by_select = |operand: &str| {
-            grouped.lines().any(|line| {
-                line.trim_start()
-                    .starts_with(&format!("{operand} = stablehlo.select"))
-            })
+        let definition = |operand: &str| {
+            grouped
+                .lines()
+                .find_map(|line| line.trim_start().strip_prefix(&format!("{operand} = ")))
+        };
+        // The guard is computed before the case, so a select on it reads a
+        // predicate that the arm does not define. The score selects again, on
+        // predicates of its own, from values the guard has already selected.
+        let guarded = |operand: &str| {
+            let mut operand = operand.to_owned();
+            while let Some(select) =
+                definition(&operand).and_then(|op| op.strip_prefix("stablehlo.select "))
+            {
+                let mut names = select
+                    .split([',', ' '])
+                    .filter(|name| name.starts_with('%'));
+                let (test, yes, no) = (
+                    names.next().unwrap(),
+                    names.next().unwrap(),
+                    names.next().unwrap(),
+                );
+                if definition(test).is_none() {
+                    return true;
+                }
+                let constant = |name| {
+                    definition(name).is_some_and(|op: &str| {
+                        op.starts_with("stablehlo.constant")
+                            || op.starts_with("stablehlo.broadcast_in_dim")
+                    })
+                };
+                assert!(constant(yes) || constant(no), "{select}\n{grouped}");
+                operand = if constant(yes) { no } else { yes }.to_owned();
+            }
+            false
         };
         let operands: Vec<&str> = grouped
             .lines()
@@ -181,14 +210,12 @@ fn the_grouped_arm_reads_its_log_rates_through_the_guard() {
             .collect();
         assert_eq!(
             operands.len(),
-            2,
-            "one exp for the summaries, one for the native rows:\n{grouped}"
+            3,
+            "one exp for the summaries, and the rate and the large-count rate of \
+             the native rows:\n{grouped}"
         );
         for operand in operands {
-            assert!(
-                defined_by_select(operand),
-                "{operand} is not guarded:\n{grouped}"
-            );
+            assert!(guarded(operand), "{operand} is not guarded:\n{grouped}");
         }
     }
 }

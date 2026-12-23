@@ -166,6 +166,49 @@ fn link_laws_lower_to_their_stable_forms() {
     }
 }
 
+/// Laws that share one link parameter all take their stable form, whichever is
+/// written first.
+#[test]
+fn laws_that_share_a_link_parameter_all_lower_to_their_stable_forms() {
+    let eta = "eta = elementof(reals)\ninputs = eta\n";
+    let cases = [
+        (
+            format!(
+                "{eta}outputs = logdensityof(Bernoulli(invlogit(eta)), 1) + \
+                 logdensityof(Bernoulli(invlogit(eta)), 0)\n"
+            ),
+            "Bernoulli",
+        ),
+        (
+            format!(
+                "{eta}outputs = (logdensityof(Poisson(exp(eta)), 1), \
+                 logdensityof(Poisson(exp(eta)), 3))\n"
+            ),
+            "Poisson",
+        ),
+        (
+            format!(
+                "{VECTOR}outputs = logdensityof(iid(Categorical(softmax(v)), 6), \
+                 [1, 1, 2, 2, 3, 3])\n"
+            ),
+            "Categorical",
+        ),
+        (
+            format!(
+                "{VECTOR}outputs = logdensityof(Bernoulli.(invlogit.(v)), [1, 0, 1]) + \
+                 logdensityof(Bernoulli.(invlogit.(v)), [0, 0, 1])\n"
+            ),
+            "Bernoulli",
+        ),
+    ];
+    for (source, law) in &cases {
+        let before = flatppl_syntax::print(&lower_before_stage(source));
+        let after = flatppl_syntax::print(&lower(source));
+        assert!(before.contains(law), "{law} before the stage:\n{before}");
+        assert!(!after.contains(law), "{law} after the stage:\n{after}");
+    }
+}
+
 /// Without the reductions the stage still runs. A caller that prepares the
 /// likelihood later skips it while determinizing and runs it after preparing.
 #[test]
