@@ -11,7 +11,7 @@ use flatppl_core::{
 };
 use flatppl_core::{BuiltinId, ConstRef, DistId};
 
-use crate::{Query, affine_scan, metric, probability_scan, recurrence, tensor};
+use crate::{Query, affine_scan, metric, probability_scan, scan, tensor};
 
 pub(super) fn legalize(
     module: &Module,
@@ -140,10 +140,10 @@ impl Walker<'_> {
                     .or_else(|| lift_matrix_vector_map(self.module, self.inputs, current))
                     .or_else(|| expand_static_cells(self.module, self.inputs, current))
                     .or_else(|| metric::lower(self.module, current))
-                    .or_else(|| recurrence::lower(self.module, self.inputs, current))
                     .or_else(|| affine_scan::square_scan(self.module, self.inputs, current))
                     .or_else(|| probability_scan::projection(self.module, self.inputs, current))
                     .or_else(|| affine_scan::residual_projection(self.module, self.inputs, current))
+                    .or_else(|| scan::canonical(self.module, self.inputs, current))
                     .unwrap_or(current);
                 if let Some(expanded) = expand_spline(self.module, replacement) {
                     self.splines.insert(replacement, expanded);
@@ -2240,6 +2240,9 @@ fn pointwise(name: BuiltinId) -> bool {
             | BuiltinId::Isnan
             | BuiltinId::Isinf
             | BuiltinId::Atan
+            | BuiltinId::Atan2
+            | BuiltinId::Invprobit
+            | BuiltinId::Probit
             | BuiltinId::Ceil
             | BuiltinId::Cos
             | BuiltinId::Div

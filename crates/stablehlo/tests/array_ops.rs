@@ -56,7 +56,19 @@ fn shapes_follow_the_written_sizes() {
     returns("fill(A, [2, 1])", "tensor<2x1x2x4xf32>");
     returns("reverse(v)", "tensor<3xf32>");
     returns("reverse([v, w])", "tensor<2x3xf32>");
+    returns(
+        "broadcast(x -> scatter([x,x], 4, [1,1]), v)",
+        "tensor<3x4xf32>",
+    );
+    returns(
+        "broadcast(i -> scatter(1.0, 3, i), [2,3])",
+        "tensor<2x3xf32>",
+    );
     returns("tile(v, 3)", "tensor<9xf32>");
+    returns(
+        "broadcast(x -> tile([x, x + 1.0], 3), v)",
+        "tensor<3x6xf32>",
+    );
     returns("tile(A, [2, 3])", "tensor<4x12xf32>");
     returns("splitblocks([1.0, 2.0, 3.0, z0], 2)", "tensor<2x2xf32>");
     returns("splitblocks(A, [1, 2])", "tensor<2x2x1x2xf32>");

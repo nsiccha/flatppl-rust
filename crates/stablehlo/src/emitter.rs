@@ -76,6 +76,8 @@ mod matrix_eigen;
 mod matrix_exp;
 #[path = "matrix_projection.rs"]
 mod matrix_projection;
+#[path = "selected_product.rs"]
+mod selected_product;
 
 #[path = "matrix_svd.rs"]
 mod matrix_svd;
@@ -254,6 +256,16 @@ pub struct Emitter<'m> {
     expanded: HashMap<(String, Vec<Option<u64>>, Axes), Value>,
     axes: HashMap<String, Axes>,
     constants: HashMap<String, constants::Constant>,
+    /// Tensors whose leading-axis rows are known values, by SSA: a read of a row at a
+    /// constant index is that value, so an unrolled scan needs no history buffer.
+    known_rows: HashMap<String, Vec<Value>>,
+    /// Nesting depth of unrolled scan steps. Their constant-index reads and full
+    /// history writes fold; other code keeps its lowering byte for byte.
+    pub(crate) unrolling: usize,
+    /// Inclusive bounds of integer values, by SSA, from their producers.
+    pub(crate) index_ranges: HashMap<String, (i64, i64)>,
+    /// Checked indices, by index SSA, base and upper bound.
+    pub(crate) checked_indices: HashMap<(String, i64, u64), Value>,
     /// Products lowered as one-element dots, by result SSA: the factors.
     elementwise_products: HashMap<String, (Value, Value)>,
     broadcast_frame: Vec<Option<u64>>,
@@ -344,6 +356,10 @@ impl<'m> Emitter<'m> {
             expanded: HashMap::new(),
             axes: HashMap::new(),
             constants: HashMap::new(),
+            known_rows: HashMap::new(),
+            unrolling: 0,
+            index_ranges: HashMap::new(),
+            checked_indices: HashMap::new(),
             elementwise_products: HashMap::new(),
             broadcast_frame: Vec::new(),
             call_frame: Vec::new(),
@@ -613,6 +629,58 @@ impl<'m> Emitter<'m> {
         self.constant(x, MlirTy::Scalar)
     }
 
+    /// The inclusive bounds of an integer value: from its producer, or from its fixed cells.
+    pub(crate) fn known_range(&self, v: &Value) -> Option<(i64, i64)> {
+        if v.elem != ElemKind::Int {
+            return None;
+        }
+        if let Some(&range) = self.index_ranges.get(&v.ssa) {
+            return Some(range);
+        }
+        let data = self.constants.get(&v.ssa)?;
+        data.iter()
+            .try_fold(None, |range: Option<(i64, i64)>, cell| match cell {
+                Scalar::Int(n) => Some(Some(
+                    range.map_or((n, n), |(lo, hi)| (lo.min(n), hi.max(n))),
+                )),
+                _ => None,
+            })?
+    }
+
+    /// Whether a pure result is defined in the current region.
+    pub(crate) fn pure_in_scope(&self, ssa: &str) -> bool {
+        self.pure_ops.values().any(|known| known == ssa)
+    }
+
+    pub(crate) fn set_range(&mut self, v: &Value, range: (i64, i64)) {
+        if v.elem == ElemKind::Int {
+            self.index_ranges.insert(v.ssa.clone(), range);
+        }
+    }
+
+    fn copy_range(&mut self, from: &Value, to: &Value) {
+        if to.elem == ElemKind::Int
+            && let Some(range) = self.known_range(from)
+        {
+            self.set_range(to, range);
+        }
+    }
+
+    fn range_of_pair(
+        &mut self,
+        out: &Value,
+        a: &Value,
+        b: &Value,
+        combine: impl Fn((i64, i64), (i64, i64)) -> Option<(i64, i64)>,
+    ) {
+        if out.elem == ElemKind::Int
+            && let (Some(ra), Some(rb)) = (self.known_range(a), self.known_range(b))
+            && let Some(range) = combine(ra, rb)
+        {
+            self.set_range(out, range);
+        }
+    }
+
     pub(crate) fn index_vector(&mut self, length: u64, zero_based: bool) -> Value {
         let ty = MlirTy::Ranked(vec![Some(length)]);
         let ssa = self.pure(format!(
@@ -624,6 +692,10 @@ impl<'m> Emitter<'m> {
             ty,
             elem: ElemKind::Int,
         };
+        let start = i64::from(!zero_based);
+        if let Ok(last) = i64::try_from(length) {
+            self.set_range(&indices, (0, last - 1));
+        }
         let result = if zero_based {
             indices
         } else {
@@ -631,7 +703,6 @@ impl<'m> Emitter<'m> {
             self.add(&indices, &one)
         };
         if length <= constants::MAX_FOLDED_ELEMENTS as u64 {
-            let start = i64::from(!zero_based);
             self.remember_constant(
                 &result.ssa,
                 (0..length).map(|i| Scalar::Int(i as i64 + start)),
@@ -835,10 +906,18 @@ impl<'m> Emitter<'m> {
     }
 
     pub fn add(&mut self, a: &Value, b: &Value) -> Value {
-        self.binary("stablehlo.add", a, b)
+        let out = self.binary("stablehlo.add", a, b);
+        self.range_of_pair(&out, a, b, |(a, b), (c, d)| {
+            Some((a.checked_add(c)?, b.checked_add(d)?))
+        });
+        out
     }
     pub fn sub(&mut self, a: &Value, b: &Value) -> Value {
-        self.binary("stablehlo.subtract", a, b)
+        let out = self.binary("stablehlo.subtract", a, b);
+        self.range_of_pair(&out, a, b, |(a, b), (c, d)| {
+            Some((a.checked_sub(d)?, b.checked_sub(c)?))
+        });
+        out
     }
     pub fn mul(&mut self, a: &Value, b: &Value) -> Value {
         self.binary("stablehlo.multiply", a, b)
@@ -1075,11 +1154,15 @@ impl<'m> Emitter<'m> {
     /// `crate::ops` refuses a `Bool` operand, which §07's `reals` domain does
     /// not admit.
     pub fn min(&mut self, a: &Value, b: &Value) -> Value {
-        self.binary("stablehlo.minimum", a, b)
+        let out = self.binary("stablehlo.minimum", a, b);
+        self.range_of_pair(&out, a, b, |(a, b), (c, d)| Some((a.min(c), b.min(d))));
+        out
     }
     /// See [`Emitter::min`].
     pub fn max(&mut self, a: &Value, b: &Value) -> Value {
-        self.binary("stablehlo.maximum", a, b)
+        let out = self.binary("stablehlo.maximum", a, b);
+        self.range_of_pair(&out, a, b, |(a, b), (c, d)| Some((a.max(c), b.max(d))));
+        out
     }
 
     // ---- §06 change-of-variables inverse heads -----------------------------
@@ -1455,6 +1538,12 @@ impl<'m> Emitter<'m> {
     /// hardcoded `Real`. A matching pair (every existing caller, all-`Real`)
     /// converts nothing, so the output stays byte-identical to before.
     pub fn select(&mut self, c: &Value, a: &Value, b: &Value) -> Value {
+        let out = self.select_unranged(c, a, b);
+        self.range_of_pair(&out, a, b, |(a, b), (c, d)| Some((a.min(c), b.max(d))));
+        out
+    }
+
+    fn select_unranged(&mut self, c: &Value, a: &Value, b: &Value) -> Value {
         let elem_target = if elem_rank(a.elem) >= elem_rank(b.elem) {
             a.elem
         } else {
@@ -1509,6 +1598,12 @@ impl<'m> Emitter<'m> {
     /// `v` unchanged, emits no line — when `v` is already at `target`, so
     /// callers can convert unconditionally without checking first.
     pub fn convert(&mut self, v: &Value, target: ElemKind) -> Value {
+        let out = self.convert_unranged(v, target);
+        self.copy_range(v, &out);
+        out
+    }
+
+    fn convert_unranged(&mut self, v: &Value, target: ElemKind) -> Value {
         if v.elem == target {
             return v.clone();
         }
@@ -1731,6 +1826,12 @@ impl<'m> Emitter<'m> {
     /// `Scalar`. Shape-only — same element-type-preserving contract as
     /// [`Emitter::slice`], so the result `elem` copies `a`'s.
     pub fn reshape(&mut self, a: &Value, ty: MlirTy) -> Value {
+        let out = self.reshape_unranged(a, ty);
+        self.copy_range(a, &out);
+        out
+    }
+
+    fn reshape_unranged(&mut self, a: &Value, ty: MlirTy) -> Value {
         let batch = self.batch_rank(a);
         let rank = shape(&ty).len() - batch;
         let axes = Axes {
@@ -1776,6 +1877,15 @@ impl<'m> Emitter<'m> {
     /// broadcast). Shape-only — same element-type-preserving contract as
     /// [`Emitter::slice`], so the result `elem` copies `a`'s.
     pub fn broadcast_in_dim(&mut self, a: &Value, dims: &[u64], ty: MlirTy) -> Value {
+        if a.ty == ty && dims.iter().copied().eq(0..dims.len() as u64) {
+            return a.clone();
+        }
+        let out = self.broadcast_in_dim_unranged(a, dims, ty);
+        self.copy_range(a, &out);
+        out
+    }
+
+    fn broadcast_in_dim_unranged(&mut self, a: &Value, dims: &[u64], ty: MlirTy) -> Value {
         if let Some(value) =
             self.map_complex_shape(a, |e, v| e.broadcast_in_dim(v, dims, ty.clone()))
         {
@@ -2218,6 +2328,41 @@ impl<'m> Emitter<'m> {
     /// (`stablehlo.concatenate %a, %b, dim = 0 : (tensor<1x3xf32>,
     /// tensor<1x3xf32>) -> tensor<2x3xf32>`).
     pub fn vector(&mut self, elems: &[Value]) -> Value {
+        let value = self.vector_rows(elems);
+        // Rows are kept for unrolled scan histories only.
+        if self.unrolling > 0
+            && self.batch_rank(&value) == 0
+            && elems.iter().all(|v| self.batch_rank(v) == 0)
+        {
+            self.remember_rows(&value, elems.to_vec());
+        }
+        value
+    }
+
+    /// Remember the leading-axis rows of an unbatched tensor.
+    pub(crate) fn remember_rows(&mut self, value: &Value, rows: Vec<Value>) {
+        if matches!(&value.ty, MlirTy::Ranked(dims) if dims.first() == Some(&Some(rows.len() as u64)))
+        {
+            self.known_rows.insert(value.ssa.clone(), rows);
+        }
+    }
+
+    /// Row `index` of an unbatched tensor whose rows are known.
+    pub(crate) fn known_row(&self, value: &Value, index: u64) -> Option<Value> {
+        if self.batch_rank(value) != 0 {
+            return None;
+        }
+        self.known_rows
+            .get(&value.ssa)?
+            .get(usize::try_from(index).ok()?)
+            .cloned()
+    }
+
+    pub(crate) fn known_rows_of(&self, value: &Value) -> Option<Vec<Value>> {
+        self.known_rows.get(&value.ssa).cloned()
+    }
+
+    fn vector_rows(&mut self, elems: &[Value]) -> Value {
         assert!(!elems.is_empty(), "vector: expected at least one element");
         if self.restrict_enzyme_compatible && elems[0].elem == ElemKind::Complex {
             let (re, im) = self.split_complex_shapes(elems);
@@ -2442,6 +2587,12 @@ impl<'m> Emitter<'m> {
         // Reverse has no view recipe, so remember its fixed values here.
         if let Some(values) = self.fixed_reversed(a, dims) {
             self.remember_constant(&out.ssa, values);
+        }
+        if dims == [0]
+            && let Some(mut rows) = self.known_rows_of(a)
+        {
+            rows.reverse();
+            self.remember_rows(&out, rows);
         }
         out
     }
@@ -2671,6 +2822,100 @@ impl<'m> Emitter<'m> {
         let ssa = self.pure(format!(
             "\"stablehlo.scatter\"({}, {}, {}) <{{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<{update_window_dims}inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>, unique_indices = false}}> ({{\n^bb0({left}: {scalar_ty}, {right}: {scalar_ty}):\n  {sum} = stablehlo.add {left}, {right} : {scalar_ty}\n  stablehlo.return {sum} : {scalar_ty}\n}}) : ({result_ty}, {}, {}) -> {result_ty}",
             initial.ssa, indices.ssa, updates.ssa,
+            indices.ty.render(self.dtype, ElemKind::Int),
+            updates.ty.render(self.dtype, updates.elem),
+        ));
+        Value {
+            ssa,
+            ty,
+            elem: updates.elem,
+        }
+    }
+
+    /// Add `updates` into a zero array of shape `dims`. Operand axis
+    /// `selected[k]` takes its zero-based coordinate from `columns[k]`, which
+    /// has the shape of the non-window update axes. Every other operand axis is
+    /// a whole window and matches update axis `window[j]`, in order.
+    pub(crate) fn scatter_add_selected(
+        &mut self,
+        dims: &[u64],
+        selected: &[usize],
+        columns: &[Value],
+        window: &[usize],
+        updates: &Value,
+    ) -> Value {
+        let zero = match updates.elem {
+            ElemKind::Int => self.int_value_const(0),
+            ElemKind::Real => self.scalar(0.0),
+            _ => unreachable!("scatter-add updates must be real or integer"),
+        };
+        let ty = MlirTy::Ranked(dims.iter().map(|&d| Some(d)).collect());
+        let initial = self.broadcast_in_dim(&zero, &[], ty.clone());
+        let mut point: Vec<_> = shape(&updates.ty)
+            .iter()
+            .enumerate()
+            .filter(|(axis, _)| !window.contains(axis))
+            .map(|(_, &d)| d)
+            .collect();
+        let index_dim = point.len();
+        point.push(Some(1));
+        let parts: Vec<Value> = columns
+            .iter()
+            .map(|c| self.reshape(c, MlirTy::Ranked(point.clone())))
+            .collect();
+        point[index_dim] = Some(columns.len() as u64);
+        let index_ty = MlirTy::Ranked(point);
+        let indices = if let [only] = parts.as_slice() {
+            only.clone()
+        } else {
+            let names: Vec<_> = parts.iter().map(|v| v.ssa.as_str()).collect();
+            let types: Vec<_> = parts
+                .iter()
+                .map(|v| v.ty.render(self.dtype, ElemKind::Int))
+                .collect();
+            let ssa = self.pure(format!(
+                "stablehlo.concatenate {}, dim = {index_dim} : ({}) -> {}",
+                names.join(", "),
+                types.join(", "),
+                index_ty.render(self.dtype, ElemKind::Int)
+            ));
+            Value {
+                ssa,
+                ty: index_ty,
+                elem: ElemKind::Int,
+            }
+        };
+        let list = |xs: &[usize]| {
+            xs.iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let window_dims = if window.is_empty() {
+            String::new()
+        } else {
+            format!("update_window_dims = [{}], ", list(window))
+        };
+        let batching = match self.batch_rank(updates) {
+            0 => String::new(),
+            n => {
+                let axes = list(&(0..n).collect::<Vec<_>>());
+                format!(
+                    "input_batching_dims = [{axes}], scatter_indices_batching_dims = [{axes}], "
+                )
+            }
+        };
+        let selected = list(selected);
+        let scalar_ty = MlirTy::Scalar.render(self.dtype, updates.elem);
+        let result_ty = ty.render(self.dtype, updates.elem);
+        let left = self.fresh();
+        let right = self.fresh();
+        let sum = self.fresh();
+        let ssa = self.pure(format!(
+            "\"stablehlo.scatter\"({}, {}, {}) <{{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<{window_dims}inserted_window_dims = [{selected}], {batching}scatter_dims_to_operand_dims = [{selected}], index_vector_dim = {index_dim}>, unique_indices = false}}> ({{\n^bb0({left}: {scalar_ty}, {right}: {scalar_ty}):\n  {sum} = stablehlo.add {left}, {right} : {scalar_ty}\n  stablehlo.return {sum} : {scalar_ty}\n}}) : ({result_ty}, {}, {}) -> {result_ty}",
+            initial.ssa,
+            indices.ssa,
+            updates.ssa,
             indices.ty.render(self.dtype, ElemKind::Int),
             updates.ty.render(self.dtype, updates.elem),
         ));
@@ -5309,6 +5554,9 @@ impl<'m> Emitter<'m> {
         id: NodeId,
         args: &[NodeId],
     ) -> Result<Value, EmitError> {
+        if let Some(value) = self.selected_reads(id, args)? {
+            return Ok(value);
+        }
         if let Some(value) = self.lower_companion_history(args) {
             return value;
         }

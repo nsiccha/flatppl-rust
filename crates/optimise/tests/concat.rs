@@ -102,6 +102,24 @@ fn stacking_every_row_or_column_again_is_the_matrix() {
         "rowstack([P[1, :], P[2, :]])",
         "rowstack([P[1, :], P[3, :], P[2, :]])",
         "colstack([P[:, 2], P[:, 1]])",
+        // A gap: three rows, but row 2 is missing and row 3 is read twice.
+        "rowstack([P[1, :], P[3, :], P[3, :]])",
+    ] {
+        assert!(
+            optimise_model(&format!("{input}outputs = {stack}\n")).is_none(),
+            "{stack}"
+        );
+    }
+}
+
+/// Rows of two matrices are not one restacked matrix, even when they cover both.
+#[test]
+fn stacking_rows_of_two_matrices_is_not_a_restack() {
+    let input = "P = external(cartpow(reals, [2, 2]))\nQ = external(cartpow(reals, [2, 2]))\n\
+                 inputs = (P, Q)\n";
+    for stack in [
+        "rowstack([P[1, :], Q[2, :]])",
+        "rowstack([P[1, :], P[2, :], Q[1, :], Q[2, :]])",
     ] {
         assert!(
             optimise_model(&format!("{input}outputs = {stack}\n")).is_none(),

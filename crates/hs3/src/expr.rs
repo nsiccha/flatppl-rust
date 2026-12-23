@@ -161,17 +161,7 @@ fn identifiers(src: &str, v03: bool) -> Result<Vec<String>> {
 // Lambda wrapper with explicit parameter values
 // ---------------------------------------------------------------------------
 
-/// Bind the observable (or whole observable record) and pass all other value
-/// references through one explicit parameter. Two or more references form a
-/// tuple; a sole reference is passed directly because tuples need two entries.
-/// User-call heads remain fixed helpers
-/// or standard modules; their varying arguments occur in the call's children.
-pub(crate) fn wrap_callback(
-    b: &mut Builder,
-    body: NodeId,
-    obs_names: &[&str],
-    record: bool,
-) -> Callback {
+pub(crate) fn value_references(b: &Builder, body: NodeId) -> Vec<flatppl_core::id::Symbol> {
     fn collect(b: &Builder, node: NodeId, names: &mut Vec<flatppl_core::id::Symbol>) {
         match b.m.node(node) {
             Node::Ref(r) if r.ns == RefNs::SelfMod => {
@@ -189,6 +179,21 @@ pub(crate) fn wrap_callback(
     }
     let mut captures = Vec::new();
     collect(b, body, &mut captures);
+    captures
+}
+
+/// Bind the observable (or whole observable record) and pass all other value
+/// references through one explicit parameter. Two or more references form a
+/// tuple; a sole reference is passed directly because tuples need two entries.
+/// User-call heads remain fixed helpers
+/// or standard modules; their varying arguments occur in the call's children.
+pub(crate) fn wrap_callback(
+    b: &mut Builder,
+    body: NodeId,
+    obs_names: &[&str],
+    record: bool,
+) -> Callback {
+    let mut captures = value_references(b, body);
     captures.retain(|name| !obs_names.contains(&b.m.resolve(*name)));
     let mut rewritten = body;
     let mut entries = Vec::new();
@@ -459,6 +464,11 @@ fn tokenize(src: &str, v03: bool) -> Result<Vec<Tok>> {
             '-' => {
                 toks.push(Tok::Minus);
                 i += 1;
+            }
+            // Report the non-standard ROOT spelling in the 0.3 document checker.
+            '*' if v03 && chars.get(i + 1) == Some(&'*') => {
+                toks.push(Tok::Caret);
+                i += 2;
             }
             '*' => {
                 toks.push(Tok::Star);

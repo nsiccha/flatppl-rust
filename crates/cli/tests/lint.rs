@@ -24,6 +24,56 @@ fn clean_file_lints_clean() {
 }
 
 #[test]
+fn lint_resolves_imports_relative_to_each_declaring_file() {
+    let dir = Scratch::new("lint-import");
+    let main = dir.path("main.flatppl");
+    fs::create_dir(dir.path("modules")).unwrap();
+    fs::write(
+        &main,
+        "m = load_module(\"modules/model.flatppl\")\nx = m.mean\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path("modules/model.flatppl"),
+        "d = load_module(\"data.flatppl\")\nmean = d.value\n",
+    )
+    .unwrap();
+    fs::write(dir.path("modules/data.flatppl"), "value = 1.0\n").unwrap();
+    let out = bin().arg("lint").arg(&main).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    fs::write(
+        &main,
+        "m = load_module(\"modules/model.flatppl\")\nx = m.missing\n",
+    )
+    .unwrap();
+    let out = bin().arg("lint").arg(&main).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("missing"));
+}
+
+#[test]
+fn missing_import_respects_unresolved_name_severity() {
+    let dir = Scratch::new("lint-missing-import");
+    let file = dir.path("main.flatppl");
+    fs::write(&file, "m = load_module(\"missing.flatppl\")\nx = m.y\n").unwrap();
+    let out = bin().arg("lint").arg(&file).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("missing.flatppl"));
+    let out = bin()
+        .args(["lint", "--warn", "unresolved-name"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("warning[unresolved-name]"));
+}
+
+#[test]
 fn warnings_alone_do_not_fail_but_print() {
     let dir = Scratch::new("warn");
     let f = dir.path("m.flatppl");

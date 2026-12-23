@@ -214,7 +214,13 @@ fn directory_scope_is_part_of_module_identity() {
 fn archive_format_checks_and_lint_do_not_edit_the_container() {
     let dir = Scratch::new("archive-format");
     let bytes = flatppl_bundle::pack(
-        [("main.flatppl".into(), b"x = 1\n".to_vec())],
+        [
+            (
+                "main.flatppl".into(),
+                b"m = load_module(\"sub/m.flatppl\")\nx = m.y\n".to_vec(),
+            ),
+            ("sub/m.flatppl".into(), b"y = 1\n".to_vec()),
+        ],
         flatppl_bundle::Compression::Stored,
     )
     .unwrap();

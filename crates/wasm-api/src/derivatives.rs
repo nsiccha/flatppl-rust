@@ -16,6 +16,22 @@ pub(crate) struct Request {
     pub resolutions: BTreeMap<String, Edges>,
 }
 
+impl Request {
+    pub(crate) fn resolve_modules(
+        &self,
+        root: &Module,
+        path: &str,
+    ) -> Result<flatppl_infer::ModuleBundle, Failure> {
+        let modules = self
+            .resolutions
+            .iter()
+            .map(|(path, edges)| (path.clone(), edges.modules.clone()))
+            .collect();
+        flatppl_mathdoc::render::resolve_bundle(root, path, &self.sources, &modules)
+            .map_err(|message| failure(path, &self.source, None, message))
+    }
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub(crate) struct Edges {
     #[serde(default)]
@@ -69,14 +85,7 @@ pub(crate) struct Resolved {
 pub(crate) fn resolve(request: &Request, path: &str) -> Result<Resolved, Failure> {
     let root = flatppl_syntax::parse(&request.source)
         .map_err(|error| failure(path, &request.source, error.span, error.message))?;
-    let modules = request
-        .resolutions
-        .iter()
-        .map(|(path, edges)| (path.clone(), edges.modules.clone()))
-        .collect();
-    let mut bundle =
-        flatppl_mathdoc::render::resolve_bundle(&root, path, &request.sources, &modules)
-            .map_err(|message| failure(path, &request.source, None, message))?;
+    let mut bundle = request.resolve_modules(&root, path)?;
     let dependencies: Vec<_> = bundle
         .module_entries()
         .map(|(path, module)| (path.to_string(), module.clone()))

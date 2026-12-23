@@ -1263,17 +1263,13 @@ impl<'m> Emitter<'m> {
             .map(|((_, r), &a)| (r.name, a))
             .collect();
         for ((pname, r), &a) in entries.iter().zip(&args) {
-            // `splitblocks(A, [1, n])`: element i is row i of A, typed as a
-            // row (a 1×n block and its row hold the same entries).
+            // Index the row directly, but type the call at the full
+            // [1, n] block shape declared by splitblocks.
             if let Some(m_) = self.row_blocks(a)
-                && let Some(Type::Array { shape, elem }) = self.ty(m_)
-                && shape.len() == 2
+                && let Some(Type::Array { elem, .. }) = self.ty(self.resolve(a))
             {
                 let e = self.expr(m_)?;
-                elem_tys.push(Type::Array {
-                    shape: vec![shape[1]].into(),
-                    elem,
-                });
+                elem_tys.push(*elem);
                 locals.insert(r.name, Ex::atom(format!("{}[{index}]", e.at(P_ATOM))));
                 continue;
             }

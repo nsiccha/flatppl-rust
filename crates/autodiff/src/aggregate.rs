@@ -246,6 +246,29 @@ struct Aggregate {
     empty: bool,
 }
 
+/// Whether a closed scalar reads a whole real array. Only scalar references and
+/// indexed cells are traced through the body, so the scalar itself is the capture.
+fn reads_whole_array(module: &Module, root: NodeId) -> bool {
+    let mut found = false;
+    let mut pending = vec![root];
+    let mut seen = HashSet::new();
+    while let Some(node) = pending.pop() {
+        if !seen.insert(node) {
+            continue;
+        }
+        match module.node(node) {
+            Node::Axis(_) => return false,
+            Node::Ref(_) => {
+                found |= module.type_of(node).is_some_and(|ty| {
+                    !crate::record::is_passive(ty) && tensor::real_shape_of(ty) != Some(&[])
+                });
+            }
+            _ => pending.extend(module.node(node).children()),
+        }
+    }
+    found
+}
+
 fn read(module: &Module, args: &[NodeId]) -> Option<Aggregate> {
     let [reduction, axes, body] = *args else {
         return None;
@@ -278,7 +301,7 @@ fn read(module: &Module, args: &[NodeId]) -> Option<Aggregate> {
                 .any(|&s| matches!(module.node(s), Node::Axis(_)))
         {
             checked_axes(module, selectors)?;
-            let shape = tensor::real_shape(module, *primal)?;
+            let shape = tensor::numeric_shape(module, *primal)?;
             if shape.len() != selectors.len() {
                 return None;
             }
@@ -288,13 +311,17 @@ fn read(module: &Module, args: &[NodeId]) -> Option<Aggregate> {
                     return None;
                 }
             }
+            // An integer cell only sets the extent of its axes.
+            if tensor::real_shape(module, *primal).is_none() {
+                continue;
+            }
             sites.push(Site {
                 local: node,
                 primal: *primal,
                 axes: selectors.to_vec(),
             });
-        } else if matches!(module.node(node), Node::Ref(_))
-            && tensor::real_shape(module, node) == Some(&[])
+        } else if tensor::real_shape(module, node) == Some(&[])
+            && (matches!(module.node(node), Node::Ref(_)) || reads_whole_array(module, node))
         {
             sites.push(Site {
                 local: node,

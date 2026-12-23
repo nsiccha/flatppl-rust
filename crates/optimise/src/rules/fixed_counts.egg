@@ -1,0 +1,23 @@
+; The host proves the fixed counts and one shared scalar probability.
+; A success is Bernoulli(1) or Geometric(0). The latter retains p > 0.
+; Weights are real so totals cannot overflow a 32-bit target integer.
+(ruleset fixed-counts)
+(relation fixed-trials (Expr Expr String i64 i64 i64 i64))
+
+(rule ((= score (U "sum" cells))
+       (fixed-trials cells p law outcome yes no coefficient)
+       (> yes 0) (> no 0))
+      ((union score
+          (B "add" (Real coefficient)
+             (B "add"
+                (B "mul" (Real yes) (B law (U "record.fp" p) (Integer outcome)))
+                (B "mul" (Real no) (B "density.Bernoulli" (U "record.fp" p) (Integer 0)))))))
+      :ruleset fixed-counts :name "fixed-counts.sum")
+
+; Omit the absent term, since zero times log(0) is undefined.
+(rule ((= score (U "sum" cells)) (fixed-trials cells p law outcome yes 0 0) (> yes 0))
+      ((union score (B "mul" (Real yes) (B law (U "record.fp" p) (Integer outcome)))))
+      :ruleset fixed-counts :name "fixed-counts.successes")
+(rule ((= score (U "sum" cells)) (fixed-trials cells p law outcome 0 no 0) (> no 0))
+      ((union score (B "mul" (Real no) (B "density.Bernoulli" (U "record.fp" p) (Integer 0)))))
+      :ruleset fixed-counts :name "fixed-counts.failures")

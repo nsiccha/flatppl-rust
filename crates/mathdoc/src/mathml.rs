@@ -341,6 +341,12 @@ fn write_sum_lines(out: &mut String, m: &Math) {
 /// indices, the back-reference attribute on the outermost element.
 fn write_ident(out: &mut String, id: &Ident) {
     let attr = match &id.target {
+        Some(t) if t.starts_with('@') => format!(" data-flatppl-group=\"{}\"", escape(t)),
+        Some(t) if id.name.starts_with(&format!("{t}.")) => format!(
+            " data-flatppl-ref=\"{}\" data-flatppl-path=\"{}\"",
+            escape(t),
+            escape(&id.name)
+        ),
         Some(t) => format!(" data-flatppl-ref=\"{}\"", escape(t)),
         None => String::new(),
     };

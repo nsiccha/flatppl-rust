@@ -110,7 +110,10 @@ pub(super) fn family(m: &Module, id: NodeId, boundary: &HashSet<Symbol>) -> Opti
             return None;
         }
         let [body] = *function.args else { return None };
-        *call(m, body, "builtin_logdensityof")?.args.first()?
+        match call(m, body, "builtin_logdensityof") {
+            Some(density) => *density.args.first()?,
+            None => return super::events::scores_density(m, body).then(|| "Composite".into()),
+        }
     };
     match m.node(kernel) {
         Node::Const(s) => Some(m.resolve(*s).into()),

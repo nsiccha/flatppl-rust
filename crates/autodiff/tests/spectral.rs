@@ -6,7 +6,7 @@ fn real_spectral_products_round_trip_as_ordinary_source() {
     for (call, score) in [
         ("l.svd(A)", "sum(y.S)"),
         ("l.cond(A)", "y"),
-        ("l.pinv(A)", "sum(y)"),
+        ("l.pinv(A, -1.0, 0.0)", "sum(y)"),
         ("l.lstsq(A, b, 0.7, 0.02)", "sum(y)"),
     ] {
         for (index, product) in [gradient, jvp, vjp].into_iter().enumerate() {

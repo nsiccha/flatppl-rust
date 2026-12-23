@@ -530,6 +530,9 @@ fn lower_normalized_weight_sample(
     if let Some(sample) = lower_normalized_superpose_sample(m, measure, rng) {
         return sample;
     }
+    if let Some(law) = crate::density::tilt::on_set(m, measure)? {
+        return sample_set_law(m, law, rng, sample_name);
+    }
     let (base, valid) = normalized_sample_base(m, measure)?;
     let (value, next) = if sample_name.is_some() {
         let draw = graph::call(m, BuiltinId::Draw, &[base]);
@@ -1062,8 +1065,6 @@ fn lower_draw(
     Ok(build_sample_term(m, ctor, kernel_input, rng, sample_name))
 }
 
-/// Sort iid samples for an ordered law, or project independent Normals onto
-/// zero sum. Each rule retains the primitive sample's successor state.
 fn lower_tilt_sample(
     m: &mut Module,
     measure: NodeId,
@@ -1073,15 +1074,26 @@ fn lower_tilt_sample(
     if let Some(law) = crate::density::exponential_tilt::recognize(m, measure) {
         return sample_exponential_tilt(m, law, rng, sample_name);
     }
-    use crate::density::tilt::{SetLaw, elementwise, normal_parameters, on_set, project_sum};
-
-    let law = on_set(m, measure)?.ok_or_else(|| {
+    let law = crate::density::tilt::on_set(m, measure)?.ok_or_else(|| {
         refuse(
             measure,
             m,
             "tilt sampling requires a supported closed law on Lebesgue(ordered(n)) or Lebesgue(zerosum(n))",
         )
     })?;
+    sample_set_law(m, law, rng, sample_name)
+}
+
+/// Sort iid samples for an ordered law, or project independent Normals onto
+/// zero sum. Each rule retains the primitive sample's successor state.
+fn sample_set_law(
+    m: &mut Module,
+    law: crate::density::tilt::SetLaw,
+    rng: NodeId,
+    sample_name: Option<Symbol>,
+) -> Result<(NodeId, NodeId), RefuseError> {
+    use crate::density::tilt::{SetLaw, elementwise, normal_parameters, project_sum};
+
     match law {
         SetLaw::IidNormal(normal) => Ok(lower_iid_normal_on_set(m, normal, rng, sample_name)),
         SetLaw::OrderedIid { source, kernel, .. } => {
@@ -1248,6 +1260,43 @@ fn lower_iid_sample(
             "iid sample size is not a statically-resolved shape (dynamic or unresolved domain)",
         )
     })?;
+    if let Some((base, inner)) = split_iid(m, kernel) {
+        // Draw one contiguous batch. Partition only the draw axis so each
+        // vector or matrix event stays intact at every nested iid level.
+        let dims = iid_static_shape(m, inner)
+            .ok_or_else(|| refuse(inner, m, "nested iid requires fixed sizes"))?;
+        let size = |axes: &[usize]| {
+            axes.iter()
+                .try_fold(1u32, |n, &axis| n.checked_mul(u32::try_from(axis).ok()?))
+        };
+        let (width, count) = size(&dims)
+            .and_then(|w| Some((w, w.checked_mul(size(&shape)?)?)))
+            .filter(|&(_, count)| count > 0)
+            .ok_or_else(|| {
+                refuse(
+                    inner,
+                    m,
+                    "nested iid needs a representable positive sample count",
+                )
+            })?;
+        let length = m.alloc(Node::Lit(Scalar::Int(i64::from(count))));
+        let flat = graph::call(m, BuiltinId::Iid, &[base, length]);
+        let (draws, next) = lower_iid_sample(m, base, flat, rng, sample_name)?;
+        let width = m.alloc(Node::Lit(Scalar::Int(i64::from(width))));
+        let mut blocks = graph::call(m, BuiltinId::Partition, &[draws, width]);
+        if dims.len() > 1 {
+            let (name, reference, block) = crate::density::broadcast::placeholder(m, Type::Any);
+            let body = reshape_events(m, block, &dims);
+            let map = m.alloc(Node::Call(flatppl_core::Call {
+                head: CallHead::Builtin(BuiltinId::Functionof),
+                args: Box::new([body]),
+                named: Box::default(),
+                inputs: Some(flatppl_core::Inputs::Spec(Box::new([(name, reference)]))),
+            }));
+            blocks = graph::call(m, BuiltinId::Broadcast, &[map, blocks]);
+        }
+        return Ok((reshape_events(m, blocks, &shape), next));
+    }
     if let Some((mix, normalized)) = mixture::recognize(m, kernel) {
         return mixture::lower(m, mix, normalized, Some(&shape), rng, sample_name);
     }
@@ -1307,6 +1356,22 @@ fn lower_iid_sample(
         rng,
         sample_name,
     ))
+}
+
+fn reshape_events(m: &mut Module, values: NodeId, dims: &[usize]) -> NodeId {
+    if dims.len() == 1 {
+        return values;
+    }
+    let mut vector = |values: &[usize]| {
+        let items: Vec<_> = values
+            .iter()
+            .map(|&n| m.alloc(Node::Lit(Scalar::Int(n as i64))))
+            .collect();
+        graph::call(m, BuiltinId::Vector, &items)
+    };
+    let shape = vector(dims);
+    let order = vector(&(1..=dims.len()).collect::<Vec<_>>());
+    graph::call(m, BuiltinId::Array, &[values, shape, order])
 }
 
 /// `iid(K, size)` → `(K, iid_node)`, resolving alias chains first

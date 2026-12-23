@@ -18,24 +18,31 @@ use std::sync::Arc;
 
 use flatppl_bundle::source::{fixed_source, source_arguments};
 use flatppl_core::Module;
-use flatppl_fileaccess::{Cache, Fetcher, Location, OfflineFetcher};
+use flatppl_fileaccess::Location;
+#[cfg(any(feature = "infer", feature = "prepare"))]
+use flatppl_fileaccess::{Cache, Fetcher, OfflineFetcher};
 
 use crate::Failure;
 
-/// The CLI's file-access layer: a [`Cache`] + a fetcher plus the interactive
+/// The CLI's file-access layer: an optional cache and fetcher plus the interactive
 /// trust policy. `source` reads (deps) go through here so local paths and URLs
 /// are handled uniformly. A cache-only resolver (`convert`/`infer`) carries an
-/// [`OfflineFetcher`] and never touches the network; the fetching resolver
+/// `OfflineFetcher` and never touches the network; the fetching resolver
 /// (`flatppl prepare`) carries the HTTP client.
 pub struct CliResolver {
+    #[cfg(any(feature = "infer", feature = "prepare"))]
     cache: Cache,
+    #[cfg(any(feature = "infer", feature = "prepare"))]
     fetcher: Box<dyn Fetcher>,
     /// Whether we may prompt for trust (stdin + stderr are both TTYs).
+    #[cfg(any(feature = "infer", feature = "prepare"))]
     interactive: bool,
     /// Re-fetch URLs even when cached (`flatppl prepare --update`).
+    #[cfg(any(feature = "infer", feature = "prepare"))]
     update: bool,
     /// URLs approved this session (so a batch-prompted wave is not re-prompted
     /// when each member is then read).
+    #[cfg(any(feature = "infer", feature = "prepare"))]
     approved: RefCell<HashSet<String>>,
     /// Mounted members remain in memory. Virtual identities never reach filesystem fallback.
     members: RefCell<HashMap<String, (Arc<flatppl_bundle::Bundle>, String)>>,
@@ -55,13 +62,20 @@ impl CliResolver {
     /// `FLATPPL_CACHE_OFFLINE`. Used by `convert`/`infer` — a remote dependency
     /// that is not cached is an error pointing at `flatppl prepare`.
     pub fn cache_only() -> Self {
-        let mut cache = Cache::from_env();
-        cache.set_offline(true);
         CliResolver {
-            cache,
+            #[cfg(any(feature = "infer", feature = "prepare"))]
+            cache: {
+                let mut cache = Cache::from_env();
+                cache.set_offline(true);
+                cache
+            },
+            #[cfg(any(feature = "infer", feature = "prepare"))]
             fetcher: Box::new(OfflineFetcher),
+            #[cfg(any(feature = "infer", feature = "prepare"))]
             interactive: false,
+            #[cfg(any(feature = "infer", feature = "prepare"))]
             update: false,
+            #[cfg(any(feature = "infer", feature = "prepare"))]
             approved: RefCell::new(HashSet::new()),
             members: RefCell::new(HashMap::new()),
             entrypoints: RefCell::new(HashMap::new()),
@@ -90,6 +104,7 @@ impl CliResolver {
     /// Batch-approve every not-yet-trusted URL among `locs` (one prompt for the
     /// whole wave). Non-interactive tooling errors instead of prompting. Local
     /// locations and already-trusted/cached URLs need nothing.
+    #[cfg(any(feature = "infer", feature = "prepare"))]
     pub fn ensure_trusted(&self, locs: &[&Location]) -> Result<(), Failure> {
         let mut need: Vec<String> = Vec::new();
         for loc in locs {
@@ -121,6 +136,12 @@ impl CliResolver {
         }
     }
 
+    #[cfg(not(any(feature = "infer", feature = "prepare")))]
+    pub fn ensure_trusted(&self, _locs: &[&Location]) -> Result<(), Failure> {
+        // This build never fetches. Remote paths are rejected by resolve_path.
+        Ok(())
+    }
+
     /// Resolve `loc` to a local file path: a local path is returned if it
     /// exists; a URL is fetched + cached (gated on trust, which a prior
     /// `ensure_trusted` may already have granted for the wave) and its cached
@@ -142,6 +163,11 @@ impl CliResolver {
                     crate::terminal_path(p)
                 ))),
             },
+            #[cfg(not(any(feature = "infer", feature = "prepare")))]
+            Location::Remote(_) => Err(Failure::Plain(
+                "this build only supports local imports".into(),
+            )),
+            #[cfg(any(feature = "infer", feature = "prepare"))]
             Location::Remote(url) => {
                 let oracle = |u: &str| {
                     if self.approved.borrow().contains(u) {
@@ -429,6 +455,7 @@ fn confined_reference(path: &Path, root: &Path) -> Result<PathBuf, Failure> {
 
 /// Prompt (on stderr) to trust + fetch a wave of URLs; read the answer from
 /// stdin. Returns `true` on `y`/`yes`.
+#[cfg(any(feature = "infer", feature = "prepare"))]
 fn prompt_trust(urls: &[String]) -> Result<bool, Failure> {
     use std::io::Write;
     eprint!("{}", interactive_trust_message(urls));
@@ -479,6 +506,7 @@ fn diagnostic_path(location: &Location) -> std::path::PathBuf {
     }
 }
 
+#[cfg(any(feature = "infer", feature = "prepare"))]
 fn terminal_url_list(urls: &[String]) -> String {
     urls.iter()
         .map(|url| terminal_url(url))
@@ -486,6 +514,7 @@ fn terminal_url_list(urls: &[String]) -> String {
         .join("\n  ")
 }
 
+#[cfg(any(feature = "infer", feature = "prepare"))]
 fn noninteractive_trust_message(urls: &[String]) -> String {
     format!(
         "refusing to fetch untrusted URL(s) — non-interactive; set FLATPPL_TRUST to \
@@ -494,6 +523,7 @@ fn noninteractive_trust_message(urls: &[String]) -> String {
     )
 }
 
+#[cfg(any(feature = "infer", feature = "prepare"))]
 fn interactive_trust_message(urls: &[String]) -> String {
     format!(
         "flatppl: the following URL source(s) are not yet trusted:\n  {}\n\
@@ -502,6 +532,7 @@ fn interactive_trust_message(urls: &[String]) -> String {
     )
 }
 
+#[cfg(any(feature = "infer", feature = "prepare"))]
 fn terminal_fileaccess_error(error: flatppl_fileaccess::Error) -> String {
     match error {
         flatppl_fileaccess::Error::NotFound(path) => {
@@ -558,7 +589,7 @@ pub fn data_sources_of(module: &Module, base: &Location) -> Vec<Location> {
 /// resolves a literal per importer. Two importer-local `common.flatppl` files
 /// are therefore two distinct entries — spec §04 "Path resolution" resolves each
 /// against its own declaring file — rather than a conflict to refuse.
-#[cfg(feature = "infer")]
+#[cfg(any(feature = "infer", feature = "fmtlint"))]
 pub fn build_bundle(
     root: &Module,
     root_loc: &Location,
@@ -601,7 +632,7 @@ pub fn compilation_bundle(
     Ok(bundle)
 }
 
-#[cfg(feature = "infer")]
+#[cfg(any(feature = "infer", feature = "fmtlint"))]
 fn build_bundle_with(
     root: &Module,
     root_loc: &Location,
@@ -731,7 +762,7 @@ pub fn fetch_graph(files: &[Location], resolver: &CliResolver) -> Result<(), Fai
     resolver.resolve_all(&data)
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "infer", feature = "prepare")))]
 mod terminal_output_tests {
     use super::*;
 

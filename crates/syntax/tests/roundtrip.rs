@@ -44,6 +44,14 @@ fn assignment_rewrites_keep_source_when_a_shared_rhs_needs_declarations() {
 }
 
 #[test]
+fn large_bounds_and_small_coefficients_stay_real() {
+    let src = "x = [1.0, 1e30, 2.5e-25]";
+    let printed = print(&parse(src).unwrap());
+    assert_eq!(printed, src);
+    assert_eq!(print(&parse(&printed).unwrap()), printed);
+}
+
+#[test]
 fn nonfinite_ir_values_print_as_existing_expressions() {
     for (value, expression) in [
         (f64::NAN, "divide(0.0, 0.0)"),

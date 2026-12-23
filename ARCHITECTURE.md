@@ -604,16 +604,16 @@ local crate. Fetching is a separate, explicit step:
   refuses untrusted URLs). `--update` re-fetches cached URLs.
 - **`convert` / `infer` are local and offline** — a cache-only resolver
   (`OfflineFetcher`, no HTTP client) resolves deps from the cache + local files;
-  an uncached remote dep is an error pointing at `flatppl prepare`. `infer`
-  assembles the inference `ModuleBundle` from the walk (engine stays I/O-free),
-  keyed by the directive string the engine looks up (a string denoting two
-  different files across the graph is a hard error); it discovers but does **not**
-  resolve `load_data` (inference never reads data). `convert` is a single-file
-  transform.
+  an uncached remote dep is an error pointing at `flatppl prepare`. `infer` and
+  `lint` assemble the inference `ModuleBundle` from the walk. Each importer
+  resolves its own relative paths, including inside directory and ZIP bundles.
+  Inference discovers `load_data` references without reading data. `convert` is
+  a single-file transform.
 
 Feature isolation makes `infer` **net-free by construction**: it links
 `flatppl-fileaccess` *without* `net` (no TLS); only `prepare` enables
-`flatppl-fileaccess/net`; the lean `flatppl-fmt` links neither. The
+`flatppl-fileaccess/net`. The lean `flatppl-fmt` uses only `Location` for local
+imports, with the cache and network disabled. The
 **reads-only / writes-direct** split holds (source reads via `fileaccess`,
 output writes are plain `fs::write`).
 
@@ -657,7 +657,7 @@ a thin `fmt` layer over the `flatppl-syntax` canonicalizing printer are surfaced
 two ways. The full `flatppl` driver gains `fmt` and `lint` subcommands (behind the
 default `fmtlint` feature). A **standalone `flatppl-fmt` binary** (subcommands
 `fmt` / `lint`, `required-features = ["fmtlint"]`) is the lean CI/editor tool: it
-links only `core` + `syntax` + `infer` + `lint`, **not** the converter
+links `core`, `syntax`, `infer`, `lint`, bundle support and local path resolution. It omits the converter
 (`flatpir`/`hs3`), so `cargo build -p flatppl-cli --no-default-features
 --features fmtlint --bin flatppl-fmt` produces a minimal binary. `flatppl-cli` is
 therefore a **lib + two bins**: shared logic (`read_module`, `format_text`,

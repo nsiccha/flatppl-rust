@@ -17,6 +17,55 @@ fn assert_inferred(module: &mut Module) {
 }
 
 #[test]
+fn spherical_volume_cancels_the_radial_and_angular_factors_before_ad() {
+    // At (y,0,1/2), 0<y<1/2, the density is 4 atan(2y)/y.
+    // Its log derivative is -8y/3 + O(y^3). Forming the two poles
+    // separately used to give -4y in native f32 and f64.
+    let model = "
+spherical = bijection(
+  p -> [p[1] * sin(p[2]) * cos(p[3]-0.5), p[1] * sin(p[2]) * sin(p[3]-0.5), p[1] * cos(p[2])],
+  q -> [sqrt(q[1]^2 + q[2]^2 + q[3]^2), atan2(sqrt(q[1]^2 + q[2]^2), q[3]), 0.5 + atan2(q[2], q[1])],
+  p -> logabsdet(rowstack([
+    [sin(p[2])*cos(p[3]-0.5), p[1]*cos(p[2])*cos(p[3]-0.5), -p[1]*sin(p[2])*sin(p[3]-0.5)],
+    [sin(p[2])*sin(p[3]-0.5), p[1]*cos(p[2])*sin(p[3]-0.5), p[1]*sin(p[2])*cos(p[3]-0.5)],
+    [cos(p[2]), -p[1]*sin(p[2]), 0.0]
+  ]))
+)
+d = pushfwd(spherical, iid(Beta(2.0, 1.0), 3))
+y = elementof(reals)
+score = logdensityof(d, [y, 0.0, 0.5])
+inputs = y
+outputs = score
+";
+    let m = lower(model);
+    let mut printable = m.clone();
+    flatppl_autodiff::prepare_source(&mut printable);
+    let source = flatppl_syntax::print(&printable);
+    assert!(source.contains("logabsdet("), "{source}");
+    assert!(
+        source.contains("abs(y)") && source.contains("log1p("),
+        "{source}"
+    );
+    assert!(
+        source.contains("< 0.125") && source.contains("< 1.0"),
+        "{source}"
+    );
+    for derivative in [gradient, flatppl_autodiff::jvp, flatppl_autodiff::vjp] {
+        let mut d = derivative(&m, &["y"]).unwrap();
+        flatppl_autodiff::prepare_source(&mut d);
+        let mut replay = flatppl_syntax::parse(&flatppl_syntax::print(&d)).unwrap();
+        assert_inferred(&mut replay);
+    }
+
+    // On a ray the azimuth depends only on the sign of the common
+    // scale. Keep zero and the opposite quadrant distinct.
+    let mut ray = lower(&model.replace("[y, 0.0, 0.5]", "[y, 0.25 * y, 0.5]"));
+    flatppl_autodiff::prepare_source(&mut ray);
+    let source = flatppl_syntax::print(&ray);
+    assert!(source.contains("ifelse(y < 0.0, -1.0, y)"), "{source}");
+}
+
+#[test]
 fn takes_the_gradient_before_optimization() {
     let source = "
 x = elementof(reals)
@@ -96,7 +145,7 @@ outputs = score
 }
 
 #[test]
-fn rejects_a_real_input_restricted_to_integer_values() {
+fn an_integer_conversion_is_passive_by_type() {
     let module = lower(
         "
 x = elementof(reals)
@@ -105,9 +154,8 @@ inputs = x
 outputs = score
 ",
     );
-    let error = gradient(&module, &["x"]).unwrap_err();
-    assert!(error.to_string().contains("integer"), "{error}");
-    assert!(error.node.is_some());
+    let text = flatppl_syntax::print(&gradient(&module, &["x"]).unwrap());
+    assert!(text.contains("d_x = 0.0"), "{text}");
 }
 
 #[test]
@@ -159,8 +207,9 @@ outputs = sum(z .* z)
     flatppl_determinizer::is_flatpdl(&reparsed).unwrap();
 }
 
+/// The transpose of a gather is `scatter`, which sums repeated positions.
 #[test]
-fn repeated_indices_use_a_reduction() {
+fn repeated_indices_scatter_back() {
     let module = lower(
         "
 x = elementof(cartpow(reals, 4))
@@ -171,8 +220,11 @@ outputs = sum(v .* v)
     );
     let result = gradient(&module, &["x"]).unwrap();
     let printed = flatppl_syntax::print(&result);
-    assert!(printed.contains("d_x[.ad0] :="), "{printed}");
-    assert!(printed.contains(".ad1"), "{printed}");
+    assert!(printed.contains("_ad_value = [2, 2, 4]"), "{printed}");
+    assert!(
+        printed.contains("d_x = scatter(_ad_bar_1, 4, _ad_value)"),
+        "{printed}"
+    );
     let mut reparsed = flatppl_syntax::parse(&printed).unwrap();
     assert_inferred(&mut reparsed);
 }

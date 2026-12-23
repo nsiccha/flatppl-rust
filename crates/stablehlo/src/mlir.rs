@@ -101,14 +101,12 @@ impl Lowered {
 }
 
 impl MlirTy {
-    /// Render as textual MLIR: `tensor<f32>` (rank-0), `tensor<3xf32>`,
-    /// `tensor<2x3xf32>`, `tensor<?x3xf32>` for a dynamic leading dim, and
-    /// `tuple<...>` for a tuple of MLIR types. `dtype` supplies the float
-    /// precision, `elem` the element family. Complex tensors use
-    /// `complex<f32>` or `complex<f64>`. An empty `Ranked` shape renders the same as
-    /// `Scalar` (both are rank-0).
-    pub fn render(&self, dtype: Dtype, elem: ElemKind) -> String {
-        let e = match elem {
+    /// Element type spelling used in the emitted signature.
+    pub fn element_type(&self, dtype: Dtype, elem: ElemKind) -> &'static str {
+        if self == &Self::Key {
+            return "ui64";
+        }
+        match elem {
             ElemKind::Real => match dtype {
                 Dtype::F32 => "f32",
                 Dtype::F64 => "f64",
@@ -122,7 +120,17 @@ impl MlirTy {
                 Dtype::F64 => "i64",
             },
             ElemKind::Bool => "i1",
-        };
+        }
+    }
+
+    /// Render as textual MLIR: `tensor<f32>` (rank-0), `tensor<3xf32>`,
+    /// `tensor<2x3xf32>`, `tensor<?x3xf32>` for a dynamic leading dim, and
+    /// `tuple<...>` for a tuple of MLIR types. `dtype` supplies the float
+    /// precision, `elem` the element family. Complex tensors use
+    /// `complex<f32>` or `complex<f64>`. An empty `Ranked` shape renders the same as
+    /// `Scalar` (both are rank-0).
+    pub fn render(&self, dtype: Dtype, elem: ElemKind) -> String {
+        let e = self.element_type(dtype, elem);
         match self {
             MlirTy::Scalar => format!("tensor<{e}>"),
             MlirTy::Ranked(dims) => {

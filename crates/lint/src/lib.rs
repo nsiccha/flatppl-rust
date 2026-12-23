@@ -13,6 +13,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use flatppl_core::{Module, Span};
+use flatppl_infer::ModuleBundle;
 
 /// Effective level after [`Config`] is applied. `Allow` = suppressed (the
 /// diagnostic is never emitted by [`lint`]).
@@ -137,6 +138,13 @@ impl Config {
         self.overrides[rule.index()] = Some(severity);
     }
 
+    /// Whether a host needs to resolve imports for the inference pass.
+    pub fn needs_inference(&self) -> bool {
+        INFER_RULES
+            .iter()
+            .any(|&r| self.level(r) != Severity::Allow)
+    }
+
     /// The effective severity for `rule` (override if set, else the default).
     pub fn level(&self, rule: RuleId) -> Severity {
         self.overrides[rule.index()].unwrap_or_else(|| rule.default_severity())
@@ -151,7 +159,7 @@ const INFER_RULES: [RuleId; 3] = [
 ];
 
 /// Run every rule (the infer bridge + the native rules) over `module`. Takes
-/// `&mut` because the infer bridge runs [`flatppl_infer::infer_with`], which
+/// `&mut` because the infer bridge runs [`flatppl_infer::infer_module`], which
 /// fills type/phase side-tables. Diagnostics whose effective severity is
 /// [`Severity::Allow`] are filtered out. The `not-canonical` rule is not run
 /// here (it needs source text) — the CLI appends it.
@@ -159,9 +167,18 @@ const INFER_RULES: [RuleId; 3] = [
 /// The infer pass (the dominant cost) is skipped entirely when all three
 /// infer-bridge rules are configured to [`Severity::Allow`].
 pub fn lint(module: &mut Module, cfg: &Config) -> Vec<Diagnostic> {
+    lint_with_bundle(module, cfg, &ModuleBundle::new())
+}
+
+/// Run the same rules using the host's resolved imports.
+pub fn lint_with_bundle(
+    module: &mut Module,
+    cfg: &Config,
+    bundle: &ModuleBundle,
+) -> Vec<Diagnostic> {
     let mut out = Vec::new();
-    if INFER_RULES.iter().any(|&r| cfg.level(r) != Severity::Allow) {
-        out = infer_bridge(module, cfg);
+    if cfg.needs_inference() {
+        out = infer_bridge(module, cfg, bundle);
     }
     out.extend(rules::native(module, cfg));
     out
@@ -184,8 +201,8 @@ pub fn test_builtins() -> &'static [&'static str] {
 ///
 /// [`Level::Type`]: flatppl_infer::Level::Type
 /// [`Level::Shape`]: flatppl_infer::Level::Shape
-fn infer_bridge(module: &mut Module, cfg: &Config) -> Vec<Diagnostic> {
-    let diags = flatppl_infer::infer_with(module, flatppl_infer::Level::Type);
+fn infer_bridge(module: &mut Module, cfg: &Config, bundle: &ModuleBundle) -> Vec<Diagnostic> {
+    let diags = flatppl_infer::infer_module(module, bundle, flatppl_infer::Level::Type);
     let mut out = Vec::new();
     for d in diags {
         let rule = match d.severity {

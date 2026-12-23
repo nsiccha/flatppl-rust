@@ -1,12 +1,14 @@
-//! Outer collection sampling of vector-valued regression laws. The existing
-//! broadcast frame identifies cells; each cell keeps its own threaded RNG draw.
+//! Broadcast sampling with vector or matrix events. The broadcast frame
+//! separates the independent draws from each event's axes.
 
 use super::*;
 
 pub(super) fn supports(name: &str) -> bool {
     matches!(
         name,
-        "BernoulliLogitGLM"
+        "Wishart"
+            | "InverseWishart"
+            | "BernoulliLogitGLM"
             | "BinomialLogitGLM"
             | "CategoricalLogitGLM"
             | "NormalGLM"
@@ -62,6 +64,10 @@ pub(super) fn sample(
     let key = e.lower_node(rng)?;
     e.set_cur_key(key);
     let output = e.lower_broadcast_cells(id, &iterated, |e, _| {
+        // Bartlett draws already vectorize across the full broadcast frame.
+        if matches!(ctor, "Wishart" | "InverseWishart") {
+            return draw(e, &cell_params);
+        }
         let originals = fields
             .iter()
             .map(|(_, field)| e.lower_node(*field).map(|value| (*field, value)))

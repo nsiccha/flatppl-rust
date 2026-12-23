@@ -99,7 +99,7 @@ fn rowstack_of_callable_scan_selects_a_matrix_column() {
 fn value_only_tuple_with_two_live_leaves_terminates() {
     let src = "x=elementof(cartpow(reals,2))\n\
         step(a,i,p)=a+i*p[1]+p[2]\n\
-        inputs=x\noutputs=scan(step,0.0,[1.0,2.0],(x[1],x[2]))";
+        inputs=x\noutputs=scan(step,0.0,[1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0],(x[1],x[2]))";
     let ir = lower_and_emit(src).expect("emit a value-only parameter tuple");
     assert!(ir.contains("stablehlo.while"), "{ir}");
 }

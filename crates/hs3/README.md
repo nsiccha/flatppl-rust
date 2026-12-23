@@ -4,13 +4,42 @@ This crate imports native HS3 documents into FlatPPL. It reads the declared HS3 
 
 ```sh
 flatppl convert --from hs3 --check model.json
+flatppl convert --from hs3 model.json model.zip
 flatppl convert --from hs3 model.json model.flatppl
 flatppl convert --from hs3 --hs3-strict model.json model.flatppl
 ```
 
 `--check` checks the HS3 0.3 specification and exits without writing output. Diagnostics identify the offending fields by JSON Pointer. Normal conversion runs the same checks. For an input named `*.hs3.json`, the CLI infers the input format.
 
-Some ROOT exports omit fixed parameters from the domains and parameter point selected by an analysis. By default, the converter recovers a missing constant from a fixed axis in `default_domain` or a constant entry in `default_values`. The CLI warns for each recovered value. `--check` and `--hs3-strict` report these omissions as errors.
+## Workspaces
+
+For HS3 0.3, a `.zip` output keeps the analyses together in `main.flatppl`. The module reads observations from JSON files in `data/`. Combined datasets refer to their components. Empty event lists and categorical event data stay in the module. A `.flatppl` output embeds the data.
+
+HistFactory templates live in `templates/`. The converter uses Safetensors when it takes less space than JSON before ZIP compression. It stores coefficients as 64-bit floats and indices as 64-bit integers.
+
+Select an analysis by name. For example, if `observed` and `expected` each take a single parameter `mu`, one query can compare both at the same point.
+
+```flatppl
+flatppl_compat = "0.1"
+model = load_module("model.zip")
+mu = elementof(reals)
+point = (mu = mu)
+inputs = mu
+outputs = (observed = logdensityof(model.observed, point),
+           expected = logdensityof(model.expected, point))
+```
+
+## ROOT compatibility
+
+The default mode recovers omitted constants from fixed axes in `default_domain` or constant entries in `default_values`. For ROOT exports, a missing free parameter with a matching initial value and range remains free. The converter also recognizes derived auxiliary variables, paired modifier labels and `**` powers. The CLI summarizes warnings by section. Use `--check` for all locations or `--hs3-strict` to reject these extensions.
+
+RooFit can use one Gaussian response for two measurements. With `x = reading` and `mean = signal`, a dataset containing `reading` scores the reading at a given signal. A dataset containing only `signal` scores the signal at a given reading. Each likelihood normalizes over its observed axis.
+
+The converter warns when it exchanges `x` and `mean`. This requires a ROOT export, two direct variables and a width independent of the observed mean. For ROOT 0.2 files with such a pairing, the converter reads observations from entries and ranges from domains, then applies the 0.3 checks.
+
+For ROOT exports, HistFactory clips a negative interpolated shape to zero before applying sample scales. Strict mode uses the HS3 sum of additive shifts without clipping.
+
+When a document lists ROOT in `metadata.packages` and has no likelihoods, the converter can infer standalone distribution ranges from unbinned data. All datasets must agree on axis names and ranges, and each axis must match `default_domain`. The CLI warns which axes it used. This creates no likelihood and leaves free parameters visible. Strict mode disables this inference.
 
 ## Likelihoods
 
@@ -32,6 +61,7 @@ The official HS3TestSuite fixtures at [26c042d](https://github.com/hep-statistic
 | --- | --- |
 | `read_hs3(source)` | Converted native HS3 module with ROOT compatibility |
 | `read_hs3_with(source, Hs3Mode::Strict)` | Converted module, warnings and legacy-analysis status |
+| `read_hs3_workspace(source, mode)` | HS3 0.3 conversion and a map of relative data paths to JSON bytes |
 | `check_hs3(source)` | Strict HS3 0.3 validation |
 | `read(source)` | Native HS3 or a pyhf workspace, selected by its top-level `channels` key |
 

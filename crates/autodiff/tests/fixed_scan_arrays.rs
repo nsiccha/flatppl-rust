@@ -57,11 +57,8 @@ outputs = sum(rowstack(trajectory))
 }
 
 #[test]
-fn record_scan_gathers_with_the_promoted_index() {
-    for (selector, expected, minimum) in [
-        ("trajectory[which + 1]", "[which + 1]", 1),
-        ("get0(trajectory, which)", ", which)", 2),
-    ] {
+fn record_scan_reads_the_promoted_index() {
+    for selector in ["trajectory[which + 1]", "get0(trajectory, which)"] {
         let source = format!(
             "
 rate = elementof(reals)
@@ -77,7 +74,10 @@ outputs = sum({selector}.grid)
         for differentiate in [gradient, jvp, vjp] {
             let derivative = differentiate(&deterministic, &["rate"]).unwrap();
             let text = flatppl_syntax::print(&derivative);
-            assert!(text.matches(expected).count() >= minimum, "{text}");
+            // The index stays the promoted input, and the steps stay one scan.
+            assert!(text.contains("which"), "{text}");
+            assert!(text.matches("scan(").count() >= 2, "{text}");
+            assert!(!text.contains("_ad_state"), "{text}");
         }
     }
 }

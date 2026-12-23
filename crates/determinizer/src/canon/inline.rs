@@ -19,7 +19,14 @@ use std::collections::{HashMap, HashSet};
 use flatppl_core::{Call, CallHead, Module, NamedKind, Node, NodeId, Symbol};
 
 use crate::driver::rebuild_with_children;
-use crate::kernel::reduce_kernel_application;
+use crate::kernel::{reduce_kernel_application, resolve_kernel};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Reduce {
+    Wrappers,
+    Functions,
+    All,
+}
 
 /// Replace each `(%call User(callee) args)` with its beta-reduced body. Reuses
 /// `reduce_kernel_application` (which resolves the reified callee, binds inputs
@@ -29,16 +36,23 @@ use crate::kernel::reduce_kernel_application;
 /// driver's exit gate, so the module refuses rather than reaching a consuming
 /// engine that cannot evaluate it.
 pub(crate) fn inline_user_calls(m: &mut Module) -> bool {
-    rewrite_calls(m, true)
+    rewrite_calls(m, Reduce::All)
+}
+
+/// Fixed-value resolution may fold arithmetic in functions, but an applied
+/// kernelof still denotes a law. Inlining its record of draws here exposes
+/// them as free draws to any enclosing functionof.
+pub(super) fn inline_functions(m: &mut Module) -> bool {
+    rewrite_calls(m, Reduce::Functions)
 }
 
 /// Resolve wrappers before density recognition without applying reified draw
 /// boundaries early or pinning their provenance.
 pub(crate) fn normalize_call_wrappers(m: &mut Module) -> bool {
-    rewrite_calls(m, false)
+    rewrite_calls(m, Reduce::Wrappers)
 }
 
-fn rewrite_calls(m: &mut Module, reduce: bool) -> bool {
+fn rewrite_calls(m: &mut Module, reduce: Reduce) -> bool {
     let mut changed = false;
     let mut mapped = HashMap::new();
     let pairs: Vec<(flatppl_core::BindingId, NodeId)> =
@@ -59,7 +73,7 @@ fn rewrite_calls(m: &mut Module, reduce: bool) -> bool {
 /// Specialize a callback body before its remaining live values are reified.
 pub(crate) fn inline_expression(m: &mut Module, root: NodeId) -> NodeId {
     let promoted = super::promoted_input_names(m);
-    inline_walk(m, root, &mut HashMap::new(), Some(&promoted), true)
+    inline_walk(m, root, &mut HashMap::new(), Some(&promoted), Reduce::All)
 }
 
 /// Bottom-up: inline within children first (so a callee itself containing a
@@ -73,7 +87,7 @@ fn inline_walk(
     id: NodeId,
     mapped: &mut HashMap<NodeId, NodeId>,
     projections: Option<&HashSet<Symbol>>,
-    reduce: bool,
+    reduce: Reduce,
 ) -> NodeId {
     if let Some(&result) = mapped.get(&id) {
         return result;
@@ -101,13 +115,16 @@ fn inline_walk(
     }
     // Then reduce this node if it is a user call.
     if let Node::Call(c) = m.node(id)
-        && matches!(c.head, CallHead::User(_))
+        && let CallHead::User(callee) = c.head
     {
         if let Some(head) = builtin_callee_head(m, id) {
             id = rebuild_with_head(m, id, head);
         } else if let Some(expanded) = expand_composed_call(m, id) {
             id = inline_walk(m, expanded, mapped, projections, reduce);
-        } else if reduce && let Some(reduced) = reduce_kernel_application(m, id) {
+        } else if reduce != Reduce::Wrappers
+            && (reduce == Reduce::All || resolve_kernel(m, callee).is_none())
+            && let Some(reduced) = reduce_kernel_application(m, id)
+        {
             // The reduced body may itself contain further user calls
             // (e.g. a function whose body calls another function).
             id = inline_walk(m, reduced, mapped, projections, reduce);
@@ -236,14 +253,7 @@ fn normalize_builtin_call(m: &mut Module, id: NodeId) -> Option<NodeId> {
     }
     let mut call = call.clone();
     let names: Vec<_> = names.iter().map(|name| m.intern(name)).collect();
-    let args = crate::kernel::bind_optional_call_args(
-        m,
-        &names,
-        arity.min,
-        &call.args,
-        &call.named,
-        false,
-    )?;
+    let args = crate::kernel::bind_call_args(m, &names, &call.args, &call.named, false)?;
     if call.named.is_empty() && call.args.as_ref() == args {
         return None;
     }

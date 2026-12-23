@@ -78,6 +78,65 @@ fn ordered_continuous_iid_tilt_adds_the_permutation_normalizer() {
     }
 }
 
+/// `normalize(truncate(iid(D, n), ordered(n)))` and
+/// `tilt(iid(D, n), Lebesgue(ordered(n)))` are the same law, in density and in
+/// sampling.
+#[test]
+fn normalized_ordered_iid_restriction_is_the_ordered_tilt() {
+    for law in [
+        "Normal(0, p)",
+        "Exponential(p)",
+        "normalize(truncate(Normal(0, p), interval(0, inf)))",
+    ] {
+        let source = format!(
+            "p = external(posreals)\nx = external(cartpow(reals, 3))\n\
+             n = 3\nsource_law = iid({law}, n)\ncone = ordered(n)\n\
+             restricted = truncate(source_law, cone)\nq = normalize(restricted)\n\
+             inputs = (p, x)\noutputs = logdensityof(q, x)"
+        );
+        let tilted = source.replace("normalize(restricted)", "tilt(source_law, Lebesgue(cone))");
+        assert_eq!(emit(&source), emit(&tilted), "{law}");
+    }
+    for law in ["Normal(0, p)", "Exponential(p)"] {
+        let source = format!(
+            "p = external(posreals)\nq = normalize(truncate(iid({law}, 3), ordered(3)))\n\
+             inputs = p\noutputs = rand(q, rnginit(0))"
+        );
+        let tilted = source.replace(
+            &format!("normalize(truncate(iid({law}, 3), ordered(3)))"),
+            &format!("tilt(iid({law}, 3), Lebesgue(ordered(3)))"),
+        );
+        let ir = emit_mode(&source, flatppl_stablehlo::Mode::Sample);
+        assert_eq!(ir, emit_mode(&tilted, flatppl_stablehlo::Mode::Sample));
+        assert_eq!(ir.matches("\"stablehlo.sort\"").count(), 1);
+    }
+}
+
+/// The normalizer reaches a prior inside a posterior, with a fixed and with a
+/// drawn scale.
+#[test]
+fn normalized_ordered_restriction_is_a_posterior_prior() {
+    let fixed = "c = elementof(ordered(3))\ny ~ Normal(c[2], 1.0)\n\
+                 prior = joint(c = normalize(truncate(iid(Normal(0.0, 1.0), 3), ordered(3))))\n\
+                 L = likelihoodof(kernelof(record(y = y), c = c), record(y = 0.25))\n\
+                 post = bayesupdate(L, prior)\nx = external(cartpow(reals, 3))\n\
+                 inputs = x\noutputs = logdensityof(post, record(c = x))";
+    let drawn = "scale ~ Exponential(1)\n\
+                 c ~ normalize(truncate(iid(Normal(0, scale), 3), ordered(3)))\n\
+                 prior = lawof(record(scale = scale, c = c))\n\
+                 k = kernelof(c, scale = scale)\n\
+                 s = external(posreals)\nx = external(cartpow(reals, 3))\n\
+                 inputs = (s, x)\n\
+                 outputs = (logdensityof(prior, record(scale = s, c = x)), logdensityof(k(s), x))";
+    for source in [fixed, drawn] {
+        let tilted = source
+            .replace("normalize(truncate(", "tilt(")
+            .replace("3), ordered(3))", "3), Lebesgue(ordered(3))");
+        assert_ne!(source, tilted);
+        assert_eq!(emit(source), emit(&tilted));
+    }
+}
+
 /// The conditional Gaussian density is -1.6912035042980555 at
 /// mu=[1,-2,0.5], sigma=[1,2,0.5], x=[0.3,-0.5,0.2].
 #[test]

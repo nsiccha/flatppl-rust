@@ -5,6 +5,7 @@
 //! shared with `flatppl-hs3`, whose native `histfactory_dist` uses it.
 mod error;
 pub use error::{Error, Result};
+mod alphas;
 mod auxiliary;
 pub(crate) mod histfactory;
 mod histosys;

@@ -14,6 +14,12 @@ pub(super) fn contribution(
     let [a, b, x] = *step.args.as_slice() else {
         return None;
     };
+    // Implicit quantile derivatives use the CDF at the returned variate.
+    let x = if matches!(step.op, "Beta quantile" | "Beta from normal") {
+        step.node
+    } else {
+        x
+    };
     let operands = [a, b, x].map(|arg| emitter.primal(arg));
     let log_mass = step
         .op

@@ -1,5 +1,7 @@
 //! Reference depth is independent of parsed expression depth.
 
+#![cfg(feature = "infer")]
+
 use std::fs;
 use std::process::Command;
 
@@ -72,6 +74,7 @@ fn wide_modules_do_not_consume_the_reference_depth_budget() {
 /// well inside every source limit can render FlatPIR past the reader's own
 /// depth guard. `infer` used to exit 0 and write that file. It must now either
 /// succeed with output the toolchain reads back, or refuse by name.
+#[cfg(feature = "convert")]
 #[test]
 fn inferred_flatpir_either_reads_back_or_is_refused_by_name() {
     let dir = Scratch::new("infer-flatpir-roundtrip");

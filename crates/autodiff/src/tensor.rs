@@ -12,11 +12,42 @@ pub(super) fn real_shape(module: &Module, node: NodeId) -> Option<&[Dim]> {
 }
 
 pub(super) fn real_shape_of(ty: &Type) -> Option<&[Dim]> {
+    real_axes_of(ty).filter(|shape| fixed(shape))
+}
+
+// Rules that only need the rank can use axes from runtime data.
+pub(super) fn real_axes(module: &Module, node: NodeId) -> Option<&[Dim]> {
+    real_axes_of(module.type_of(node)?)
+}
+
+pub(super) fn real_axes_of(ty: &Type) -> Option<&[Dim]> {
     match ty {
         Type::Scalar(ScalarType::Real) => Some(&[]),
-        Type::Array { shape, elem } if **elem == REAL && fixed(shape) => Some(shape),
+        Type::Array { shape, elem } if **elem == REAL => Some(shape),
         _ => None,
     }
+}
+
+// Complex intermediates use the same broadcast axes as real ones. Keep
+// complex types out of the real input, output and matrix rule checks.
+pub(super) fn complex_axes(module: &Module, node: NodeId) -> Option<&[Dim]> {
+    complex_axes_of(module.type_of(node)?)
+}
+
+fn complex_axes_of(ty: &Type) -> Option<&[Dim]> {
+    match ty {
+        Type::Scalar(ScalarType::Complex) => Some(&[]),
+        Type::Array { shape, elem } if **elem == Type::Scalar(ScalarType::Complex) => Some(shape),
+        _ => None,
+    }
+}
+
+pub(super) fn tangent_axes(module: &Module, node: NodeId) -> Option<&[Dim]> {
+    tangent_axes_of(module.type_of(node)?)
+}
+
+pub(super) fn tangent_axes_of(ty: &Type) -> Option<&[Dim]> {
+    real_axes_of(ty).or_else(|| complex_axes_of(ty))
 }
 
 pub(super) fn nested_vector(module: &Module, node: NodeId) -> Option<(u32, u32)> {
@@ -65,7 +96,19 @@ pub(super) fn add_terms(emitter: &mut Emitter, primal: NodeId, terms: &[NodeId])
     {
         return add_typed(emitter, &ty.clone(), terms);
     }
-    fold_add(&mut emitter.module, terms)
+    // A folded zero term adds nothing to the other terms.
+    let nonzero: Vec<_> = terms
+        .iter()
+        .copied()
+        .filter(|&term| {
+            !matches!(emitter.module.node(term), Node::Lit(flatppl_core::Scalar::Real(v)) if *v == 0.0)
+        })
+        .collect();
+    match nonzero.as_slice() {
+        [] => terms[0],
+        [term] => *term,
+        _ => fold_add(&mut emitter.module, &nonzero),
+    }
 }
 
 pub(super) fn add_typed(emitter: &mut Emitter, ty: &Type, terms: &[NodeId]) -> NodeId {
@@ -208,19 +251,23 @@ fn component_arithmetic(
 }
 
 pub(super) fn numeric_shape(module: &Module, node: NodeId) -> Option<&[Dim]> {
+    numeric_axes(module, node).filter(|shape| fixed(shape))
+}
+
+pub(super) fn numeric_axes(module: &Module, node: NodeId) -> Option<&[Dim]> {
     const INTEGER: Type = Type::Scalar(ScalarType::Integer);
     match module.type_of(node)? {
         Type::Scalar(ScalarType::Integer) => Some(&[]),
-        Type::Array { shape, elem } if **elem == INTEGER && fixed(shape) => Some(shape),
-        _ => real_shape(module, node),
+        Type::Array { shape, elem } if **elem == INTEGER => Some(shape),
+        _ => real_axes(module, node),
     }
 }
 
 pub(super) fn matmul(module: &Module, args: &[NodeId]) -> bool {
     matches!(
         args,
-        [a, b] if matches!(numeric_shape(module, *a), Some([_, _]))
-            && matches!(numeric_shape(module, *b), Some([_] | [_, _]))
+        [a, b] if matches!(numeric_axes(module, *a), Some([_, _]))
+            && matches!(numeric_axes(module, *b), Some([_] | [_, _]))
     )
 }
 
@@ -406,7 +453,7 @@ pub(super) fn fill_typed(
             &[value, size],
         ));
     }
-    let shape = real_shape_of(ty)?;
+    let shape = tangent_axes_of(ty)?;
     if shape.is_empty() {
         return Some(value);
     }
@@ -492,26 +539,26 @@ pub(super) fn expand_like(
     Ok(broadcast(m, BuiltinId::Ifelse, &[yes, term, zero]))
 }
 
-/// The vector whose `index`-th element (from 1) is `value` and whose other elements are zero.
-///
-/// Zeros are written, not multiplied in, so a non-finite `value` stays in its own
-/// cell when the tangents of all elements are summed.
-pub(super) fn insert(
+/// The zero tangent of one cell of a vector literal.
+pub(super) fn vector_cell_zero(
     emitter: &mut Emitter,
-    value: NodeId,
-    primal: NodeId,
-    index: i64,
-    length: usize,
+    vector: NodeId,
+    cell: NodeId,
 ) -> Option<NodeId> {
-    let slot = usize::try_from(index - 1).ok()?;
+    if emitter
+        .module
+        .type_of(vector)
+        .is_some_and(|ty| nested_vector_type(ty).is_some() || vector_of_arrays(ty).is_some())
+    {
+        return emitter.zero_like(cell).ok();
+    }
     let m = &mut emitter.module;
     let zero = real(m, 0.0);
-    let zero = if crate::math::scalar_complex(m, primal) {
+    Some(if crate::math::scalar_complex(m, cell) {
         graph::call(m, BuiltinId::Complex, &[zero, zero])
     } else {
         zero
-    };
-    Some(insert_nested(m, value, zero, slot, length))
+    })
 }
 
 fn cat_extent(module: &Module, input: NodeId) -> Option<(i64, bool)> {
@@ -552,39 +599,25 @@ pub(super) fn cat_slice(
     Some(graph::call(m, BuiltinId::Get0, &[bar, selector]))
 }
 
-pub(super) fn cat_embed(
-    emitter: &mut Emitter,
-    tangent: NodeId,
-    args: &[NodeId],
-    slot: usize,
-) -> Option<NodeId> {
+/// The zero tangent of one part of a `cat`.
+pub(super) fn cat_part_zero(emitter: &mut Emitter, part: NodeId) -> Option<NodeId> {
+    if nested_vector(&emitter.module, part).is_some() {
+        return emitter.zero_like(part).ok();
+    }
     let zero = real(&mut emitter.module, 0.0);
-    let parts = args
-        .iter()
-        .enumerate()
-        .map(|(index, &primal)| {
-            if index == slot {
-                return Some(tangent);
-            }
-            if nested_vector(&emitter.module, primal).is_some() {
-                return emitter.zero_like(primal).ok();
-            }
-            match numeric_shape(&emitter.module, primal)? {
-                [] => Some(zero),
-                [dim] => {
-                    let dim = *dim;
-                    let size = shape_arg(emitter, primal, &[dim])?;
-                    Some(graph::call(
-                        &mut emitter.module,
-                        BuiltinId::Fill,
-                        &[zero, size],
-                    ))
-                }
-                _ => None,
-            }
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(graph::call(&mut emitter.module, BuiltinId::Cat, &parts))
+    match numeric_shape(&emitter.module, part)? {
+        [] => Some(zero),
+        [dim] => {
+            let dim = *dim;
+            let size = shape_arg(emitter, part, &[dim])?;
+            Some(graph::call(
+                &mut emitter.module,
+                BuiltinId::Fill,
+                &[zero, size],
+            ))
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn stack_pick(module: &mut Module, bar: NodeId, index: i64, columns: bool) -> NodeId {
@@ -594,13 +627,23 @@ pub(super) fn stack_pick(module: &mut Module, bar: NodeId, index: i64, columns: 
     indexed(module, bar, &selectors)
 }
 
+/// The rows (columns) of a matrix as a vector of vectors. One broadcast reads them all,
+/// so the expression does not grow with `count`.
 pub(super) fn unstack(emitter: &mut Emitter, bar: NodeId, count: u32, columns: bool) -> NodeId {
     let bar = emitter.primal(bar);
     let module = &mut emitter.module;
-    let parts: Vec<_> = (1..=i64::from(count))
-        .map(|index| stack_pick(module, bar, index, columns))
-        .collect();
-    let vector = graph::call(module, BuiltinId::Vector, &parts);
+    let mut entries = Vec::new();
+    let index = crate::callbacks::callback_input(module, "row", &mut entries);
+    let matrix = crate::callbacks::callback_input(module, "matrix", &mut entries);
+    let all = constant(module, BuiltinId::All);
+    let selectors = if columns { [all, index] } else { [index, all] };
+    let body = indexed(module, matrix, &selectors);
+    let function = crate::callbacks::reify(module, body, entries);
+    let count = int(module, i64::from(count));
+    let range = graph::call(module, BuiltinId::Zeros, &[count]);
+    let range = graph::call(module, BuiltinId::Indicesof, &[range]);
+    let singleton = graph::call(module, BuiltinId::Vector, &[bar]);
+    let vector = graph::call(module, BuiltinId::Broadcast, &[function, range, singleton]);
     emitter.unstacked.insert(vector, (bar, columns));
     vector
 }
@@ -631,50 +674,17 @@ pub(super) fn restack(emitter: &mut Emitter, value: NodeId, columns: bool) -> No
     graph::call(&mut emitter.module, op, &[value])
 }
 
-pub(super) fn insert_nested(
-    module: &mut Module,
-    tangent: NodeId,
-    zero: NodeId,
-    slot: usize,
-    count: usize,
-) -> NodeId {
-    let mut parts = vec![zero; count];
-    parts[slot] = tangent;
-    graph::call(module, BuiltinId::Vector, &parts)
-}
-
-pub(super) fn stack_insert(
-    module: &mut Module,
-    tangent: NodeId,
-    zero: NodeId,
-    slot: usize,
-    count: usize,
-    columns: bool,
-) -> NodeId {
-    let vectors = insert_nested(module, tangent, zero, slot, count);
-    let op = if columns {
-        BuiltinId::Colstack
-    } else {
-        BuiltinId::Rowstack
-    };
-    graph::call(module, op, &[vectors])
-}
-
 fn first_cell(module: &mut Module, value: NodeId, rank: usize) -> NodeId {
     let one = int(module, 1);
     indexed(module, value, &vec![one; rank])
 }
 
 fn shape_arg(emitter: &mut Emitter, primal: NodeId, shape: &[Dim]) -> Option<NodeId> {
-    let sizes = shape
+    if shape
         .iter()
-        .map(|dim| match dim {
-            Dim::Static(n) => Some(*n),
-            Dim::Dynamic => None,
-        })
-        .collect::<Option<Vec<_>>>()?;
-    if sizes.contains(&0) {
-        // A runtime-derived size may contain zero.
+        .any(|dim| matches!(dim, Dim::Dynamic | Dim::Static(0)))
+    {
+        // Derive the exact size from the primal, including empty axes.
         let primal = emitter.primal(primal);
         return Some(graph::call(
             &mut emitter.module,
@@ -682,9 +692,12 @@ fn shape_arg(emitter: &mut Emitter, primal: NodeId, shape: &[Dim]) -> Option<Nod
             &[primal],
         ));
     }
-    let sizes: Vec<_> = sizes
-        .into_iter()
-        .map(|n| int(&mut emitter.module, i64::from(n)))
+    let sizes: Vec<_> = shape
+        .iter()
+        .map(|&dim| {
+            let Dim::Static(n) = dim else { unreachable!() };
+            int(&mut emitter.module, i64::from(n))
+        })
         .collect();
     if let [n] = sizes.as_slice() {
         Some(*n)
@@ -694,7 +707,7 @@ fn shape_arg(emitter: &mut Emitter, primal: NodeId, shape: &[Dim]) -> Option<Nod
 }
 
 pub(super) fn mean_pullback(emitter: &mut Emitter, bar: NodeId, primal: NodeId) -> Option<NodeId> {
-    let shape = real_shape(&emitter.module, primal)?;
+    let shape = tangent_axes(&emitter.module, primal)?;
     let count = shape.iter().try_fold(1u64, |size, dim| match dim {
         Dim::Static(n) => size.checked_mul(u64::from(*n)),
         Dim::Dynamic => None,
@@ -713,8 +726,8 @@ pub(super) fn sum_to_shape(
     input: NodeId,
 ) -> Result<NodeId, Error> {
     let fail = || Error::new(Some(output), "pullback cannot reduce to the input shape");
-    let full = real_shape(&emitter.module, output).ok_or_else(fail)?;
-    let shape = real_shape(&emitter.module, input).ok_or_else(fail)?;
+    let full = tangent_axes(&emitter.module, output).ok_or_else(fail)?;
+    let shape = tangent_axes(&emitter.module, input).ok_or_else(fail)?;
     if full == shape {
         return Ok(bar);
     }
@@ -871,7 +884,8 @@ pub(super) fn scatter_typed(
             1 => restack(emitter, bar, false),
             _ => return None,
         };
-        let matrix = scatter_axes(emitter, bar, matrix, selectors, base, 2)?;
+        let shape = [Dim::Static(count), Dim::Static(nested_vector_type(ty)?.1)];
+        let matrix = scatter_axes(emitter, bar, matrix, selectors, base, &shape)?;
         return Some(unstack(emitter, matrix, count, false));
     }
     if let Some((_, cell_type)) = vector_of_arrays(ty) {
@@ -886,8 +900,8 @@ pub(super) fn scatter_typed(
     {
         return scatter_whole_cell(emitter, bar, shape, cell, selectors, base);
     }
-    let rank = real_shape_of(ty)?.len();
-    scatter_axes(emitter, bar, primal, selectors, base, rank)
+    let shape = real_shape_of(ty)?.to_vec();
+    scatter_axes(emitter, bar, primal, selectors, base, &shape)
 }
 
 // Compare one axis coordinate at a time and place the whole cell where
@@ -1014,7 +1028,64 @@ fn scatter_array_cells(
     Some(graph::call(m, BuiltinId::Broadcast, &args))
 }
 
+/// The transpose of `get(x, selectors...)` is `scatter(bar, sizeof(x), selectors...)`,
+/// with `all` for each axis `get` leaves implicit.
 fn scatter_axes(
+    emitter: &mut Emitter,
+    bar: NodeId,
+    primal: NodeId,
+    selectors: &[NodeId],
+    base: i64,
+    shape: &[Dim],
+) -> Option<NodeId> {
+    let rank = shape.len();
+    if rank == 0 || selectors.len() > rank {
+        return None;
+    }
+    let index_rank = |&selector: &NodeId| match emitter.module.node(selector) {
+        Node::Const(_) => Some(0),
+        _ => index_axes(&emitter.module, selector),
+    };
+    if selectors
+        .iter()
+        .map(index_rank)
+        .collect::<Option<Vec<_>>>()?
+        .iter()
+        .any(|&r| r > 1)
+    {
+        return masked_scatter_axes(emitter, bar, primal, selectors, base, rank);
+    }
+    let mut args = vec![bar];
+    let m = &mut emitter.module;
+    let sizes: Vec<NodeId> = shape
+        .iter()
+        .map(|dim| match dim {
+            Dim::Static(n) => Some(int(m, i64::from(*n))),
+            Dim::Dynamic => None,
+        })
+        .collect::<Option<_>>()?;
+    args.push(if let [n] = sizes[..] {
+        n
+    } else {
+        graph::call(m, BuiltinId::Vector, &sizes)
+    });
+    for &selector in selectors {
+        args.push(emitter.primal(selector));
+    }
+    for _ in selectors.len()..rank {
+        args.push(constant(&mut emitter.module, BuiltinId::All));
+    }
+    let op = if base == 0 {
+        BuiltinId::Scatter0
+    } else {
+        BuiltinId::Scatter
+    };
+    Some(graph::call(&mut emitter.module, op, &args))
+}
+
+/// An index array with several axes has no `scatter` form: compare every
+/// position with every gathered index and sum the matches.
+fn masked_scatter_axes(
     emitter: &mut Emitter,
     bar: NodeId,
     primal: NodeId,
@@ -1022,9 +1093,6 @@ fn scatter_axes(
     base: i64,
     rank: usize,
 ) -> Option<NodeId> {
-    if rank == 0 || selectors.len() > rank {
-        return None;
-    }
     let gather_rank =
         selectors
             .iter()
@@ -1149,7 +1217,6 @@ pub(super) fn cumulative_extreme(
     let m = &mut emitter.module;
     let indices = graph::call(m, BuiltinId::Indicesof, &[source]);
     let one = int(m, 1);
-    let zero = int(m, 0);
     let previous_indices = broadcast(m, BuiltinId::Sub, &[indices, one]);
     let previous_indices = broadcast(m, BuiltinId::Max, &[previous_indices, one]);
     let previous = graph::call(m, BuiltinId::Get, &[prefix, previous_indices]);
@@ -1163,7 +1230,9 @@ pub(super) fn cumulative_extreme(
     };
     let better = broadcast(m, compare, &[source, previous]);
     let took = broadcast(m, BuiltinId::Lor, &[first, better]);
-    let changes = broadcast(m, BuiltinId::Ifelse, &[took, indices, zero]);
+    // Position 1 always takes, so a 1 for "no change" leaves every running
+    // maximum unchanged and keeps each winner a valid index.
+    let changes = broadcast(m, BuiltinId::Ifelse, &[took, indices, one]);
     let winners = graph::call(m, BuiltinId::Cummax, &[changes]);
     m.set_type(
         winners,

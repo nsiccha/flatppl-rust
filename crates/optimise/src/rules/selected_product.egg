@@ -1,0 +1,10 @@
+; Every (A B)[i,j] is a dot of row i of A and column j of B.
+(relation matrix-product (i64 i64 i64 i64 i64 i64))
+(relation paired-read (i64 i64 i64 i64))
+(relation paired-dots (i64 i64 i64 i64))
+(ruleset selected-product)
+(rule ((matrix-product product left right rows columns width)
+       (paired-read product i j pairs)
+       (> width 0) (> pairs 0) (>= (* rows columns) (* 4 pairs)))
+      ((paired-dots left right i j))
+      :ruleset selected-product :name "selected-product.paired-dots")

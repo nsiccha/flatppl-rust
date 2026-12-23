@@ -44,7 +44,7 @@ pub(super) fn square_scan(
     let [function, initial, sequence, parameters] = *original.args.as_ref() else {
         return None;
     };
-    if !matches!(tensor::real_shape(module, sequence), Some([Dim::Static(n)]) if *n > recurrence::MAX_STEPS)
+    if !matches!(tensor::real_shape(module, sequence), Some([Dim::Static(n)]) if *n > 0)
         || module.type_of(initial) != Some(&REAL)
     {
         return None;

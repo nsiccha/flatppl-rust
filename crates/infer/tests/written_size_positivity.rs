@@ -286,3 +286,43 @@ fn addaxes_counts_are_non_negative_not_positive() {
         "addaxes with a zero leading count must still resolve:\n{out}"
     );
 }
+
+/// A pass that folds a computed size to a literal builds a new call node, and
+/// that node holds no written size. Here `get([0], 1)` folds to the `0` inside
+/// `[0]`, as structural projection does. A call the parser built still refuses.
+#[test]
+fn a_folded_size_in_a_rebuilt_call_is_not_written() {
+    use flatppl_core::{Node, graph};
+    let mut m = flatppl_syntax::parse("x = fill(1, get([0], 1))\ny = fill(1, 0)")
+        .expect("fixture must parse");
+    let errors = |m: &mut flatppl_core::Module| -> Vec<String> {
+        infer_with(m, Level::Shape)
+            .into_iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| d.message)
+            .collect()
+    };
+    let before = errors(&mut m);
+    assert_eq!(before.len(), 1, "only the written `0` refuses: {before:?}");
+    assert!(before[0].contains("`fill`'s `size` is written as `0`"));
+
+    let (x, rhs) = m
+        .bindings()
+        .find(|(_, b)| m.resolve(b.name) == "x")
+        .map(|(id, b)| (id, b.rhs))
+        .unwrap();
+    let Node::Call(fill) = m.node(rhs).clone() else {
+        panic!("`x` is a call")
+    };
+    let Node::Call(get) = m.node(fill.args[1]).clone() else {
+        panic!("the size is a call")
+    };
+    let Node::Call(vector) = m.node(get.args[0]).clone() else {
+        panic!("the container is a vector")
+    };
+    let folded = graph::rebuild_with_children(&mut m, rhs, &[fill.args[0], vector.args[0]]);
+    m.set_binding_rhs(x, folded);
+    let after = errors(&mut m);
+    assert_eq!(after.len(), 1, "the folded size must not refuse: {after:?}");
+    assert!(after[0].contains("`fill`'s `size` is written as `0`"));
+}

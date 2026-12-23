@@ -4,6 +4,7 @@
   (Out)
   (Bar)
   (ZeroOut)
+  (ZeroArg i64)
   (GammaShape)
   (BetaShape i64)
   (Fill Expr i64)
@@ -14,25 +15,19 @@
   (CumulativeExtremeForward i64)
   (Pick Expr i64)
   (CatSlice i64)
-  (CatEmbed i64)
   (RecordPick i64)
   (StackPick i64 i64)
-  (StackInsert i64 i64)
   (Unstack i64)
-  (PackSeed i64)
   (PackColumn i64)
   (PackRows)
   (DropAxes Expr)
   (ArrayPullback Expr)
   (Scatter Expr i64)
+  (Gather Expr i64)
   (ArrayShapePullback i64)
   (ArrayShapePushforward)
-  (BesselOrder String Expr Expr)
-  (AirySlope Expr)
-  (BesselRealOrder String Expr Expr)
   (SpectralProduct i64 i64)
   (ForwardCall String i64)
-  (Insert i64)
   (Int i64)
   (Real f64)
   (ParticleScore i64)
@@ -63,6 +58,7 @@
   (Unary String Expr)
   (SpecialUnary String Expr)
   (SpecialBinary String Expr Expr)
+  (SpecialTernary String Expr Expr Expr)
   (MapUnary String Expr)
   (MapBinary String Expr Expr)
   (MapTernary String Expr Expr Expr)
@@ -122,32 +118,8 @@
 (rewrite (Pullback "erf" 1 0) (Binary "mul" (Bar) (ErfSlope)) :ruleset pullbacks)
 (rewrite (Pullback "erfc" 1 0) (Unary "neg" (Binary "mul" (Bar) (ErfSlope))) :ruleset pullbacks)
 
-; Expand exp(-t²) in erfcx'(x) = -4/sqrt(pi) * integral(t exp(-2xt-t²), t=0..inf).
-; Integrating the Taylor remainder bounds the scaled series error by the first
-; omitted term, (2027025 / 128) / x^14, below 2.2e-13 at x >= 16.
-(constructor ErfcxTail () Expr :unextractable)
-(rewrite (ErfcxTail) (Binary "ge" (Arg 0) (Real 16.0)) :ruleset pullbacks)
-(constructor ErfcxTailInverse () Expr :unextractable)
-(rewrite (ErfcxTailInverse)
-  (Binary "divide" (Real 1.0) (Ternary "ifelse" (ErfcxTail) (Arg 0) (Real 16.0)))
-  :ruleset pullbacks)
-(constructor ErfcxTailSeries (Expr) Expr :unextractable)
-(rewrite (ErfcxTailSeries z)
-  (Binary "add" (Real 1.0) (Binary "mul" z
-    (Binary "add" (Real -1.5) (Binary "mul" z
-      (Binary "add" (Real 3.75) (Binary "mul" z
-        (Binary "add" (Real -13.125) (Binary "mul" z
-          (Binary "add" (Real 59.0625) (Binary "mul" z
-            (Binary "add" (Real -324.84375) (Binary "mul" z (Real 2111.484375)))))))))))))
-  :ruleset pullbacks)
 (rewrite (Pullback "erfcx" 1 0)
-  (Ternary "ifelse" (ErfcxTail)
-    (Binary "mul" (Binary "mul" (Bar) (ErfcxTailInverse))
-      (Binary "mul" (Binary "mul" (Real -0.5641895835477563) (ErfcxTailInverse))
-        (ErfcxTailSeries (Unary "abs2" (ErfcxTailInverse)))))
-    (Binary "mul" (Bar) (Binary "sub"
-      (Binary "mul" (Real 2.0) (Binary "mul" (Arg 0) (Out)))
-      (Real 1.1283791670955126)))) :ruleset pullbacks)
+  (Binary "mul" (Bar) (SpecialUnary "erfcx_grad_x" (Arg 0))) :ruleset pullbacks)
 (rewrite (Pullback "digamma" 1 0)
   (Binary "mul" (Bar) (SpecialBinary "polygamma" (Int 1) (Arg 0))) :ruleset pullbacks)
 (rewrite (Pullback "polygamma" 2 1)
@@ -183,27 +155,27 @@
       (Unary "exp" (Binary "sub" (SpecialBinary "log_bessel_k" (Binary "add" (Arg 0) (Real 1.0)) (Arg 1)) (Out))))))) :ruleset pullbacks)
 
 (rewrite (Pullback "bounded log Bessel I" 2 0)
-  (Binary "mul" (Bar) (BesselOrder "i-log" (Arg 0) (Arg 1))) :ruleset pullbacks)
+  (Binary "mul" (Bar)
+    (Binary "mul" (Unary "real" (SpecialBinary "bessel_i_grad_v" (Arg 0) (Arg 1)))
+      (Unary "exp" (Unary "neg" (Out))))) :ruleset pullbacks)
 (rewrite (Pullback "bounded log Bessel I" 2 1)
   (Pullback "log_bessel_i" 2 1) :ruleset pullbacks)
-(rewrite (Pullback "bounded Bessel Y" 2 0)
-  (Binary "mul" (Bar) (BesselRealOrder "bessel_y" (Arg 0) (Arg 1))) :ruleset pullbacks)
-(rewrite (Pullback "bounded Bessel Y" 2 1)
-  (Pullback "bessel_y" 2 1) :ruleset pullbacks)
-(rewrite (Pullback "bounded Bessel K" 2 0)
-  (Binary "mul" (Bar) (BesselRealOrder "bessel_k" (Arg 0) (Arg 1))) :ruleset pullbacks)
-(rewrite (Pullback "bounded Bessel K" 2 1)
-  (Pullback "bessel_k" 2 1) :ruleset pullbacks)
+(rewrite (Pullback "bessel_y" 2 0)
+  (Binary "mul" (Bar) (SpecialBinary "bessel_y_grad_v" (Arg 0) (Arg 1))) :ruleset pullbacks)
+(rewrite (Pullback "bessel_k" 2 0)
+  (Binary "mul" (Bar) (SpecialBinary "bessel_k_grad_v" (Arg 0) (Arg 1))) :ruleset pullbacks)
 (rewrite (Pullback "bounded scaled Bessel K" 2 0)
-  (Binary "mul" (Bar) (BesselRealOrder "bessel_k_scaled" (Arg 0) (Arg 1))) :ruleset pullbacks)
+  (Binary "mul" (Bar)
+    (Binary "mul" (SpecialBinary "bessel_k_grad_v" (Arg 0) (Arg 1)) (Unary "exp" (Arg 1)))) :ruleset pullbacks)
 (rewrite (Pullback "bounded scaled Bessel K" 2 1)
   (Pullback "bessel_k_scaled" 2 1) :ruleset pullbacks)
 (rewrite (Pullback "bounded log Bessel K" 2 0)
-  (Binary "mul" (Bar) (BesselRealOrder "log_bessel_k" (Arg 0) (Arg 1))) :ruleset pullbacks)
+  (Binary "mul" (Bar)
+    (Binary "mul" (SpecialBinary "bessel_k_grad_v" (Arg 0) (Arg 1)) (Unary "exp" (Unary "neg" (Out))))) :ruleset pullbacks)
 (rewrite (Pullback "bounded log Bessel K" 2 1)
   (Pullback "log_bessel_k" 2 1) :ruleset pullbacks)
 
-(rewrite (Pullback "airy" 1 0) (Binary "mul" (Bar) (AirySlope (Arg 0))) :ruleset pullbacks)
+(rewrite (Pullback "airy" 1 0) (Binary "mul" (Bar) (SpecialUnary "airy_grad_x" (Arg 0))) :ruleset pullbacks)
 
 ; Normal log density argument order is (mu, sigma, observation).
 ; R is an internal template term for the standardized residual.
@@ -245,6 +217,8 @@
 (rewrite (Pullback "filter all" 1 0) (Bar) :ruleset pullbacks)
 (rewrite (Pullback "get" arity 0) (Scatter (Bar) 1) :ruleset pullbacks)
 (rewrite (Pullback "get0" arity 0) (Scatter (Bar) 0) :ruleset pullbacks)
+(rewrite (Pullback "scatter" arity 0) (Gather (Bar) 1) :ruleset pullbacks)
+(rewrite (Pullback "scatter0" arity 0) (Gather (Bar) 0) :ruleset pullbacks)
 (rewrite (Pullback "matrix product" 2 0)
   (Binary "mul" (Bar) (Unary "transpose" (Arg 1))) :ruleset pullbacks)
 (rewrite (Pullback "matrix product" 2 1)
@@ -253,16 +227,13 @@
 
 ; Scalar cell pullbacks also give partial products for the forward pass.
 ; Shape-changing operations have their own forward rules.
+; Linear collection constructors push forward as one constructor (constructors.rs).
 (rewrite (Pushforward "sum" 1 0) (ForwardCall "sum" 0) :ruleset pullbacks)
 (rewrite (Pushforward "mean" 1 0) (ForwardCall "mean" 0) :ruleset pullbacks)
-(rewrite (Pushforward "vector" arity slot) (Insert (+ slot 1)) :ruleset pullbacks)
-(rewrite (Pushforward "stack rows" arity slot) (StackInsert slot 0) :ruleset pullbacks)
-(rewrite (Pushforward "stack columns" arity slot) (StackInsert slot 1) :ruleset pullbacks)
 (rewrite (Pushforward "rowstack" 1 0) (ForwardCall "rowstack" 0) :ruleset pullbacks)
 (rewrite (Pushforward "colstack" 1 0) (ForwardCall "colstack" 0) :ruleset pullbacks)
 (rewrite (Pushforward "table from record" 1 0) (Unary "table" (Bar)) :ruleset pullbacks)
 (rewrite (Pushforward "record from table" 1 0) (Unary "record" (Bar)) :ruleset pullbacks)
-(rewrite (Pushforward "cat" arity slot) (CatEmbed slot) :ruleset pullbacks)
 (rewrite (Pushforward "array" 3 0) (ForwardCall "array" 0) :ruleset pullbacks)
 (rewrite (Pushforward "fill" 2 0) (ForwardCall "fill" 0) :ruleset pullbacks)
 (rewrite (Pushforward "addaxes" 3 0) (ForwardCall "addaxes" 0) :ruleset pullbacks)
@@ -276,6 +247,8 @@
 (rewrite (Pushforward "filter all" 1 0) (Bar) :ruleset pullbacks)
 (rewrite (Pushforward "get" arity 0) (ForwardCall "get" 0) :ruleset pullbacks)
 (rewrite (Pushforward "get0" arity 0) (ForwardCall "get0" 0) :ruleset pullbacks)
+(rewrite (Pushforward "scatter" arity 0) (ForwardCall "scatter" 0) :ruleset pullbacks)
+(rewrite (Pushforward "scatter0" arity 0) (ForwardCall "scatter0" 0) :ruleset pullbacks)
 (rewrite (Pushforward "matrix product" 2 slot) (ForwardCall "mul" slot) :ruleset pullbacks)
 (rewrite (Pushforward "transpose" 1 0) (ForwardCall "transpose" 0) :ruleset pullbacks)
 
@@ -510,7 +483,10 @@
       (Binary "divide" (Binary "sub" (Arg 0) (Arg 2)) (NegativeBinomial2Total)))
     (Unary "log1p" (Binary "divide" (Arg 0) (Arg 1)))))
   :ruleset pullbacks)
-(rewrite (Pullback "Uniform log density" 2 1) (ZeroOut) :ruleset pullbacks)
+; A uniform score consumes a whole point. Its differential is a scalar
+; and its transpose must return a zero with the shape of the point.
+(rewrite (Pushforward "Uniform log density" 2 1) (ZeroOut) :ruleset pullbacks)
+(rewrite (Pullback "Uniform log density" 2 1) (ZeroArg 1) :ruleset pullbacks)
 (rewrite (Pullback "Uniform interval log density" 3 0)
   (Binary "divide" (Bar) (Binary "sub" (Arg 1) (Arg 0))) :ruleset pullbacks)
 (rewrite (Pullback "Uniform interval log density" 3 1)
@@ -724,13 +700,13 @@
   (Unary "neg" (Unary "sum" (MapBinary "mul" (Bar) (MvNormalSolve)))) :ruleset pullbacks)
 
 (constructor WishartDimension () Expr :unextractable)
-(rewrite (WishartDimension) (Unary "lengthof" (Unary "diag" (Arg 1))) :ruleset pullbacks)
+(rewrite (WishartDimension) (Unary "lengthof" (Binary "diag" (Arg 1) (Int 0))) :ruleset pullbacks)
 (constructor WishartNormalSlope () Expr :unextractable)
 (rewrite (WishartNormalSlope)
   (Binary "add" (Binary "mul" (WishartDimension) (Real 0.6931471805599453))
     (Unary "sum" (MapSpecialUnary "digamma"
       (MapBinary "mul" (Real 0.5)
-        (MapBinary "sub" (Arg 0) (Unary "indicesof0" (Unary "diag" (Arg 1))))))))
+        (MapBinary "sub" (Arg 0) (Unary "indicesof0" (Binary "diag" (Arg 1) (Int 0))))))))
   :ruleset pullbacks)
 (constructor WishartDfDerivative (Expr Expr) Expr :unextractable)
 (rewrite (WishartDfDerivative a b)
@@ -790,7 +766,7 @@
   :ruleset pullbacks)
 
 (constructor LkjDiag () Expr :unextractable)
-(rewrite (LkjDiag) (Unary "diag" (Arg 2)) :ruleset pullbacks)
+(rewrite (LkjDiag) (Binary "diag" (Arg 2) (Int 0)) :ruleset pullbacks)
 (constructor LkjIndex () Expr :unextractable)
 (rewrite (LkjIndex) (Unary "indicesof0" (LkjDiag)) :ruleset pullbacks)
 
@@ -880,7 +856,6 @@
 (rewrite (Pushforward "cummin" 1 0) (CumulativeExtremeForward 0) :ruleset pullbacks)
 
 (rewrite (Pullback "pack vector cells" arity slot) (PackColumn slot) :ruleset pullbacks)
-(rewrite (Pushforward "pack vector cells" arity slot) (PackSeed slot) :ruleset pullbacks)
 
 (rewrite (Pullback "pack matrix rows" 1 0) (Unary "rowstack" (Bar)) :ruleset pullbacks)
 (rewrite (Pushforward "pack matrix rows" 1 0) (PackRows) :ruleset pullbacks)

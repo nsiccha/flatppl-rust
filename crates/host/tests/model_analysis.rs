@@ -206,6 +206,7 @@ fn posterior_reports_follow_imports_restrictions_and_specialized_likelihoods() {
             (Some("Beta"), sampling)
         );
     }
+    let source = source.replace("d=true", "d=elementof(booleans)");
     let updates = inspect(format!(
         "{source}\ns=elementof(nonnegintegers)\ninputs=s\nF=functionof(Q,obs=d)\nG=functionof(Q,ell=L)\nL2=likelihoodof(functionof(Binomial(10,p),p=p),9)\noutputs=(rand(F(obs=false),rnginit(s)),rand(G(ell=L2),rnginit(s)))"
     ));

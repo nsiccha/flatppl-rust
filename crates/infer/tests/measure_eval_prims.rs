@@ -79,10 +79,10 @@ fn builtin_sample_wishart_variate_is_matrix() {
         "state = rnginit(0)\nsc = eye(2)\nxs, s2 = builtin_sample(state, Wishart, record(nu = 3.0, scale = sc))",
         "builtin_sample",
     );
-    // DynMatrix path: array[Dynamic, Dynamic] of real (dims NOT from the record).
+    // The scale matrix fixes both sample axes.
     assert!(
-        m.contains("(%tuple (%array 2 (%dynamic %dynamic) (%scalar real)) %rngstate)"),
-        "Wishart sample variate must be array[Dynamic,Dynamic] of real in the result tuple; got: {m}"
+        m.contains("(%tuple (%array 2 (2 2) (%scalar real)) %rngstate)"),
+        "Wishart sample must have the shape of the scale matrix, got {m}"
     );
 }
 

@@ -13,7 +13,7 @@ fn lower(source: &str) -> Module {
 }
 
 #[test]
-fn real_bessel_j_differentiates_its_argument_with_order_fixed() {
+fn real_bessel_j_differentiates_each_argument_without_inferred_bounds() {
     let module = lower(
         r#"
 sf = standard_module("special-functions", "0.1")
@@ -31,17 +31,16 @@ outputs = real(value)
         lower(&printed);
 
         for selected in [&["v"][..], &["v", "z"][..]] {
-            let error = differentiate(&module, selected).unwrap_err();
-            assert!(
-                error.to_string().contains("with respect to order"),
-                "{error}"
-            );
+            let result = differentiate(&module, selected).unwrap();
+            let printed = flatppl_syntax::print(&result);
+            assert!(printed.contains("bessel_j_grad_v"), "{printed}");
+            lower(&printed);
         }
     }
 }
 
 #[test]
-fn real_bessel_j_order_uses_inferred_input_bounds() {
+fn real_bessel_j_order_accepts_bounded_inputs() {
     let module = lower(
         r#"
 sf = standard_module("special-functions", "0.1")
@@ -77,6 +76,32 @@ outputs = logdensityof(reg.NormalGLM.(x, alpha, beta, sigma), y)
         let reparsed = lower(&flatppl_syntax::print(&derivative));
         flatppl_determinizer::is_flatpdl(&reparsed).unwrap();
     }
+}
+
+#[test]
+fn native_regression_pullbacks_share_the_row_slope() {
+    let module = lower(
+        r#"
+reg = standard_module("regression", "0.1")
+X = rowstack([[1.0, 0.5], [2.0, 1.0], [3.0, 1.5]])
+alpha = elementof(reals)
+beta = elementof(cartpow(reals, 2))
+inputs = (alpha, beta)
+outputs = logdensityof(reg.BernoulliLogitGLM(X, alpha, beta), [true, false, false])
+"#,
+    );
+    let derivative = gradient(&module, &["alpha", "beta"]).unwrap();
+    let outputs = derivative.symbol("outputs").unwrap();
+    let lowered = flatppl_determinizer::determinize_with_roots(
+        &derivative,
+        &ModuleBundle::new(),
+        Some(&[outputs]),
+    )
+    .unwrap();
+    let printed = flatppl_syntax::print(&lowered);
+    assert_eq!(printed.matches("invlogit.(").count(), 2, "{printed}");
+    let reparsed = lower(&printed);
+    flatppl_determinizer::is_flatpdl(&reparsed).unwrap();
 }
 
 #[test]
@@ -137,38 +162,30 @@ outputs = sf.{member}(v, {argument})
 }
 
 #[test]
-fn bounded_bessel_orders_round_trip_with_numerical_integration() {
-    use flatppl_autodiff::{
-        NUMERICAL_SOURCE_OPTIONS, determinize_query_with_options, gradient_with_options,
-        jvp_with_options, prepare_source_with_options, vjp_with_options,
-    };
-
-    for call in ["sf.bessel_y(a, x)", "sf.log_bessel_k(a, x)"] {
-        let source = format!(
+fn order_derivatives_round_trip_without_numerical_integration() {
+    for call in [
+        "sf.bessel_y(a, x)",
+        "sf.bessel_k(a, x)",
+        "sf.log_bessel_k(a, x)",
+        "sf.bessel_k_scaled(a,x)",
+        "sf.log_bessel_i(a,x)",
+        "imag(sf.bessel_i(a,-x))",
+    ] {
+        let module = lower(&format!(
             r#"
 sf = standard_module("special-functions", "0.1")
 a = elementof(interval(1.0, 3.0))
-b = elementof(posreals)
 x = elementof(interval(0.125, 1.0))
-inputs = (a, b, x)
+inputs = (a, x)
 outputs = {call}
 "#
-        );
-        let module = lower(&source);
-        assert!(gradient(&module, &["a"]).is_err());
-        for differentiate in [gradient_with_options, jvp_with_options, vjp_with_options] {
-            let mut result = differentiate(&module, &["a"], &NUMERICAL_SOURCE_OPTIONS).unwrap();
-            prepare_source_with_options(&mut result, &NUMERICAL_SOURCE_OPTIONS).unwrap();
-            let mut reparsed = flatppl_syntax::parse(&flatppl_syntax::print(&result)).unwrap();
-            flatppl_infer::infer(&mut reparsed);
-            let reparsed = determinize_query_with_options(
-                &reparsed,
-                &ModuleBundle::new(),
-                &NUMERICAL_SOURCE_OPTIONS,
-            )
-            .unwrap();
-            flatppl_determinizer::is_flatpdl_with_options(&reparsed, &NUMERICAL_SOURCE_OPTIONS)
-                .unwrap();
+        ));
+        for differentiate in [gradient, jvp, vjp] {
+            let result = differentiate(&module, &["a"]).unwrap();
+            let printed = flatppl_syntax::print(&result);
+            assert!(printed.contains("_grad_v"), "{printed}");
+            let reparsed = lower(&printed);
+            flatppl_determinizer::is_flatpdl(&reparsed).unwrap();
         }
     }
 }
@@ -189,5 +206,30 @@ outputs = real(sf.bessel_i_scaled(v, z))
         let printed = flatppl_syntax::print(&result);
         assert!(printed.contains("iszero(v) && iszero(z)"), "{printed}");
         lower(&printed);
+    }
+}
+
+#[test]
+fn complex_broadcasts_preserve_real_input_shapes_and_bounded_orders() {
+    for output in [
+        "sum(imag.(sf.bessel_i.(v, z)))",
+        "real(sum(sf.bessel_j.(v, z)))",
+        "sum(real.(sf.bessel_i_scaled.(v, z)))",
+        "sum(sf.log_bessel_k.(v, z))",
+        "real(mean(2.0 * complex.(v,z) + cis.(z)))",
+    ] {
+        let module = lower(&format!(
+            r#"
+sf = standard_module("special-functions", "0.1")
+v = elementof(interval(0.125, 4.0))
+z = elementof(cartpow(interval(0.125, 4.0), 2))
+inputs = (v, z)
+outputs = {output}
+"#
+        ));
+        for differentiate in [gradient, jvp, vjp] {
+            let result = differentiate(&module, &["v", "z"]).unwrap();
+            lower(&flatppl_syntax::print(&result));
+        }
     }
 }

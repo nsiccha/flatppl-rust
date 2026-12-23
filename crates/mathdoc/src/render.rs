@@ -19,6 +19,15 @@ use crate::ast::Statement;
 use crate::lower::{self, Kind, Row};
 use crate::mathml;
 
+/// The one-based bounds of an indexed equation or a literal data column.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
+pub struct IndexRange {
+    pub count: u32,
+    pub symbol: Option<String>,
+    pub selected: Option<usize>,
+}
+
 /// One rendered row.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BindingRender {
@@ -37,6 +46,7 @@ pub struct BindingRender {
     /// Source byte range of the binding's right-hand side, when known.
     pub loc: Option<(u32, u32)>,
     pub annotation: Option<String>,
+    pub range: Option<IndexRange>,
     /// The row summarizes literal data whose full values belong in the
     /// data appendix.
     pub elided: bool,
@@ -72,8 +82,17 @@ pub fn render(module: &Module) -> Rendering {
 /// to source text then quotes the expression as written, and the fallback
 /// never has to print a deep expression.
 pub fn render_with_source(module: &Module, source: Option<&str>) -> Rendering {
-    let rows = lower::lower_module_with(module, source);
+    render_for(module, source, None)
+}
+
+fn render_for(
+    module: &Module,
+    source: Option<&str>,
+    style: Option<&crate::presentation::Presentation>,
+) -> Rendering {
+    let rows = lower::lower_for(module, source, style);
     let mut bindings = Vec::with_capacity(rows.len());
+    let mut sizes = None;
     let mut diagnostics = Vec::new();
     for row in rows {
         let Row {
@@ -94,12 +113,30 @@ pub fn render_with_source(module: &Module, source: Option<&str>) -> Rendering {
         }
         let b = module.binding(binding);
         let mut refs = statement.refs();
+        // A named iid count moves from the exponent into the index range.
+        // Keep the dependency even if inference resolved the count.
+        if statement.rel == crate::ast::Rel::Sim && statement.mark.is_some() {
+            let lowerer = sizes.get_or_insert_with(|| lower::Lowerer::new(module));
+            if let Some(size) = lowerer.iid_size(b.rhs) {
+                for name in lowerer.expr(size).refs() {
+                    if !refs.contains(&name) {
+                        refs.push(name);
+                    }
+                }
+            }
+        }
         refs.retain(|r| !names.contains(r));
         bindings.push(BindingRender {
-            mathml: mathml::fragment(&name, &statement),
+            // The presentation pass writes the final fragment after substitution.
+            mathml: if style.is_some() {
+                String::new()
+            } else {
+                mathml::fragment(&name, &statement)
+            },
             refs,
             loc: module.span_of(b.rhs).map(|s| (s.start, s.end)),
             doc: b.doc.clone(),
+            range: None,
             name,
             names,
             kind,
@@ -112,13 +149,17 @@ pub fn render_with_source(module: &Module, source: Option<&str>) -> Rendering {
         .bindings()
         .find(|(_, b)| module.resolve(b.name) == "flatppl_compat")
         .and_then(|(_, b)| b.doc.clone());
-    Rendering {
+    let mut rendering = Rendering {
         notation: crate::notation::entries(module, &bindings),
         order: bindings.iter().map(|b| b.name.clone()).collect(),
         bindings,
         diagnostics,
         module_doc,
+    };
+    if let Some(style) = style {
+        style.apply(module, &mut rendering);
     }
+    rendering
 }
 
 /// Parse `source` (the module at `path`) and the dependency texts in
@@ -160,10 +201,20 @@ pub(crate) fn render_source_with_module(
     bundle: &HashMap<String, String>,
     resolutions: &ImportResolutions,
 ) -> Result<(Module, Rendering), String> {
+    render_presented(source, path, bundle, resolutions, None)
+}
+
+pub(crate) fn render_presented(
+    source: &str,
+    path: &str,
+    bundle: &HashMap<String, String>,
+    resolutions: &ImportResolutions,
+    style: Option<&crate::presentation::Presentation>,
+) -> Result<(Module, Rendering), String> {
     let mut module = flatppl_syntax::parse(source).map_err(|e| format!("{path}: {e}"))?;
     let deps = resolve_bundle(&module, path, bundle, resolutions)?;
     let infer_diags = flatppl_infer::infer_module(&mut module, &deps, Level::Shape);
-    let mut rendering = render_with_source(&module, Some(source));
+    let mut rendering = render_for(&module, Some(source), style);
     attach_inference_diagnostics(&mut rendering, &module, &infer_diags);
     Ok((module, rendering))
 }

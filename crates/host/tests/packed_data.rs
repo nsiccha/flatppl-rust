@@ -168,6 +168,32 @@ fn packed_vectors_lower_as_their_literal_vectors() {
     let stacked = "x=[0.5,1.5,2.5]\nb=elementof(cartpow(reals,1))\ninputs=b\n\
                    outputs=sum(colstack([x])*b)"
         .to_string();
+    // Events of two cells each, and scalar events of a mixture: both score every
+    // distinct event once.
+    let events = "w=elementof(unitinterval)\np=elementof(cartpow(unitinterval,2))\n\
+                  law=normalize(superpose(weighted(w,Bernoulli.(p)),weighted(1-w,Dirac([false,false]))))\n\
+                  inputs=(w,p)\n\
+                  outputs=logdensityof(iid(law,6),[[0,1],[1,0],[0,1],[1,0],[0,1],[0,0]])"
+        .to_string();
+    let counts = format!(
+        "p=elementof(unitinterval)\ninputs=p\n\
+         law=normalize(superpose(weighted(p,Binomial(30,p)),weighted(1-p,Dirac(0))))\n\
+         outputs=logdensityof(iid(law,93),[{}])",
+        (0..93)
+            .map(|i| (i % 31).to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    // One trial count per observation, and an element read of a fixed slice.
+    let trials = "p=elementof(unitinterval)\ninputs=p\n\
+                  outputs=logdensityof(Binomial.([5,7,5,9],p),[1,2,3,4])"
+        .to_string();
+    let slice = "x=elementof(cartpow(reals,4))\ninputs=x\n\
+                 outputs=get(get0(x,[3,0,2]),2)*get0(get(x,[4,1]),0)"
+        .to_string();
+    let scatter = "p=elementof(reals)\ninputs=p\n\
+                   outputs=sum(scatter([1.0,2.0,3.0],4,[2,4,2]) .* p)"
+        .to_string();
     for source in [
         partition,
         histogram,
@@ -176,6 +202,11 @@ fn packed_vectors_lower_as_their_literal_vectors() {
         plain,
         indexed_poisson,
         stacked,
+        events,
+        counts,
+        trials,
+        slice,
+        scatter,
     ] {
         assert_eq!(reduced(&source, false), reduced(&source, true), "{source}");
     }

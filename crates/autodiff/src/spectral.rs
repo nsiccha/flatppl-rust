@@ -97,8 +97,10 @@ pub(super) fn product(
     } else {
         (None, args.as_slice())
     };
-    let mut options = vec![base];
-    options.extend_from_slice(tolerance);
+    let &[rtol, atol] = tolerance else {
+        return None;
+    };
+    let options = [base, rtol, atol];
     let cut = f.cutoff(&mut g, &options, k, rows.max(cols));
     let first_tolerance = if least_squares { 2 } else { 1 };
     if slot >= first_tolerance {
@@ -322,7 +324,7 @@ impl Factors {
                 let total = g.op(BuiltinId::Add, &[parallel, component]);
                 vectors.push(g.guard(valid, total, true));
             }
-            let ds = g.op(BuiltinId::Diag, &[c]);
+            let ds = graph::main_diagonal(g.module, c);
             let ds = g.guard(valid, ds, true);
             g.record(&[("U", vectors[0]), ("S", ds), ("V", vectors[1])])
         } else {
@@ -393,7 +395,7 @@ impl Factors {
         g.guard(valid, result, !forward)
     }
 
-    fn cutoff(&self, g: &mut Graph<'_>, args: &[NodeId], k: u32, size: u32) -> Cutoff {
+    fn cutoff(&self, g: &mut Graph<'_>, args: &[NodeId; 3], k: u32, size: u32) -> Cutoff {
         let rank = g.standard("rank", args);
         let labels: Vec<_> = (1..=k).map(|i| g.integer(i)).collect();
         let labels = g.op(BuiltinId::Vector, &labels);
@@ -406,8 +408,7 @@ impl Factors {
         let reciprocal = g.map(BuiltinId::Ifelse, &[retained, inverse, zero]);
         let largest = g.index(self.s, 1);
         let sentinel = g.real(-1.0);
-        let relative = args.get(1).copied().unwrap_or(sentinel);
-        let absolute = args.get(2).copied().unwrap_or(zero);
+        let [_, relative, absolute] = *args;
         let shifted = g.op(BuiltinId::Sub, &[relative, sentinel]);
         let automatic = g.op(BuiltinId::Iszero, &[shifted]);
         let threshold = g.mul(relative, largest);

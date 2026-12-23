@@ -118,6 +118,35 @@ fn normsys_interpolation_reuses_factors_across_samples_and_channels() {
 }
 
 #[test]
+fn a_product_can_mix_linear_and_exponential_interpolation() {
+    let modifiers: Vec<_> = ["lin", "lin", "log", "log"]
+        .iter()
+        .enumerate()
+        .map(|(i, kind)| {
+            serde_json::json!({"parameter":format!("p{i}"),"type":"normsys",
+            "interpolation":kind,"data":{"lo":0.5,"hi":4}})
+        })
+        .collect();
+    let doc = serde_json::json!({
+        "metadata":{"hs3_version":"0.2"},
+        "distributions":[{"name":"ch","type":"histfactory_dist",
+            "samples":[{"name":"s","data":{"contents":[10]},"modifiers":modifiers}]}],
+        "data":[{"name":"obs","type":"binned","contents":[20]}],
+        "likelihoods":[{"name":"main","distributions":["ch"],"data":["obs"]}]
+    });
+    let module = flatppl_hs3::read_hs3(&doc.to_string()).unwrap();
+    let text = flatppl_syntax::print_with(&module, flatppl_syntax::Syntax::Minimal);
+    for (kind, params) in [("pwlin", "p0, p1"), ("pwexp", "p2, p3")] {
+        assert!(
+            text.contains(&format!(
+                "broadcast(hepphys.interp_{kind}, [0.5, 0.5], 1.0, [4.0, 4.0], [{params}])"
+            )),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn singleton_factors_keep_native_interpolation_kinds() {
     let channel = |name, interpolation| {
         serde_json::json!({
@@ -188,37 +217,33 @@ fn scalar_runs_multiply_rows_of_one_lane_tensor() {
     let module = flatppl_pyhf::read_pyhf(&doc.to_string()).unwrap();
     let text = flatppl_syntax::print_with(&module, flatppl_syntax::Syntax::Minimal);
     for line in [
-        // One lane tensor for the model. Each run with two or more batched
-        // factors owns a contiguous row, padded with normsys(1, 1, alpha) = 1
-        // lanes on the row's own parameter; lone factors follow the rows.
+        // Each run owns a contiguous row, including a single factor.
+        // Unit padding uses the row's own parameter.
         "normsys_interp_poly6_exp_lanes = broadcast(pyhf_helpers.normsys_factor, \
-         [0.9, 0.7, 0.6, 0.5, 0.7, 0.8, 0.9, 1.0, 0.9, 0.8, 0.9, 0.7, 0.7], \
-         [1.1, 1.3, 1.4, 1.5, 1.3, 1.2, 1.1, 1.0, 1.1, 1.2, 1.1, 1.3, 1.3], \
-         [a, c, e, f, c, b, a, c, a, b, a, c, c])",
-        // Rows sorted by length form width classes, one prod per class over
-        // slices of the lanes. A run may span factors of several channels.
-        "normsys_interp_poly6_exp_products_4 = broadcast(prod, \
-         [get(normsys_interp_poly6_exp_lanes, [1, 2, 3, 4]), \
-         get(normsys_interp_poly6_exp_lanes, [5, 6, 7, 8])])",
-        "normsys_interp_poly6_exp_products_2 = broadcast(prod, \
-         [get(normsys_interp_poly6_exp_lanes, [9, 10]), \
-         get(normsys_interp_poly6_exp_lanes, [11, 12])])",
+         [0.9, 0.7, 0.6, 0.5, 0.7, 0.8, 0.9, 1.0, 0.9, 0.8, 0.9, 0.7, 0.7, 1.0], \
+         [1.1, 1.3, 1.4, 1.5, 1.3, 1.2, 1.1, 1.0, 1.1, 1.2, 1.1, 1.3, 1.3, 1.0], \
+         [a, c, e, f, c, b, a, c, a, b, a, c, c, c])",
+        // Each width class reshapes one slice of the lanes and multiplies
+        // each row. A class can span several channels.
+        "normsys_interp_poly6_exp_products_4 = aggregate(prod, [.row], \
+         get(array(get(normsys_interp_poly6_exp_lanes, [1, 2, 3, 4, 5, 6, 7, 8]), \
+         [2, 4], [1, 2]), .row, .col))",
+        "normsys_interp_poly6_exp_products_2 = aggregate(prod, [.row], \
+         get(array(get(normsys_interp_poly6_exp_lanes, [9, 10, 11, 12, 13, 14]), \
+         [3, 2], [1, 2]), .row, .col))",
         // Run products keep the order in which channels requested them.
         "normsys_interp_poly6_exp_products = [get(normsys_interp_poly6_exp_products_2, 1), \
-         get(normsys_interp_poly6_exp_products_2, 2), get(normsys_interp_poly6_exp_products_4, 2), \
-         get(normsys_interp_poly6_exp_products_4, 1)]",
-        "normsys_interp_poly6_exp_singles = get(normsys_interp_poly6_exp_lanes, [13])",
-        // The product takes the first factor's place; a per-bin factor still
-        // splits the run, and a lone factor reads its own lane. Each run folds
-        // into one row; the one-row samples form their own class rather than
-        // pad, and the channel sums all rows in sample order.
+         get(normsys_interp_poly6_exp_products_2, 2), get(normsys_interp_poly6_exp_products_2, 3), \
+         get(normsys_interp_poly6_exp_products_4, 2), get(normsys_interp_poly6_exp_products_4, 1)]",
+        // A per-bin factor still splits the run. The channel sums all
+        // rows in sample order.
         "c_factors = array(cat(fill(mul(get(normsys_interp_poly6_exp_products, 1), mu), 2), g, \
-         fill(get(normsys_interp_poly6_exp_singles, 1), 2)), [1, 3, 2], [1, 2, 3])",
+         fill(get(normsys_interp_poly6_exp_products, 3), 2)), [1, 3, 2], [1, 2, 3])",
         "c_factors_2 = array(cat(fill(get(normsys_interp_poly6_exp_products, 2), 2), \
-         fill(get(normsys_interp_poly6_exp_products, 3), 2)), [2, 1, 2], [1, 2, 3])",
+         fill(get(normsys_interp_poly6_exp_products, 4), 2)), [2, 1, 2], [1, 2, 3])",
         "c_expected = pyhf_helpers.expected_counts(rowstack([get(c_yields, 1, all), \
          get(c_yields_2, 1, all), get(c_yields_2, 2, all)]))",
-        "d_factors = array(cat(fill(get(normsys_interp_poly6_exp_products, 4), 1)), [1, 1, 1], [1, 2, 3])",
+        "d_factors = array(cat(fill(get(normsys_interp_poly6_exp_products, 5), 1)), [1, 1, 1], [1, 2, 3])",
     ] {
         assert!(text.contains(line), "missing `{line}` in:\n{text}");
     }

@@ -5,14 +5,15 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use egglog::ast::Literal;
-use egglog::{CommandOutput, EGraph, Term, TermDag, TermId};
+use egglog::{Term, TermDag, TermId};
 use flatppl_core::graph::special_functions_alias;
 use flatppl_core::member::members::SpecialFunctions;
-use flatppl_core::{Call, CallHead, Module, Node, NodeId};
+use flatppl_core::{Call, CallHead, Module, Node, NodeId, Scalar};
 
 use crate::{Emitter, Error, Step, affine_scan, contract, math, real, record, tensor};
 
-pub(super) type RuleKey<'a> = (&'static str, &'a str, usize, usize);
+use crate::rule_program;
+pub(super) use crate::rule_program::{Key as RuleKey, Template};
 
 pub(super) struct Rules<'a>(HashMap<RuleKey<'a>, Rc<Template>>);
 
@@ -49,118 +50,33 @@ impl NumericCall {
     }
 }
 
-pub(super) struct Template {
-    dag: TermDag,
-    root: TermId,
+static TABLE: &[(RuleKey<'static>, &str)] = include!(concat!(env!("OUT_DIR"), "/pullbacks.rs"));
+
+fn precompiled(key: RuleKey<'_>) -> Option<Template> {
+    let index = TABLE
+        .binary_search_by(|(candidate, _)| candidate.cmp(&key))
+        .ok()?;
+    let expr = egglog::ast::Parser::default()
+        .get_expr_from_string(None, TABLE[index].1)
+        .expect("generated derivative template");
+    let mut dag = TermDag::default();
+    let root = dag.expr_to_term(&expr);
+    Some(Template { dag, root })
 }
 
-const PROGRAM: &str = concat!(
-    include_str!("pullbacks.egg"),
-    "\n",
-    include_str!("transforms.egg"),
-    "\n",
-    include_str!("math.egg"),
-    "\n",
-    include_str!("array_math.egg"),
-    "\n",
-    include_str!("complex.egg"),
-    "\n",
-    include_str!("glm.egg"),
-    "\n",
-    include_str!("vector_scan.egg"),
-    "\n",
-    include_str!("spectral.egg")
-);
-
-/// Every key that a rewrite in the rule program defines, sorted.
-///
-/// A guard `:when ((R op arity))` over left-hand variables expands to one key
-/// per ground fact of `R` in the program. Any other variable stays `None`.
-pub(super) fn catalog() -> Result<Vec<crate::RuleKey>, Error> {
-    use egglog::ast::{GenericAction, GenericCommand, GenericExpr, GenericFact, Parser};
-
-    let commands = Parser::default()
-        .get_program_from_string(Some("pullbacks.egg".into()), PROGRAM)
-        .map_err(|e| Error::new(None, format!("egglog pullbacks: {e}")))?;
-    let mut facts: HashMap<&str, Vec<&[GenericExpr<String, String>]>> = HashMap::new();
-    for command in &commands {
-        if let GenericCommand::Action(GenericAction::Expr(_, GenericExpr::Call(_, head, args))) =
-            command
-        {
-            facts.entry(head.as_str()).or_default().push(args);
-        }
+#[test]
+fn cached_templates_match_egglog() {
+    let keys = TABLE.iter().map(|(key, _)| *key).collect();
+    let templates = rule_program::compile(&keys).unwrap();
+    assert_eq!(templates.len(), TABLE.len());
+    for (key, expected) in keys.into_iter().zip(templates) {
+        let cached = precompiled(key).unwrap();
+        assert_eq!(
+            cached.dag.to_string(cached.root),
+            expected.dag.to_string(expected.root),
+            "{key:?}"
+        );
     }
-    let literal = |expr: &GenericExpr<String, String>| match expr {
-        GenericExpr::Lit(_, Literal::String(value)) => Some(value.clone()),
-        GenericExpr::Lit(_, Literal::Int(value)) => Some(value.to_string()),
-        _ => None,
-    };
-    let mut keys = BTreeSet::new();
-    for command in &commands {
-        let GenericCommand::Rewrite(_, rewrite, _) = command else {
-            continue;
-        };
-        let GenericExpr::Call(_, head, args) = &rewrite.lhs else {
-            continue;
-        };
-        if matches!(&rewrite.rhs, GenericExpr::Call(_, rhs, _) if rhs == "Missing") {
-            continue;
-        }
-        let (catalog, [op, arity, slot]) = (head.as_str(), args.as_slice()) else {
-            continue;
-        };
-        let catalog = match catalog {
-            "Pullback" => "Pullback",
-            "Pushforward" => "Pushforward",
-            _ => continue,
-        };
-        // Bind each guarded variable to the literals of one matching fact.
-        let mut bindings = vec![HashMap::new()];
-        for condition in &rewrite.conditions {
-            let GenericFact::Fact(GenericExpr::Call(_, relation, pattern)) = condition else {
-                continue;
-            };
-            let ground = facts.get(relation.as_str()).map_or(&[][..], Vec::as_slice);
-            bindings = bindings
-                .iter()
-                .flat_map(|binding: &HashMap<&str, String>| {
-                    ground.iter().filter_map(move |fact| {
-                        let mut binding = binding.clone();
-                        for (pattern, value) in pattern.iter().zip(fact.iter()) {
-                            let value = literal(value)?;
-                            match pattern {
-                                GenericExpr::Var(_, name) => {
-                                    if binding.get(name.as_str()).is_some_and(|v| *v != value) {
-                                        return None;
-                                    }
-                                    binding.insert(name.as_str(), value);
-                                }
-                                _ if literal(pattern) == Some(value) => {}
-                                _ => return None,
-                            }
-                        }
-                        Some(binding)
-                    })
-                })
-                .collect();
-        }
-        let resolve = |binding: &HashMap<&str, String>, expr| {
-            literal(expr).or_else(|| match expr {
-                GenericExpr::Var(_, name) => binding.get(name.as_str()).cloned(),
-                _ => None,
-            })
-        };
-        for binding in &bindings {
-            let number = |expr| resolve(binding, expr).and_then(|value| value.parse().ok());
-            keys.insert(crate::RuleKey {
-                catalog,
-                op: resolve(binding, op),
-                arity: number(arity),
-                slot: number(slot),
-            });
-        }
-    }
-    Ok(keys.into_iter().collect())
 }
 
 impl<'a> Rules<'a> {
@@ -169,15 +85,22 @@ impl<'a> Rules<'a> {
             let mut rules = HashMap::new();
             let mut missing = BTreeSet::new();
             for key @ (catalog, op, arity, slot) in keys {
-                if let Some(template) = cache.get(&(catalog, op.to_owned(), arity, slot)) {
+                let owned = (catalog, op.to_owned(), arity, slot);
+                if let Some(template) = cache.get(&owned) {
                     rules.insert(key, Rc::clone(template));
+                } else if let Some(template) = precompiled(key) {
+                    let template = Rc::new(template);
+                    cache.insert(owned, Rc::clone(&template));
+                    rules.insert(key, template);
                 } else {
                     missing.insert(key);
                 }
             }
             if !missing.is_empty() {
-                for (key @ (catalog, op, arity, slot), template) in
-                    missing.iter().copied().zip(Self::compile(&missing)?)
+                for (key @ (catalog, op, arity, slot), template) in missing
+                    .iter()
+                    .copied()
+                    .zip(rule_program::compile(&missing).map_err(|e| Error::new(None, e))?)
                 {
                     let template = Rc::new(template);
                     if !template.is_missing() {
@@ -188,42 +111,6 @@ impl<'a> Rules<'a> {
             }
             Ok(Self(rules))
         })
-    }
-
-    fn compile(keys: &BTreeSet<RuleKey<'a>>) -> Result<Vec<Template>, Error> {
-        let mut program = PROGRAM.to_owned();
-        for (catalog, op, arity, slot) in keys {
-            program.push_str(&format!("({catalog} {op:?} {arity} {slot})\n"));
-        }
-        if keys.iter().any(|(_, op, _, _)| {
-            op.ends_with(" GLM log density")
-                || op.starts_with("rowwise Categorical")
-                || matches!(*op, "LKJ log density" | "LKJCholesky log density")
-        }) {
-            program.push_str("(run-schedule (saturate (run pullbacks)))\n");
-        } else {
-            program.push_str("(run pullbacks 4)\n");
-        }
-        for (catalog, op, arity, slot) in keys {
-            program.push_str(&format!("(extract ({catalog} {op:?} {arity} {slot}))\n"));
-        }
-        let outputs = EGraph::default()
-            .parse_and_run_program(Some("pullbacks.egg".into()), &program)
-            .map_err(|e| Error::new(None, format!("egglog pullbacks: {e}")))?;
-        let templates: Vec<_> = outputs
-            .into_iter()
-            .filter_map(|output| match output {
-                CommandOutput::ExtractBest(dag, _, root) => Some(Template { dag, root }),
-                _ => None,
-            })
-            .collect();
-        if templates.len() != keys.len() {
-            return Err(Error::new(
-                None,
-                "egglog returned an incomplete pullback table",
-            ));
-        }
-        Ok(templates)
     }
 
     pub(super) fn get(&self, key: RuleKey<'a>) -> Option<&Template> {
@@ -243,9 +130,6 @@ impl Template {
         step: &Step<'_>,
         bar: NodeId,
     ) -> Result<NodeId, Error> {
-        if matches!(self.dag.get(self.root), Term::App(head, _) if head == "GammaShape") {
-            return crate::gamma_shape::contribution(emitter, step, bar);
-        }
         if let Some(guarded) = self.instantiate_in_support(emitter, step, bar)? {
             return Ok(guarded);
         }
@@ -270,14 +154,14 @@ impl Template {
         let Some(&variate) = step.args.last() else {
             return Ok(None);
         };
-        let same_shape = tensor::real_shape(&emitter.module, variate)
-            .zip(tensor::real_shape(&emitter.module, step.node))
+        let same_shape = tensor::real_axes(&emitter.module, variate)
+            .zip(tensor::real_axes(&emitter.module, step.node))
             .is_some_and(|(x, out)| x == out);
         if !same_shape {
             return Ok(None);
         }
         let elementwise =
-            tensor::real_shape(&emitter.module, variate).is_some_and(|s| !s.is_empty());
+            tensor::real_axes(&emitter.module, variate).is_some_and(|s| !s.is_empty());
         let call = if elementwise {
             tensor::broadcast
         } else {
@@ -383,6 +267,10 @@ impl Template {
             }
             ("Bar", []) => values.bar,
             ("ZeroOut", []) => emitter.zero_like(values.step.node).ok()?,
+            ("ZeroArg", [index]) => {
+                let index = usize::try_from(self.int(*index)?).ok()?;
+                emitter.zero_like(*values.step.args.get(index)?).ok()?
+            }
             ("Int", [value]) => tensor::int(&mut emitter.module, self.int(*value)?),
             ("Real", [value]) => {
                 let Term::Lit(Literal::Float(value)) = self.dag.get(*value) else {
@@ -408,7 +296,14 @@ impl Template {
                     .numeric_terms
                     .as_ref()
                     .map(|_| NumericCall::new(&emitter.module, op, mapped, &children));
-                if let Some(node) = key
+                if let Some(node) = fold(&mut emitter.module, op, mapped, &children) {
+                    node
+                } else if let Some(node) = (!mapped)
+                    .then(|| emitter.bound_call(op, &children))
+                    .flatten()
+                {
+                    node
+                } else if let Some(node) = key
                     .as_ref()
                     .and_then(|k| emitter.numeric_terms.as_ref()?.get(k))
                 {
@@ -429,7 +324,10 @@ impl Template {
                     node
                 }
             }
-            ("SpecialUnary" | "SpecialBinary" | "MapSpecialUnary", [member, operands @ ..]) => {
+            (
+                "SpecialUnary" | "SpecialBinary" | "SpecialTernary" | "MapSpecialUnary",
+                [member, operands @ ..],
+            ) => {
                 let Term::Lit(Literal::String(member)) = self.dag.get(*member) else {
                     return None;
                 };
@@ -471,13 +369,9 @@ impl Template {
                     values.step.operator?,
                 )?
             }
-            ("CatSlice" | "CatEmbed", [slot]) => {
+            ("CatSlice", [slot]) => {
                 let slot = usize::try_from(self.int(*slot)?).ok()?;
-                if head == "CatSlice" {
-                    tensor::cat_slice(emitter, values.bar, &values.step.args, slot)?
-                } else {
-                    tensor::cat_embed(emitter, values.bar, &values.step.args, slot)?
-                }
+                tensor::cat_slice(emitter, values.bar, &values.step.args, slot)?
             }
             ("StackPick", [index, columns]) => tensor::stack_pick(
                 &mut emitter.module,
@@ -485,18 +379,6 @@ impl Template {
                 self.int(*index)?,
                 self.int(*columns)? != 0,
             ),
-            ("StackInsert", [slot, columns]) => {
-                let slot = usize::try_from(self.int(*slot)?).ok()?;
-                let zero = emitter.zero_like(*values.step.args.get(slot)?).ok()?;
-                tensor::stack_insert(
-                    &mut emitter.module,
-                    values.bar,
-                    zero,
-                    slot,
-                    values.step.args.len(),
-                    self.int(*columns)? != 0,
-                )
-            }
             ("Unstack", [columns]) => {
                 let &[primal] = values.step.args.as_slice() else {
                     return None;
@@ -519,14 +401,6 @@ impl Template {
                 let matrix = tensor::restack(emitter, values.bar, false);
                 tensor::stack_pick(&mut emitter.module, matrix, self.int(*slot)? + 1, true)
             }
-            ("PackSeed", [slot]) => {
-                let slot = usize::try_from(self.int(*slot)?).ok()?;
-                let primal = *values.step.args.get(slot)?;
-                let zero = emitter.zero_like(primal).ok()?;
-                let mut columns = vec![zero; values.step.args.len()];
-                columns[slot] = values.bar;
-                crate::callbacks::pack_vectors(&mut emitter.module, &columns)
-            }
             ("ArrayPullback", [bar]) => {
                 let bar = self.emit(*bar, emitter, values)?;
                 tensor::array_pullback(emitter, bar, values.step)?
@@ -536,6 +410,25 @@ impl Template {
                 let (&primal, selectors) = values.step.args.split_first()?;
                 tensor::scatter(emitter, bar, primal, selectors, self.int(*base)?)?
             }
+            ("Gather", [bar, base]) => {
+                let bar = self.emit(*bar, emitter, values)?;
+                let op = if self.int(*base)? == 0 {
+                    BuiltinId::Get0
+                } else {
+                    BuiltinId::Get
+                };
+                let args: Vec<_> = std::iter::once(bar)
+                    .chain(
+                        values
+                            .step
+                            .args
+                            .get(2..)?
+                            .iter()
+                            .map(|&id| emitter.primal(id)),
+                    )
+                    .collect();
+                graph::call(&mut emitter.module, op, &args)
+            }
             ("ArrayShapePushforward", []) => {
                 crate::array_transforms::pushforward(emitter, values.step, values.bar)?
             }
@@ -543,51 +436,15 @@ impl Template {
                 let slot = usize::try_from(self.int(*slot)?).ok()?;
                 crate::array_transforms::pullback(emitter, values.step, values.bar, slot)?
             }
+            ("GammaShape", []) => {
+                crate::gamma_shape::contribution(emitter, values.step, values.bar)
+            }
             ("BetaShape", [slot]) => crate::beta_shape::contribution(
                 emitter,
                 values.step,
                 values.bar,
                 self.int(*slot)? == 1,
             )?,
-            ("AirySlope", [argument]) => {
-                let argument = self.emit(*argument, emitter, values)?;
-                let module = &mut emitter.module;
-                if values.pointwise {
-                    let mut entries = Vec::new();
-                    let x = crate::callbacks::callback_input(module, "airy_argument", &mut entries);
-                    let body = crate::special::airy_slope(module, x);
-                    let function = crate::callbacks::reify(module, body, entries);
-                    graph::call(module, BuiltinId::Broadcast, &[function, argument])
-                } else {
-                    crate::special::airy_slope(module, argument)
-                }
-            }
-            ("BesselOrder", [member, order, argument]) => {
-                let Term::Lit(Literal::String(member)) = self.dag.get(*member) else {
-                    return None;
-                };
-                let order = self.emit(*order, emitter, values)?;
-                let argument = self.emit(*argument, emitter, values)?;
-                crate::special::bessel_order(&mut emitter.module, order, argument, member)
-            }
-            ("BesselRealOrder", [member, order, argument]) => {
-                let Term::Lit(Literal::String(member)) = self.dag.get(*member) else {
-                    return None;
-                };
-                let order = self.emit(*order, emitter, values)?;
-                let argument = self.emit(*argument, emitter, values)?;
-                if values.pointwise {
-                    return None;
-                }
-                let module = &mut emitter.module;
-                if crate::bessel_range(module, values.step.args[1], 20.0, 64.0) {
-                    crate::special::bessel_asymptotic_order(module, order, argument, member)
-                } else if member == "bessel_y" {
-                    crate::special::bessel_y_order(module, order, argument)
-                } else {
-                    crate::special::bessel_k_order(module, order, argument, member)
-                }
-            }
             ("CumulativeProduct", [forward]) => {
                 let [input] = *values.step.args.as_slice() else {
                     return None;
@@ -631,7 +488,9 @@ impl Template {
                     .map(|&id| emitter.primal(id))
                     .collect();
                 *args.get_mut(slot)? = values.bar;
-                graph::call(&mut emitter.module, egg_builtin(name)?, &args)
+                let op = egg_builtin(name)?;
+                literal_cell(&emitter.module, op, &args)
+                    .unwrap_or_else(|| graph::call(&mut emitter.module, op, &args))
             }
             ("RowReduce", [op, matrix]) => {
                 let Term::Lit(Literal::String(op)) = self.dag.get(*op) else {
@@ -792,26 +651,6 @@ impl Template {
                 let value = self.emit(*value, emitter, values)?;
                 math::symmetric(&mut emitter.module, value)
             }
-            ("Insert", [index]) => {
-                let index = self.int(*index)?;
-                if emitter.module.type_of(values.step.node).is_some_and(|ty| {
-                    tensor::nested_vector_type(ty).is_some()
-                        || tensor::vector_of_arrays(ty).is_some()
-                }) {
-                    let slot = usize::try_from(index - 1).ok()?;
-                    let zero = emitter.zero_like(*values.step.args.get(slot)?).ok()?;
-                    tensor::insert_nested(
-                        &mut emitter.module,
-                        values.bar,
-                        zero,
-                        slot,
-                        values.step.args.len(),
-                    )
-                } else {
-                    let primal = *values.step.args.get(usize::try_from(index - 1).ok()?)?;
-                    tensor::insert(emitter, values.bar, primal, index, values.step.args.len())?
-                }
-            }
             _ => return None,
         };
         values.terms.insert(term, node);
@@ -823,6 +662,166 @@ impl Template {
             Term::Lit(Literal::Int(value)) => Some(*value),
             _ => None,
         }
+    }
+}
+
+/// Whether a value is real. A rule-built term has no type yet, so read its operands.
+/// A complex or discrete operand keeps the identity, which the backend may fold
+/// differently.
+fn is_real(module: &Module, node: NodeId) -> bool {
+    real_term(module, node, 0)
+}
+
+fn real_term(module: &Module, node: NodeId, depth: usize) -> bool {
+    let (resolved, _) = graph::resolve_ref(module, node);
+    if let Some(ty) = module.type_of(resolved) {
+        return tensor::real_shape_of(ty).is_some();
+    }
+    let Node::Call(call) = module.node(resolved) else {
+        return matches!(module.node(resolved), Node::Lit(Scalar::Real(_)));
+    };
+    if depth > 16 || !call.named.is_empty() {
+        return false;
+    }
+    let (op, operands) = match (call.head.builtin(), call.args.as_ref()) {
+        (Some(BuiltinId::Broadcast), [head, operands @ ..]) => match module.const_ref(*head) {
+            Some(flatppl_core::ConstRef::Builtin(op)) => (op, operands),
+            _ => return false,
+        },
+        (Some(op), operands) => (op, operands),
+        _ => return false,
+    };
+    let operands = match op {
+        BuiltinId::Add
+        | BuiltinId::Sub
+        | BuiltinId::Mul
+        | BuiltinId::Divide
+        | BuiltinId::Neg
+        | BuiltinId::Exp
+        | BuiltinId::Log
+        | BuiltinId::Sqrt
+        | BuiltinId::Sum
+        | BuiltinId::Fill
+        | BuiltinId::Vector => operands,
+        BuiltinId::Ifelse => operands.get(1..).unwrap_or_default(),
+        _ => return false,
+    };
+    operands.iter().all(|&operand| {
+        (op == BuiltinId::Fill && matches!(module.node(operand), Node::Lit(Scalar::Int(_))))
+            || real_term(module, operand, depth + 1)
+    })
+}
+
+fn is_scalar_real(module: &Module, node: NodeId) -> bool {
+    let (resolved, _) = graph::resolve_ref(module, node);
+    matches!(module.node(resolved), Node::Lit(Scalar::Real(_)))
+        || tensor::real_shape(module, resolved) == Some(&[])
+}
+
+fn literal(module: &Module, node: NodeId) -> Option<f64> {
+    match module.node(node) {
+        Node::Lit(Scalar::Real(value)) => Some(*value),
+        _ => None,
+    }
+}
+
+/// Fold identities whose operands are literals, so the derivative carries no
+/// arithmetic with constant results. Derivatives are defined only at finite
+/// values, so a zero factor removes its term.
+fn fold(module: &mut Module, op: BuiltinId, mapped: bool, children: &[NodeId]) -> Option<NodeId> {
+    let call = |module: &mut Module, op, args: &[NodeId]| {
+        if mapped {
+            tensor::broadcast(module, op, args)
+        } else {
+            graph::call(module, op, args)
+        }
+    };
+    let number = |module: &Module, node| match module.node(node) {
+        Node::Lit(Scalar::Real(value)) => Some((*value, true)),
+        Node::Lit(Scalar::Int(value)) => Some((*value as f64, false)),
+        _ => None,
+    };
+    match (op, children) {
+        (BuiltinId::Mul, &[a, b]) => {
+            for (unit, value) in [(a, b), (b, a)] {
+                match literal(module, unit) {
+                    Some(1.0) if is_real(module, value) => return Some(value),
+                    Some(0.0) if is_scalar_real(module, value) => {
+                        return Some(real(module, 0.0));
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        (BuiltinId::Add, &[a, b]) => [(a, b), (b, a)]
+            .into_iter()
+            .find(|&(zero, value)| literal(module, zero) == Some(0.0) && is_real(module, value))
+            .map(|(_, value)| value),
+        (BuiltinId::Sub, &[a, b]) => {
+            if literal(module, b) == Some(0.0) && is_real(module, a) {
+                Some(a)
+            } else if literal(module, a) == Some(0.0) && is_real(module, b) {
+                Some(call(module, BuiltinId::Neg, &[b]))
+            } else {
+                None
+            }
+        }
+        (BuiltinId::Divide, &[a, b]) => {
+            (literal(module, b) == Some(1.0) && is_real(module, a)).then_some(a)
+        }
+        (BuiltinId::Neg, &[a]) => negated(module, a),
+        (BuiltinId::Iszero, &[a]) => {
+            let (value, _) = number(module, a)?;
+            Some(module.alloc(Node::Lit(Scalar::Bool(value == 0.0))))
+        }
+        (BuiltinId::Ifelse, &[condition, yes, no]) => {
+            let Node::Lit(Scalar::Bool(condition)) = *module.node(condition) else {
+                return None;
+            };
+            // A broadcast keeps the shape of both branches.
+            (!mapped || (literal(module, yes).is_some() && literal(module, no).is_some()))
+                .then_some(if condition { yes } else { no })
+        }
+        _ => None,
+    }
+}
+
+/// One cell of a vector literal at a literal index, such as a cell of a constant direction.
+fn literal_cell(module: &Module, op: BuiltinId, args: &[NodeId]) -> Option<NodeId> {
+    let (&[container, index], base) = (args, i64::from(op == BuiltinId::Get)) else {
+        return None;
+    };
+    if !matches!(op, BuiltinId::Get | BuiltinId::Get0) {
+        return None;
+    }
+    let Node::Lit(Scalar::Int(index)) = *module.node(index) else {
+        return None;
+    };
+    let (container, _) = graph::resolve_ref(module, container);
+    let vector = graph::expect_call(module, container, BuiltinId::Vector)?;
+    if !vector.named.is_empty() {
+        return None;
+    }
+    let cell = *vector.args.get(usize::try_from(index - base).ok()?)?;
+    matches!(module.node(cell), Node::Lit(_)).then_some(cell)
+}
+
+/// The operand of a negation, scalar or broadcast.
+fn negated(module: &Module, node: NodeId) -> Option<NodeId> {
+    let Node::Call(call) = module.node(node) else {
+        return None;
+    };
+    match (call.head.builtin()?, call.args.as_ref()) {
+        (BuiltinId::Neg, &[value]) if call.named.is_empty() => Some(value),
+        (BuiltinId::Broadcast, &[head, value])
+            if call.named.is_empty()
+                && module.const_ref(head)
+                    == Some(flatppl_core::ConstRef::Builtin(BuiltinId::Neg)) =>
+        {
+            Some(value)
+        }
+        _ => None,
     }
 }
 

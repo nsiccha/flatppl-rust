@@ -3,8 +3,8 @@ mod data;
 mod models;
 mod pairing;
 
-use super::Diagnostic;
 use super::axes::Usage;
+use super::{Diagnostic, histfactory::Channels};
 pub(super) use pairing::factor_semantics;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -74,6 +74,7 @@ enum Slot {
 
 struct Check<'a> {
     names: BTreeMap<&'a str, &'static str>,
+    channels: Channels<'a>,
     categories: BTreeMap<&'a str, Vec<&'a Value>>,
     models: BTreeMap<&'a str, &'a Value>,
     diagnostics: Vec<Diagnostic>,
@@ -446,8 +447,9 @@ impl<'a> Check<'a> {
     }
 }
 
-pub(super) fn validate(v: &Value) -> Vec<Diagnostic> {
+pub(super) fn validate(v: &Value) -> (Vec<Diagnostic>, Channels<'_>) {
     let mut c = Check {
+        channels: Channels::new(),
         names: BTreeMap::new(),
         categories: BTreeMap::new(),
         models: BTreeMap::new(),
@@ -457,7 +459,7 @@ pub(super) fn validate(v: &Value) -> Vec<Diagnostic> {
     };
     if !v.is_object() {
         c.error("", "HS3 document must be an object");
-        return c.diagnostics;
+        return (c.diagnostics, c.channels);
     }
     if v.pointer("/metadata/hs3_version").and_then(Value::as_str) != Some("0.3") {
         c.error("/metadata/hs3_version", "expected the string 0.3");
@@ -565,7 +567,7 @@ pub(super) fn validate(v: &Value) -> Vec<Diagnostic> {
     }
     c.exclusive_distributions();
     c.cycles();
-    c.diagnostics
+    (c.diagnostics, c.channels)
 }
 
 #[cfg(test)]

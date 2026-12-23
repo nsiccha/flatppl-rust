@@ -130,6 +130,9 @@ Catalogue(
         // multi-dimensional access (`get(v, 2, 3)`).
         Builtin(name: "get",  sig: Structural(params: [Any, Any, Variadic(Any)])),
         Builtin(name: "get0", sig: Structural(params: [Any, Any, Variadic(Any)])),
+        // `scatter | values, size, selectors...` — one selector per result axis.
+        Builtin(name: "scatter",  sig: Structural(params: [Any, Any, Any, Variadic(Any)])),
+        Builtin(name: "scatter0", sig: Structural(params: [Any, Any, Any, Variadic(Any)])),
 
         // §07 "Array and table operations": `cat | x, y, ...`, `rowstack | vs`,
         // `tile | A, size`, `splitblocks | A, blocksize`, `partition | xs, spec`,
@@ -308,9 +311,7 @@ Catalogue(
         ]))),
         // diagmat(x): vector → diagonal matrix, element kind from the vector.
         Builtin(name: "diagmat",        sig: Function(params: [Vector(Complex)], names: ["x"], result: MatrixElem(rows: Axis(0, 0), cols: Axis(0, 0), elem: OfArg(0)))),
-        // diag(A, k=0): extract a diagonal as a vector, element kind from A.
-        // §07 "Linear algebra": "when called as `diag(A)`, `k` defaults to `0`".
-        Builtin(name: "diag",           sig: Function(params: [Matrix, Optional(Scalar(Integer))], names: ["A", "k"], result: Vector(len: DiagonalLength(matrix: 0, offset: 1), elem: OfArg(0)))),
+        Builtin(name: "diag",           sig: Function(params: [Matrix, Scalar(Integer)], names: ["A", "k"], result: Vector(len: DiagonalLength(matrix: 0, offset: 1), elem: OfArg(0)))),
         // cross(a, b): 3-vector cross product, element kind from a.
         Builtin(name: "cross",          sig: Function(params: [Vector(Complex), Vector(Complex)], names: ["a", "b"], result: Vector(len: Dyn, elem: OfArg(0)))),
         // linspace / extlinspace: real vector of grid points. §07: `n` points, and

@@ -1,6 +1,8 @@
 //! HS3 0.3 HistFactory predictions and their explicit constraint requirements.
+mod batch;
 use super::{array, axes::bin_count};
 use crate::{Error, Result};
+pub(super) use batch::{Columns, bind_rates};
 use flatppl_convert::Builder;
 use flatppl_core::id::NodeId;
 use serde::Deserialize;
@@ -14,9 +16,7 @@ pub(super) struct References {
     pub(super) custom_functions: BTreeSet<String>,
 }
 
-pub(super) fn references(object: &Value) -> Result<References> {
-    Ok(Channel::parse(object)?.references)
-}
+pub(super) type Channels<'a> = BTreeMap<&'a str, Channel<'a>>;
 
 #[derive(Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -147,14 +147,14 @@ struct Sample<'a> {
     modifiers: Vec<Modifier<'a>>,
 }
 
-struct Channel<'a> {
+pub(super) struct Channel<'a> {
     bins: usize,
     samples: Vec<Sample<'a>>,
-    references: References,
+    pub(super) references: References,
 }
 
 impl<'a> Channel<'a> {
-    fn parse(object: &'a Value) -> Result<Self> {
+    pub(super) fn parse(object: &'a Value) -> Result<Self> {
         let bins = bin_count(object)?;
         if array(object, "axes")?
             .iter()
@@ -179,10 +179,8 @@ impl<'a> Channel<'a> {
             {
                 return Err(invalid("negative sample uncertainty"));
             }
-            let mut modifier_names = BTreeSet::new();
             let mut modifiers = Vec::new();
             for modifier in array(sample, "modifiers")? {
-                unique_name(modifier, &mut modifier_names)?;
                 let kind: &str = field(modifier, "type")?;
                 let interpolation = modifier.get("interpolation");
                 if interpolation.is_some() && !matches!(kind, "histosys" | "normsys") {
@@ -301,13 +299,25 @@ fn broadcast(b: &mut Builder<'_>, op: &str, left: NodeId, right: NodeId) -> Node
     b.call("broadcast", &[head, left, right])
 }
 
-pub(super) fn yields(b: &mut Builder<'_>, object: &Value) -> Result<NodeId> {
-    let channel = Channel::parse(object)?;
+// ROOT sets PiecewiseInterpolation::positiveDefinite on the shape before
+// multiplying by scale factors. A signal strength can itself be negative.
+fn nonnegative_shape(b: &mut Builder, value: NodeId) -> NodeId {
+    let zero = b.lit_real(0.0);
+    broadcast(b, "max", value, zero)
+}
+
+pub(super) fn yields(
+    b: &mut Builder<'_>,
+    channel: &Channel<'_>,
+    cols: &mut Columns,
+    clip_shapes: bool,
+) -> Result<NodeId> {
     let mut total = None;
-    for sample in channel.samples {
-        let mut value = vector(b, sample.nominal.into_iter());
+    for (i, sample) in channel.samples.iter().enumerate() {
+        let mut value = cols.reals(b, &format!("nominal_{i}"), &sample.nominal);
+        let mut shifted = false;
         let mut factors = Vec::new();
-        for modifier in sample.modifiers {
+        for (j, modifier) in sample.modifiers.iter().enumerate() {
             let factor = match modifier {
                 Modifier::Factor(name) => b.self_ref(name),
                 Modifier::BinFactors(names) => {
@@ -316,7 +326,7 @@ pub(super) fn yields(b: &mut Builder<'_>, object: &Value) -> Result<NodeId> {
                 }
                 Modifier::NormSystematic(name, interp, anchors) => {
                     let alpha = b.self_ref(name);
-                    let response = interp.scalar(b, alpha, anchors);
+                    let response = interp.scalar(b, alpha, *anchors);
                     if interp.combination == Combination::Add {
                         let one = b.lit_real(1.0);
                         b.call("add", &[one, response])
@@ -326,15 +336,19 @@ pub(super) fn yields(b: &mut Builder<'_>, object: &Value) -> Result<NodeId> {
                 }
                 Modifier::ShapeSystematic(name, interp, anchors) => {
                     let alpha = b.self_ref(name);
-                    let response = interp.bins(b, alpha, &anchors);
+                    let response = interp.bins(b, alpha, anchors, cols, &format!("shape_{i}_{j}"));
                     if interp.combination == Combination::Add {
                         value = broadcast(b, "add", value, response);
+                        shifted = true;
                         continue;
                     }
                     response
                 }
             };
             factors.push(factor);
+        }
+        if shifted && clip_shapes {
+            value = nonnegative_shape(b, value);
         }
         for factor in factors {
             value = broadcast(b, "mul", value, factor);
@@ -360,14 +374,29 @@ impl Interpolation {
         self.inside == Curve::Poly6 && self.outside == Curve::Exp && anchors.contains(&0.0)
     }
 
-    fn bins(self, b: &mut Builder<'_>, alpha: NodeId, anchors: &[[f64; 2]]) -> NodeId {
+    fn bins(
+        self,
+        b: &mut Builder<'_>,
+        alpha: NodeId,
+        anchors: &[[f64; 2]],
+        cols: &mut Columns,
+        key: &str,
+    ) -> NodeId {
         if let Some(member) = self.standard_member()
             && !anchors.iter().any(|&a| self.zero_exp_tail(a))
         {
             let head = b.module_call("hepphys", member);
-            let low = vector(b, anchors.iter().map(|a| a[0]));
+            let low = cols.reals(
+                b,
+                &format!("{key}_lo"),
+                &anchors.iter().map(|a| a[0]).collect::<Vec<_>>(),
+            );
             let center = b.lit_real(self.center());
-            let high = vector(b, anchors.iter().map(|a| a[1]));
+            let high = cols.reals(
+                b,
+                &format!("{key}_hi"),
+                &anchors.iter().map(|a| a[1]).collect::<Vec<_>>(),
+            );
             return b.call("broadcast", &[head, low, center, high, alpha]);
         }
         let nodes: Vec<_> = anchors.iter().map(|&a| self.scalar(b, alpha, a)).collect();
@@ -522,7 +551,7 @@ mod tests {
                 {"data":{"contents":[3,4]},"modifiers":[
                 {"type":"staterror","parameters":["g1","g2"],"constraints":["constraint",null]},
                 {"type":"custom","name":"correction"}]}]});
-        let refs = references(&channel).unwrap();
+        let refs = Channel::parse(&channel).unwrap().references;
         assert_eq!(
             refs.parameters,
             BTreeMap::from([
@@ -533,7 +562,7 @@ mod tests {
         assert_eq!(refs.custom_functions, BTreeSet::from(["correction".into()]));
         channel["samples"][1]["modifiers"][0]["constraints"][1] = json!("unshared");
         assert!(matches!(
-            references(&channel),
+            Channel::parse(&channel),
             Err(Error::IncompatibleConstraint { .. })
         ));
     }
@@ -544,9 +573,9 @@ mod tests {
         "samples":[{"data":{"contents":[5]}, "modifiers":[
             {"type":"histosys", "parameters":["a"], "data":{"lo":{"contents":[3]},"hi":{"contents":[8]}}}
         ]}]});
-        assert!(references(&channel).is_err());
+        assert!(Channel::parse(&channel).is_err());
         channel["default_interpolation"] = json!({"type":"add","in":"poly6","out":"poly1"});
-        assert!(references(&channel).is_ok());
+        assert!(Channel::parse(&channel).is_ok());
         for interpolation in [
             json!({"type":"add","in":"exp","out":null}),
             json!({"type":"mult","in":"poly6","out":null}),
@@ -554,7 +583,7 @@ mod tests {
             json!({"type":"mult","in":"poly1","out":"poly6"}),
         ] {
             channel["samples"][0]["modifiers"][0]["interpolation"] = interpolation;
-            assert!(references(&channel).is_err());
+            assert!(Channel::parse(&channel).is_err());
         }
     }
 }

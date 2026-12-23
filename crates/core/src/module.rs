@@ -84,6 +84,9 @@ pub struct Module {
     /// Optimizer-generated likelihood choices whose compact arms rely on
     /// their runtime predicates. Kept out of serialized IR.
     guarded_likelihoods: HashSet<NodeId>,
+    /// Continuous changes of variables. The right operand of each marked
+    /// subtraction is a forward log-volume. Never serialized.
+    volume_subtractions: HashSet<NodeId>,
     /// Optional analysis provenance from a lowered sampling expression to its source measure.
     /// Kept out of serialized IR and ordinary compilation.
     sample_origins: Option<Box<SampleOrigins>>,
@@ -95,6 +98,11 @@ pub struct Module {
     /// `densityof(likelihoodof(K, obs), theta)` as `pdf(K(theta), obs)`. A stack,
     /// because reifications nest. Not projected into any output format.
     conditioned_inputs: Vec<Symbol>,
+    /// Node count when a reader finished the module; `None` for a module built
+    /// in code. Nodes are immutable, so a node below this count still holds the
+    /// arguments the user wrote. A pass that folds an argument builds a new node.
+    /// Not projected into any output format.
+    source_nodes: Option<usize>,
 }
 
 /// Source measures, concrete instantiations and the primitives that sample them.
@@ -269,6 +277,18 @@ impl Module {
         self.guarded_likelihoods.contains(&id)
     }
 
+    pub fn mark_volume_subtraction(&mut self, id: NodeId) {
+        self.volume_subtractions.insert(id);
+    }
+
+    pub fn is_volume_subtraction(&self, id: NodeId) -> bool {
+        self.volume_subtractions.contains(&id)
+    }
+
+    pub fn has_volume_subtractions(&self) -> bool {
+        !self.volume_subtractions.is_empty()
+    }
+
     /// Seed source identities so a rewritten copy of a measure retains its origin.
     pub fn trace_sample_origins(&mut self, sources: impl Iterator<Item = NodeId>) {
         self.sample_origins
@@ -361,6 +381,19 @@ impl Module {
     /// sizing dense per-node side structures (e.g. a visited bitmap).
     pub fn node_count(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// Mark every node allocated so far as read from source. Readers call this
+    /// once, after the last node of the source is allocated.
+    pub fn seal_source(&mut self) {
+        self.source_nodes = Some(self.nodes.len());
+    }
+
+    /// Whether `id` holds its arguments as the user wrote them: a reader
+    /// allocated it, or the module was built in code. A rule on written source,
+    /// such as a non-positive written size, reads only such a node.
+    pub fn is_source_node(&self, id: NodeId) -> bool {
+        self.source_nodes.is_none_or(|n| id.index() < n)
     }
 
     /// Number of top-level bindings.
@@ -787,9 +820,17 @@ impl Module {
     /// Reification boundaries can hold references outside the expression children.
     /// Include these sources and imported module aliases when pruning bindings.
     pub fn collect_referenced_names(&self, root: NodeId, out: &mut HashSet<Symbol>) {
+        self.collect_unvisited_names(root, out, &mut HashSet::new());
+    }
+
+    pub(crate) fn collect_unvisited_names(
+        &self,
+        root: NodeId,
+        out: &mut HashSet<Symbol>,
+        visited: &mut HashSet<NodeId>,
+    ) {
         use crate::node::Inputs;
         let mut pending = vec![root];
-        let mut visited = HashSet::new();
         while let Some(id) = pending.pop() {
             if !visited.insert(id) {
                 continue;

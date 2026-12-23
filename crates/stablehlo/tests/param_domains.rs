@@ -248,6 +248,32 @@ fn a_runtime_covariance_reuses_its_cholesky_factor() {
 }
 
 #[test]
+fn wishart_checks_degrees_of_freedom_and_scale_across_lanes() {
+    for ctor in ["Wishart", "InverseWishart"] {
+        let sample = |law: &str| {
+            emit_mode(
+                &format!("s=external(integers)\ninputs=s\noutputs=rand({law},rnginit(s))"),
+                true,
+            )
+        };
+        let ir = sample(&format!("{ctor}(2.0,rowstack([[1.,0.],[0.,1.]]))")).unwrap();
+        // The f32 RNG also emits unsigned vector constants with value 9.
+        assert!(!ir.contains("dense<9> : tensor<i32>"));
+        let bad = sample(&format!("{ctor}(1.5,eye(2))")).unwrap_err();
+        assert!(bad.contains("nu >= 2"), "{bad}");
+        for scale in ["rowstack([[1.,2.],[2.,1.]])", "rowstack([[1.,5.],[0.,1.]])"] {
+            let bad = sample(&format!("{ctor}(3.0,{scale})")).unwrap_err();
+            assert!(bad.contains("positive definite"), "{bad}");
+        }
+        for nu in ["[3.0,1.5]", "[1.5,3.0]"] {
+            let ir = sample(&format!("{ctor}.({nu},[eye(2),eye(2)])")).unwrap();
+            assert!(ir.contains("dense<9> : tensor<i32>"));
+            assert!(ir.contains("compare GE") && ir.contains("tensor<2xi1>"));
+        }
+    }
+}
+
+#[test]
 fn a_sampler_checks_its_parameters() {
     let source = "sigma = external(reals)\nvalue, state = rand(Normal(0.0, sigma), rnginit(23))\n\
         inputs = sigma\noutputs = (value, state)\n";

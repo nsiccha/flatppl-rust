@@ -89,6 +89,24 @@ fn another_outputs_point_does_not_condition_the_query() {
 }
 
 #[test]
+fn a_free_draw_after_a_shared_expression_still_names_its_output() {
+    use flatppl_core::{BuiltinId, Node, Scalar, graph};
+
+    let mut m = parse_infer(SHARED_PARAMETER);
+    let lp = m.symbol("lp").unwrap();
+    let binding = m.binding_by_name(lp).unwrap();
+    let query = m.binding(binding).rhs;
+    let mut shared = m.alloc(Node::Lit(Scalar::Real(0.0)));
+    for _ in 0..32 {
+        shared = graph::call(&mut m, BuiltinId::Add, &[shared, shared]);
+    }
+    let output = graph::call(&mut m, BuiltinId::Add, &[shared, query]);
+    m.set_binding_rhs(binding, output);
+    let err = determinize_with_roots(&m, &ModuleBundle::new(), Some(&[lp])).unwrap_err();
+    assert!(err.reason.contains("density query in `lp` reads draw `z`"));
+}
+
+#[test]
 fn an_inline_draw_parameter_refuses() {
     let reason = refusal(
         "lp = logdensityof(Normal(mu = draw(Normal(mu = 0.0, sigma = 1.0)), sigma = 1.0), 0.5)",

@@ -13,6 +13,24 @@ fn lower(source: &str) -> Module {
 }
 
 #[test]
+fn runtime_row_count_survives_derivative_round_trips() {
+    let module = lower(
+        r#"
+n = external(posintegers)
+x = external(cartpow(reals, [n, 2]))
+beta = elementof(cartpow(reals, 2))
+mu = elementof(reals)
+inputs = (n, x, beta, mu)
+outputs = sum(exp.(x * beta .+ mu))
+"#,
+    );
+    for derivative in [gradient, jvp, vjp] {
+        let product = derivative(&module, &["mu", "beta"]).unwrap();
+        lower(&flatppl_syntax::print(&product));
+    }
+}
+
+#[test]
 fn computed_empty_axes_keep_portable_annotations() {
     let source = r#"
 no_indices = filter(i -> false, [1, 2])

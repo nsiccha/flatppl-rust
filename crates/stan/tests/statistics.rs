@@ -9,6 +9,10 @@ fn emit(source: &str, enabled: bool) -> StanProgram {
             .all(|d| d.severity != flatppl_infer::Severity::Error),
         "{diagnostics:?}"
     );
+    emit_inferred(&m, enabled)
+}
+
+fn emit_inferred(m: &flatppl_core::Module, enabled: bool) -> StanProgram {
     let options = EmitOptions {
         target: Some("lik".into()),
         reduce: Reduce {
@@ -16,7 +20,7 @@ fn emit(source: &str, enabled: bool) -> StanProgram {
         },
         ..Default::default()
     };
-    flatppl_stan::emit(&m, &options).unwrap()
+    flatppl_stan::emit(m, &options).unwrap()
 }
 
 const MODEL: &str = r#"flatppl_compat = "0.1"
@@ -87,15 +91,55 @@ fn summary_names_preserve_data_names_used_by_later_observations() {
 }
 
 #[test]
-fn skips_scoring_inputs_and_unsupported_laws() {
+fn scoring_inputs_cannot_bind_fixed_samples() {
     let promoted = MODEL.replace(
         "mu = mu, sigma = sigma), record",
         "mu = mu, sigma = sigma, obs = samples), record",
     );
-    let other_law = MODEL.replace("Normal(sigma = sigma, mu = mu)", "Cauchy(mu, sigma)");
-    for source in [promoted, other_law] {
-        assert_eq!(emit(&source, true).code, emit(&source, false).code);
+    let mut m = flatppl_syntax::parse(&promoted).unwrap();
+    let diagnostics = flatppl_infer::infer(&mut m);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(
+        diagnostics[0]
+            .message
+            .contains("boundary input `samples` has fixed phase")
+    );
+}
+
+#[test]
+fn scoring_inputs_are_not_reduced_to_data_summaries() {
+    let source = MODEL
+        .replace(
+            "samples = [999999.75, 1000000.0, 1000000.25]",
+            "samples = elementof(cartpow(reals,3))",
+        )
+        .replace(
+            "mu = mu, sigma = sigma), record",
+            "mu = mu, sigma = sigma, obs = samples), record",
+        );
+    let mut m = flatppl_syntax::parse(&source).unwrap();
+    let diagnostics = flatppl_infer::infer(&mut m);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for sufficient in [false, true] {
+        let options = EmitOptions {
+            target: Some("lik".into()),
+            reduce: Reduce { sufficient },
+            ..Default::default()
+        };
+        let error = flatppl_stan::emit(&m, &options).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("reads `samples`, a parameter of the target"),
+            "{error}"
+        );
     }
+}
+
+#[test]
+fn unsupported_laws_retain_the_original_score() {
+    let other_law = MODEL.replace("Normal(sigma = sigma, mu = mu)", "Cauchy(mu, sigma)");
+    assert_eq!(emit(&other_law, true).code, emit(&other_law, false).code);
 }
 
 /// A `logdensityof` target scores its free inputs as a likelihood does: the

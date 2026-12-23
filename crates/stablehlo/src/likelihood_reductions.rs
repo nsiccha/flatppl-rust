@@ -4,6 +4,12 @@
 use super::*;
 use flatppl_core::Call;
 
+struct BinomialTotals {
+    coefficients: Value,
+    failures: Value,
+    support: Option<Value>,
+}
+
 #[derive(Default)]
 struct Sum {
     value: f64,
@@ -166,6 +172,83 @@ impl Emitter<'_> {
         Ok(None)
     }
 
+    fn exact_count_limit(&self) -> u64 {
+        match self.dtype {
+            Dtype::F32 => 1_u64 << 24,
+            Dtype::F64 => 1_u64 << 53,
+        }
+    }
+
+    /// Sum over observations only. Trial counts may change both between
+    /// observations and between calls in an enclosing broadcast.
+    fn binomial_totals(
+        &mut self,
+        trials: &Value,
+        data: &constants::Constant,
+        count: usize,
+    ) -> Option<BinomialTotals> {
+        let batch = self.batch_rank(trials);
+        let dims = shape(&trials.ty);
+        let width = match &dims[batch..] {
+            [] | [Some(1)] => 1,
+            [Some(n)] if *n == count as u64 => count,
+            _ => return None,
+        };
+        let ty = batching::tensor(dims[..batch].to_vec());
+        let rows = constants::element_count(&ty)?;
+        let pairs = data.len().max(width);
+        if rows > 1 && rows.checked_mul(pairs)? > constants::MAX_FOLDED_ELEMENTS {
+            return None;
+        }
+        let repeats = (count / pairs) as f64;
+        let mut coefficients = Vec::with_capacity(rows);
+        let mut failures = Vec::with_capacity(rows);
+        let mut supported = Vec::with_capacity(rows);
+        // Compare integer counts before converting them to the target precision.
+        let integer = |v: &Scalar| match v {
+            Scalar::Int(x) => Some(*x),
+            Scalar::Real(x) if x.fract() == 0.0 && *x <= self.exact_count_limit() as f64 => {
+                Some(*x as i64)
+            }
+            _ => None,
+        };
+        for row in 0..rows {
+            let mut coefficient = Sum::default();
+            let mut failed = Sum::default();
+            let mut valid = true;
+            for i in 0..pairs {
+                let n = integer(&self.fixed_scalar_at(trials, row * width + i % width)?)?;
+                let k = integer(&data.get(i % data.len())?)?;
+                if n < 0 || n as u64 > self.exact_count_limit() {
+                    return None;
+                }
+                if k > n {
+                    valid = false;
+                    break;
+                }
+                coefficient.add(constants::log_choose(n, k));
+                failed.add((n - k) as f64);
+            }
+            coefficients.push(Scalar::Real(coefficient.total() * repeats));
+            failures.push(Scalar::Real(failed.total() * repeats));
+            supported.push(Scalar::Bool(valid));
+        }
+        let axes = Axes {
+            batch,
+            layers: vec![],
+        };
+        let support = if supported.contains(&Scalar::Bool(false)) {
+            Some(self.folded_constant(supported, ty.clone(), axes.clone())?)
+        } else {
+            None
+        };
+        Some(BinomialTotals {
+            coefficients: self.folded_constant(coefficients, ty.clone(), axes.clone())?,
+            failures: self.folded_constant(failures, ty, axes)?,
+            support,
+        })
+    }
+
     fn summary_scalar(&mut self, x: f64) -> Option<Value> {
         let rounded = match self.dtype {
             Dtype::F32 => (x as f32) as f64,
@@ -176,6 +259,7 @@ impl Emitter<'_> {
 
     pub(crate) fn reduce_fixed_likelihood(
         &mut self,
+        sum: NodeId,
         arg: NodeId,
     ) -> Result<Option<Value>, EmitError> {
         let Some(call) = self.density_call(arg, "broadcast") else {
@@ -191,6 +275,18 @@ impl Emitter<'_> {
         let Some((ctor, fields, observed)) = self.per_cell_density(call.args.as_ref()) else {
             return Ok(None);
         };
+        if let [(name, rows)] = fields.as_slice()
+            && name == "p"
+            && matches!(ctor.as_str(), "Categorical" | "Categorical0")
+        {
+            return self.selected_categorical(
+                sum,
+                arg,
+                *rows,
+                observed,
+                i64::from(ctor == "Categorical"),
+            );
+        }
         if ctor == "Bernoulli"
             && let [(name, probability)] = fields.as_slice()
             && name == "p"
@@ -247,11 +343,7 @@ impl Emitter<'_> {
             return Ok(None);
         };
         let count = *count as usize;
-        let exact_limit = match self.dtype {
-            Dtype::F32 => 1_u64 << 24,
-            Dtype::F64 => 1_u64 << 53,
-        };
-        if count as u64 > exact_limit || (data.len() != 1 && data.len() != count) {
+        if count as u64 > self.exact_count_limit() || (data.len() != 1 && data.len() != count) {
             return Ok(None);
         }
         let real = |x: Scalar| match x {
@@ -291,7 +383,11 @@ impl Emitter<'_> {
             }
         }
         let mut params = Vec::with_capacity(fields.len());
-        for &field in &fields {
+        for (&field, &name) in fields.iter().zip(names) {
+            if base == "Binomial" && name == "n" {
+                params.push(self.lower_node(field)?);
+                continue;
+            }
             let Some(value) = self.density_scalar(field)? else {
                 return Ok(None);
             };
@@ -447,37 +543,7 @@ impl Emitter<'_> {
                 }
             }
             "Binomial" | "%density_binomial_logit" => {
-                let Some(trials) = self
-                    .constants
-                    .get(&params[0].ssa)
-                    .and_then(|v| v.get(0))
-                    .and_then(real)
-                else {
-                    return Ok(None);
-                };
-                let exact_limit = match self.dtype {
-                    Dtype::F32 => (1_u64 << 24) as f64,
-                    Dtype::F64 => (1_u64 << 53) as f64,
-                };
-                if trials < 0.0 || trials > exact_limit || trials.fract() != 0.0 {
-                    return Ok(None);
-                }
-                let mut coefficients = Sum::default();
-                for x in values() {
-                    let x = real(x).unwrap();
-                    if x > trials {
-                        return Ok(None);
-                    }
-                    coefficients.add(
-                        libm::lgamma(trials + 1.0)
-                            - libm::lgamma(x + 1.0)
-                            - libm::lgamma(trials - x + 1.0),
-                    );
-                }
-                let (Some(coefficients), Some(failures)) = (
-                    self.summary_scalar(coefficients.total() * repetitions),
-                    self.summary_scalar(count as f64 * trials - sum),
-                ) else {
+                let Some(stats) = self.binomial_totals(&params[0], &data, count) else {
                     return Ok(None);
                 };
                 let logit = if ctor == flatppl_core::LinkDensity::BinomialLogit.tag() {
@@ -485,26 +551,30 @@ impl Emitter<'_> {
                 } else {
                     self.invlogit_operand(&params[1])
                 };
-                if let Some(logit) = logit {
-                    let term =
-                        crate::registry::binomial_logit_score(self, &logit, &total, &failures);
-                    self.add(&coefficients, &term)
+                let score = if let Some(logit) = logit {
+                    let term = crate::registry::binomial_logit_score(
+                        self,
+                        &logit,
+                        &total,
+                        &stats.failures,
+                    );
+                    self.add(&stats.coefficients, &term)
                 } else {
-                    let successes = if sum == 0.0 {
-                        self.scalar(0.0)
-                    } else {
-                        let log_prob = self.log(&params[1]);
-                        self.mul(&total, &log_prob)
-                    };
-                    let failures = if count as f64 * trials == sum {
-                        self.scalar(0.0)
-                    } else {
-                        let neg_prob = self.neg(&params[1]);
-                        let log_complement = self.log1p(&neg_prob);
-                        self.mul(&failures, &log_complement)
-                    };
-                    let score = self.add(&coefficients, &successes);
-                    self.add(&score, &failures)
+                    crate::registry::binomial_probability_score(
+                        self,
+                        &params[1],
+                        &total,
+                        &stats.failures,
+                        &stats.coefficients,
+                        stats.support.as_ref(),
+                    )
+                };
+                if let Some(valid) = stats.support {
+                    let inf = self.inf_like(&score);
+                    let outside = self.neg(&inf);
+                    self.select(&valid, &score, &outside)
+                } else {
+                    score
                 }
             }
             _ => unreachable!(),

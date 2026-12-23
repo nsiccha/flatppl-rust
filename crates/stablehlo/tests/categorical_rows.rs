@@ -93,3 +93,56 @@ fn live_rows_and_other_check_profiles_keep_the_original_validation() {
         assert_eq!(lower(&references, &opts), original);
     }
 }
+
+#[test]
+fn categorical_selected_product_keeps_its_checked_fallback() {
+    let source = "a=external(cartpow(stdsimplex(3),24))
+b=external(cartpow(stdsimplex(32),3))
+mix(t,P)=transpose(P)*t
+docs=[3,3,7,2]
+words=[2,2,4,0]
+inputs=(a,b)
+rows=get(mix.(a,fill(rowstack(b),24)),docs)
+outputs=(sum(builtin_logdensityof.(Categorical0,broadcast(record,p=rows),words)), sum(rowstack(b)))
+";
+    for dtype in [Dtype::F32, Dtype::F64] {
+        let options = EmitOptions {
+            dtype,
+            ..Default::default()
+        };
+        let ir = lower(source, &options);
+        assert!(ir.contains("\"stablehlo.case\""), "{ir}");
+        assert!(ir.contains("batching_dims = [0] x [0], contracting_dims = [1] x [1], precision = [HIGHEST, HIGHEST]"));
+        assert!(ir.contains("flatppl.runtime_status = 2"), "{ir}");
+        for outputs in ["(prob, score)", "(score, prob)"] {
+            let shared = source.replace("rows=get(mix.(a,fill(rowstack(b),24)),docs)", "prob=mix.(a,fill(rowstack(b),24))\nrows=get(prob,docs)")
+                .replace("outputs=(sum(builtin_logdensityof.(Categorical0,broadcast(record,p=rows),words)), sum(rowstack(b)))",
+                         &format!("score=sum(builtin_logdensityof.(Categorical0,broadcast(record,p=rows),words))\noutputs={outputs}"));
+            let written_twice = shared.replace(
+                &format!("outputs={outputs}"),
+                &format!(
+                    "outputs={}",
+                    outputs.replace("prob", "mix.(a,fill(rowstack(b),24))")
+                ),
+            );
+            for query in [shared, written_twice] {
+                let ir = lower(&query, &options);
+                assert_eq!(ir.matches("stablehlo.dot_general").count(), 1, "{ir}");
+                assert!(!ir.contains("\"stablehlo.case\""));
+            }
+        }
+        let disabled = lower(
+            source,
+            &EmitOptions {
+                sufficient_statistics: false,
+                ..options
+            },
+        );
+        assert!(!disabled.contains("\"stablehlo.case\""));
+        let live = lower(
+            &source.replace("inputs=(a,b)", "inputs=(a,b,docs)"),
+            &options,
+        );
+        assert!(!live.contains("\"stablehlo.case\""));
+    }
+}

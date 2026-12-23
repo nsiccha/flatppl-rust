@@ -367,6 +367,36 @@ impl NativeContext {
             .map_err(error)
     }
 
+    fn inspection_projection(
+        &mut self,
+        module: &NativeModule,
+        output: &str,
+        domain: &str,
+        fields: Vec<(String, String)>,
+    ) -> PyResult<NativeModule> {
+        self.inner
+            .inspection_projection(&module.inner, output, domain, &fields)
+            .map(|inner| NativeModule { inner })
+            .map_err(error)
+    }
+
+    fn prepare_inspection(
+        &mut self,
+        module: &NativeModule,
+    ) -> PyResult<(NativeModule, Vec<(String, String)>)> {
+        let (inner, terms) = self
+            .inner
+            .prepare_inspection(&module.inner)
+            .map_err(error)?;
+        Ok((
+            NativeModule { inner },
+            terms
+                .into_iter()
+                .map(|t| (t.part.to_string(), t.binding))
+                .collect(),
+        ))
+    }
+
     fn prepare_incremental_score(
         &mut self,
         module: &NativeModule,

@@ -160,6 +160,29 @@ vector = truncate(iid(Exponential(rate = 1.0), 2), cartpow(interval(-1.0, 3.0), 
 "#;
 
 #[test]
+fn iid_repeats_the_cell_support_over_every_size_axis() {
+    let mut m = infer(
+        r#"
+x ~ iid(Exponential(1.0), [2,3])
+y ~ Normal(0.0, x[1,1])
+P = lawof((x = x))
+L = likelihoodof(kernelof(y, x = x), 0.1)
+posterior = bayesupdate(L, P)
+d = iid(Dirichlet([1.0,1.0,1.0]), [2,3])
+"#,
+    );
+    let matrix = "cartpow(cartpow(nonnegreals, 3), 2)";
+    assert_eq!(support(&mut m, "x"), matrix);
+    for name in ["P", "posterior"] {
+        assert_eq!(support(&mut m, name), format!("cartprod(x = {matrix})"));
+    }
+    assert_eq!(
+        support(&mut m, "d"),
+        "cartpow(cartpow(stdsimplex(3), 3), 2)"
+    );
+}
+
+#[test]
 fn truncate_intersects_interval_supports() {
     let mut module = infer(TRUNCATIONS);
     assert_eq!(support(&mut module, "below"), "interval(0, 2)");
@@ -219,5 +242,119 @@ fn a_posterior_keeps_its_matrix_prior_support() {
              normal = cartpow(cartpow(reals, 1), 2))",
             "{name}"
         );
+    }
+}
+
+/// §04: a broadcast over a bare constructor applies it to each cell, so its
+/// support is the one the same constructor has inside a lambda.
+#[test]
+fn a_broadcast_constructor_has_the_support_of_its_lambda() {
+    for (bare, lambda, expected) in [
+        ("Exponential.(v)", "Exponential(r)", "nonnegreals"),
+        ("Gamma.(v, 2.0)", "Gamma(r, 2.0)", "nonnegreals"),
+        ("Weibull.(v, 2.0)", "Weibull(r, 2.0)", "nonnegreals"),
+        ("LogNormal.(v, 2.0)", "LogNormal(r, 2.0)", "posreals"),
+        ("Beta.(v, 2.0)", "Beta(r, 2.0)", "unitinterval"),
+        ("Poisson.(v)", "Poisson(r)", "nonnegintegers"),
+        ("Normal.(0.0, v)", "Normal(0.0, r)", "reals"),
+        ("broadcast(Exponential, v)", "Exponential(r)", "nonnegreals"),
+        (
+            "broadcast(Exponential, rate = v)",
+            "Exponential(r)",
+            "nonnegreals",
+        ),
+        ("broadcast(Alias, v)", "Exponential(r)", "nonnegreals"),
+    ] {
+        let mut module = infer(&format!(
+            "v = [1.0, 2.0]\n\
+             Alias = Exponential\n\
+             bare ~ {bare}\n\
+             lambda ~ broadcast(r -> {lambda}, v)\n"
+        ));
+        let expected = format!("cartpow({expected}, 2)");
+        assert_eq!(support(&mut module, "bare"), expected, "{bare}");
+        assert_eq!(support(&mut module, "lambda"), expected, "{lambda}");
+    }
+}
+
+#[test]
+fn a_broadcast_vector_law_repeats_its_cell_support() {
+    let mut module = infer("w ~ Dirichlet.([[1.0, 1.0, 1.0], [2.0, 2.0, 2.0]])\n");
+    assert_eq!(support(&mut module, "w"), "cartpow(stdsimplex(3), 2)");
+}
+
+#[test]
+fn a_broadcast_module_law_repeats_its_cell_support() {
+    let mut module = infer(
+        "hepphys = standard_module(\"particle-physics\", \"0.1\")\n\
+         y = broadcast(hepphys.ContinuedPoisson, [2.0, 3.0])\n",
+    );
+    assert_eq!(support(&mut module, "y"), "cartpow(nonnegreals, 2)");
+}
+
+/// The posterior's support picks a sampler's coordinates, so a scale drawn from a
+/// broadcast constructor must stay nonnegative there.
+#[test]
+fn a_posterior_keeps_its_broadcast_prior_support() {
+    for prior in [
+        "Exponential.([1.0, 2.0])",
+        "broadcast(r -> Exponential(r), [1.0, 2.0])",
+    ] {
+        let mut module = infer(&format!(
+            "s ~ {prior}\n\
+             y ~ Normal.(0.0, s)\n\
+             prior = lawof(record(s = s))\n\
+             L = likelihoodof(kernelof(record(y = y), s = s), record(y = [0.1, -0.5]))\n\
+             posterior = bayesupdate(L, prior)\n"
+        ));
+        for name in ["prior", "posterior"] {
+            assert_eq!(
+                support(&mut module, name),
+                "cartprod(s = cartpow(nonnegreals, 2))",
+                "{name} over {prior}"
+            );
+        }
+    }
+}
+
+#[test]
+fn truncate_reads_fixed_endpoints_through_their_containers() {
+    for (data, set) in [
+        (
+            "limits = record(lo = 1.0, hi = 2.5)",
+            "interval(limits.lo, limits.hi)",
+        ),
+        (
+            "limits = record(lo = 1.0, hi = 2.5)\nleft = limits.lo\nright = limits.hi",
+            "interval(left, right)",
+        ),
+        ("limits = [1.0, 2.5]", "interval(limits[1], limits[2])"),
+        (
+            "limits = record(ends = [-2.5, -1.0])",
+            "interval(-limits.ends[2], -limits.ends[1])",
+        ),
+    ] {
+        let mut module = infer(&format!(
+            "{data}\nm ~ normalize(truncate(Normal(0.0, 2.0), {set}))\nprior = lawof(record(m = m))"
+        ));
+        assert_eq!(
+            support(&mut module, "prior"),
+            "cartprod(m = interval(1, 2.5))",
+            "{data}"
+        );
+    }
+}
+
+#[test]
+fn truncate_keeps_the_base_support_for_endpoints_that_vary() {
+    for source in [
+        "lo = elementof(reals)\nm ~ normalize(truncate(Normal(0.0, 2.0), interval(lo, 2.5)))",
+        "limits = external(cartprod(lo = reals, hi = reals))\n\
+         m ~ normalize(truncate(Normal(0.0, 2.0), interval(limits.lo, limits.hi)))",
+        // The query replaces the authored value.
+        "limits = record(lo = 1.0, hi = 2.5)\n\
+         m ~ normalize(truncate(Normal(0.0, 2.0), interval(limits.lo, limits.hi)))\ninputs = limits",
+    ] {
+        assert_eq!(support(&mut infer(source), "m"), "reals", "{source}");
     }
 }

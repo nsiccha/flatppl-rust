@@ -98,6 +98,12 @@ pub fn call(m: &mut Module, op: BuiltinId, args: &[NodeId]) -> NodeId {
     }))
 }
 
+/// Extract the main diagonal of a matrix.
+pub fn main_diagonal(m: &mut Module, matrix: NodeId) -> NodeId {
+    let zero = m.alloc(Node::Lit(crate::Scalar::Int(0)));
+    call(m, BuiltinId::Diag, &[matrix, zero])
+}
+
 /// If `id` is a builtin call with head named `name`, return its [`Call`].
 pub fn expect_builtin_call<'a>(m: &'a Module, id: NodeId, name: &str) -> Option<&'a Call> {
     let Node::Call(c) = m.node(id) else {
@@ -309,15 +315,21 @@ pub fn standard_member_of_ref(m: &Module, id: NodeId) -> Option<MemberRef> {
     if c.head != CallHead::Builtin(BuiltinId::StandardModule) {
         return None;
     }
-    let literal = |i: usize| match c.args.get(i).map(|&a| m.node(a)) {
-        Some(Node::Lit(crate::Scalar::Str(s))) => Some(s.as_ref()),
-        _ => None,
+    let literal = |i: usize| {
+        let (id, _) = resolve_ref(m, *c.args.get(i)?);
+        match m.node(id) {
+            Node::Lit(crate::Scalar::Str(s)) => Some(s.as_ref()),
+            _ => None,
+        }
     };
-    let (module, version) = (literal(0)?, literal(1)?);
-    if !StdModule::ALL.iter().any(|known| known.name() == module) {
+    let (module, compat) = (literal(0)?, literal(1)?);
+    let Some(known) = StdModule::ALL.iter().find(|known| known.name() == module) else {
         return Some(MemberRef::External);
+    };
+    if !crate::member::version_satisfies(known.version(), compat) {
+        return None;
     }
-    MemberId::from_names(module, version, m.resolve(name)).map(MemberRef::Catalogue)
+    MemberId::from_names(module, known.version(), m.resolve(name)).map(MemberRef::Catalogue)
 }
 
 /// Record the member of every standard-module reference that has no entry yet.
@@ -439,6 +451,9 @@ pub fn rebuild_with_children(m: &mut Module, id: NodeId, new_children: &[NodeId]
     if m.is_guarded_likelihood(id) {
         m.mark_guarded_likelihood(rebuilt);
     }
+    if m.is_volume_subtraction(id) {
+        m.mark_volume_subtraction(rebuilt);
+    }
     m.inherit_sample_origin(id, rebuilt);
     rebuilt
 }
@@ -457,10 +472,13 @@ pub fn retain_reachable(m: &mut Module, roots: &[Symbol]) {
         }
     }
     // Transitive closure: for each kept binding, mark every binding it references.
+    // Shared expression nodes contribute the same dependencies to the closure
+    // no matter which reachable binding first visits them.
+    let mut visited = HashSet::new();
     while let Some(bid) = work.pop() {
         let rhs = m.binding(bid).rhs;
         let mut names: HashSet<Symbol> = HashSet::new();
-        m.collect_referenced_names(rhs, &mut names);
+        m.collect_unvisited_names(rhs, &mut names, &mut visited);
         for name in names {
             if let Some(dep) = m.binding_by_name(name)
                 && keep.insert(dep)

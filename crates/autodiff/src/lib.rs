@@ -11,11 +11,11 @@ mod batched_regression;
 mod beta_shape;
 mod callbacks;
 mod companion_scan;
+mod constructors;
 mod contract;
 mod cumulative;
 mod expansion;
 mod expressions;
-mod fixed_scan;
 mod gamma_shape;
 mod integral;
 mod linalg;
@@ -26,9 +26,10 @@ mod pathwise;
 mod probability_scan;
 mod record;
 mod recurrence;
+mod rule_program;
 mod rules;
+mod scan;
 mod source;
-mod special;
 mod spectral;
 mod table;
 mod tangent_sets;
@@ -38,7 +39,7 @@ mod tuple;
 mod vector_scan;
 
 pub use expansion::expand_graph_requests;
-pub use expressions::{has_graph_requests, lower_graph_requests};
+pub use expressions::{has_graph_requests, lower_graph_requests, lower_graph_requests_with};
 
 use flatppl_core::CatalogueId;
 use flatppl_core::DistId;
@@ -252,17 +253,7 @@ pub enum Mode {
     Jvp,
 }
 
-/// One derivative rule key: the catalog (`Pullback` or `Pushforward`), the
-/// operation, its operand count and the operand slot, counted from 0.
-///
-/// `None` marks a rule variable that matches any value.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct RuleKey {
-    pub catalog: &'static str,
-    pub op: Option<String>,
-    pub arity: Option<usize>,
-    pub slot: Option<usize>,
-}
+pub use rule_program::RuleKey;
 
 /// Tab-separated fields, with `*` for a rule variable.
 impl fmt::Display for RuleKey {
@@ -282,7 +273,7 @@ impl fmt::Display for RuleKey {
 
 /// Every rule key the derivative rule program defines, sorted.
 pub fn rule_catalog() -> Result<Vec<RuleKey>, Error> {
-    rules::catalog()
+    rule_program::catalog().map_err(|e| Error::new(None, e))
 }
 
 /// The rule keys that a derivative of `module` with respect to `wrt` loads, sorted.
@@ -542,13 +533,14 @@ fn reverse_values(
             }
             continue;
         }
-        if step.op == fixed_scan::OP {
-            let projection =
-                fixed_scan::Projection::read(plan.module, &plan.query.inputs, step.node)
-                    .ok_or_else(|| Error::new(Some(step.node), "missing projected scan"))?;
-            let terms = projection.pullback(emitter, bar)?;
-            for (slot, term) in [0].into_iter().chain(2..step.targets.len()).zip(terms) {
-                if let Some(target) = step.targets[slot].filter(|key| plan.activity[key]) {
+        if step.op == scan::OP {
+            let scan = scan::Scan::read(plan.module, &plan.query.inputs, step.node)
+                .ok_or_else(|| Error::new(Some(step.node), "missing scan"))?;
+            let sequence_active = step.targets[1].is_some_and(|key| plan.activity[&key]);
+            let terms = scan.pullback(emitter, bar, sequence_active)?;
+            for (target, term) in step.targets.iter().zip(terms) {
+                if let (Some(target), Some(term)) = (target.filter(|key| plan.activity[key]), term)
+                {
                     contributions
                         .entry(target)
                         .or_default()
@@ -566,6 +558,20 @@ fn reverse_values(
         let integral = scope
             .map(|scope| Ok::<_, Error>((scope, scope.integrand_adjoints(emitter, rules, mode)?)))
             .transpose()?;
+        // The GLM argument templates use the same predictor and row slopes.
+        // Scope their memo to this step unless the request already shares one.
+        let share_glm = emitter.numeric_terms.is_none()
+            && step.op.ends_with(" GLM log density")
+            && step
+                .targets
+                .iter()
+                .filter(|target| target.is_some_and(|key| plan.activity[&key]))
+                .take(2)
+                .count()
+                == 2;
+        if share_glm {
+            emitter.numeric_terms = Some(HashMap::new());
+        }
         for (slot, target) in step.targets.iter().enumerate() {
             let Some(target) = target.filter(|key| plan.activity[key]) else {
                 continue;
@@ -583,9 +589,13 @@ fn reverse_values(
                 template.instantiate(emitter, step, bar)?
             };
             if math::complex_rule_name(step.op)
-                && tensor::real_shape(plan.module, step.args[slot]).is_some()
+                && tensor::real_axes(plan.module, step.args[slot]).is_some()
             {
-                contribution = graph::call(&mut emitter.module, BuiltinId::Real, &[contribution]);
+                contribution = if step.pointwise(plan.module) {
+                    tensor::broadcast(&mut emitter.module, BuiltinId::Real, &[contribution])
+                } else {
+                    graph::call(&mut emitter.module, BuiltinId::Real, &[contribution])
+                };
             }
             let contribution = if step.pointwise(plan.module) {
                 tensor::sum_to_shape(emitter, contribution, step.node, step.args[slot])?
@@ -596,6 +606,9 @@ fn reverse_values(
                 .entry(target)
                 .or_default()
                 .push(record::Cotangent::Whole(contribution));
+        }
+        if share_glm {
+            emitter.numeric_terms = None;
         }
     }
     Ok(contributions)
@@ -655,11 +668,10 @@ fn forward_values(
             tangents.insert(Key::Node(step.node), tangent);
             continue;
         }
-        if step.op == fixed_scan::OP {
-            let projection =
-                fixed_scan::Projection::read(plan.module, &plan.query.inputs, step.node)
-                    .ok_or_else(|| Error::new(Some(step.node), "missing projected scan"))?;
-            let tangent = projection.pushforward(emitter, step, &tangents)?;
+        if step.op == scan::OP {
+            let scan = scan::Scan::read(plan.module, &plan.query.inputs, step.node)
+                .ok_or_else(|| Error::new(Some(step.node), "missing scan"))?;
+            let tangent = scan.pushforward(emitter, step, &tangents)?;
             tangents.insert(Key::Node(step.node), tangent);
             continue;
         }
@@ -685,6 +697,16 @@ fn forward_values(
                 .iter()
                 .map(|target| target.and_then(|key| tangents.get(&key)).copied());
             let tangent = array_transforms::blockdiag_pushforward(emitter, step, fields)?;
+            let tangent = emitter.name_adjoint("_ad_tangent", tangent);
+            tangents.insert(Key::Node(step.node), tangent);
+            continue;
+        }
+        if constructors::is_constructor(step) {
+            let slots = step
+                .targets
+                .iter()
+                .map(|target| target.and_then(|key| tangents.get(&key)).copied());
+            let tangent = constructors::construct_tangent(emitter, step, slots)?;
             let tangent = emitter.name_adjoint("_ad_tangent", tangent);
             tangents.insert(Key::Node(step.node), tangent);
             continue;
@@ -721,7 +743,12 @@ fn forward_values(
             .map(|(slot, tangent)| {
                 let template = step.rule(rules, Mode::Jvp, slot)?;
                 let term = template.instantiate(emitter, step, tangent)?;
-                if step.pointwise(plan.module) {
+                // A term of the output's shape already spans every output cell.
+                if step.pointwise(plan.module)
+                    && tensor::tangent_axes(plan.module, step.args[slot])
+                        != tensor::tangent_axes(plan.module, step.node)
+                    && !spans_output(emitter, term, plan.module, step.node)
+                {
                     tensor::expand_like(emitter, term, step.node)
                 } else {
                     Ok(term)
@@ -732,6 +759,14 @@ fn forward_values(
         tangents.insert(Key::Node(step.node), tangent);
     }
     Ok(tangents)
+}
+
+fn spans_output(emitter: &mut Emitter, term: NodeId, module: &Module, output: NodeId) -> bool {
+    let (types, _) = flatppl_infer::infer_expression(&mut emitter.module, term, &[]);
+    types
+        .get(&term)
+        .and_then(tensor::tangent_axes_of)
+        .is_some_and(|shape| Some(shape) == tensor::tangent_axes(module, output))
 }
 
 fn check_flatpdl(module: &Module, options: &LoweringOptions<'_>) -> Result<(), Error> {
@@ -1143,7 +1178,7 @@ impl<'a> Plan<'a> {
 
     fn collect_rules(&self, mode: Mode, requests: &mut BTreeSet<rules::RuleKey<'a>>) {
         for step in &self.steps {
-            if matches!(step.op, fixed_scan::OP | companion_scan::OP) {
+            if matches!(step.op, scan::OP | companion_scan::OP) {
                 continue;
             }
             if let Some(scope) = self.integrals.get(&step.node) {
@@ -1157,7 +1192,8 @@ impl<'a> Plan<'a> {
             if step.operator == Some(BuiltinId::Tuple)
                 || (mode == Mode::Jvp
                     && (matches!(step.operator, Some(BuiltinId::Record | BuiltinId::Table))
-                        || step.op == "blockdiag literal"))
+                        || step.op == "blockdiag literal"
+                        || constructors::is_constructor(step)))
                 || (mode != Mode::Jvp && step.record_access(self.module).is_some())
             {
                 continue;
@@ -1223,14 +1259,6 @@ impl<'a> Plan<'a> {
                     }
                 }
                 Dependency::Finish(step) => {
-                    if step.op == fixed_scan::OP
-                        && step.targets[1].is_some_and(|grid| self.activity[&grid])
-                    {
-                        return Err(Error::new(
-                            Some(step.node),
-                            "a fixed scan grid cannot be an active input",
-                        ));
-                    }
                     let key = Key::Node(step.node);
                     let active = step
                         .targets
@@ -1271,6 +1299,10 @@ impl<'a> Plan<'a> {
     }
 
     fn prepare_node(&mut self, node: NodeId, depth: usize) -> Result<Prepared<'a>, Error> {
+        // An integer or boolean value has no derivative coordinate.
+        if self.module.type_of(node).is_some_and(record::is_passive) {
+            return Ok(Prepared::Known(false));
+        }
         // The primal retains the original call and its runtime domain checks.
         // Differentiate the equivalent tensor expression only on this edge.
         let expanded = self.splines.and_then(|expansions| {
@@ -1447,11 +1479,6 @@ impl<'a> Plan<'a> {
             self.real_rounding(node, head, call, broadcast_operands)?
         {
             (rule, vec![arg], head == Some(BuiltinId::Broadcast))
-        } else if head == Some(BuiltinId::Get)
-            && let Some(projection) =
-                fixed_scan::Projection::read(self.module, &self.query.inputs, node)
-        {
-            (fixed_scan::OP, projection.args(), false)
         } else if head == Some(BuiltinId::Aggregate)
             && call.named.is_empty()
             && let Some(matrix) = aggregate::row_maximum(self.module, &call.args)
@@ -1478,6 +1505,11 @@ impl<'a> Plan<'a> {
             && let Some(args) = affine_scan::args(self.module, &self.query.inputs, &call.args)
         {
             ("affine scan", args.to_vec(), false)
+        } else if head == Some(BuiltinId::Scan)
+            && let Some(scan) = scan::Scan::read(self.module, &self.query.inputs, node)
+        {
+            // The general relation, after every family rule.
+            (scan::OP, scan.args(), false)
         } else if let Some(matrix) = callbacks::packed_rows(self.module, node) {
             ("pack matrix rows", vec![matrix], false)
         } else if let Some(args) = callbacks::packed_vectors(self.module, node) {
@@ -1492,7 +1524,7 @@ impl<'a> Plan<'a> {
             .map(|(key, _, args)| (key, args))
         {
             (head, args.to_vec(), true)
-        } else if op == "solve_triangular" && call.args.len() >= 2 {
+        } else if op == "solve_triangular" && call.args.len() == 4 {
             (op, call.args[..2].to_vec(), false)
         } else if matches!(call.head, CallHead::User(_)) && op != "user call" {
             (op, call.args.to_vec(), false)
@@ -1531,22 +1563,12 @@ impl<'a> Plan<'a> {
         };
         let chosen = op;
         let op = match (op, args.as_slice()) {
-            ("complex Bessel J" | "complex Bessel I" | "complex scaled Bessel I", [v, z])
+            ("complex scaled Bessel I", [v, z])
                 if bessel_range(self.module, *v, 0.0, 16.0)
                     && (bessel_range(self.module, *z, 0.125, 4.0)
                         || bessel_range(self.module, *z, -4.0, -0.125)) =>
             {
-                match op {
-                    "complex Bessel J" => "complex bounded Bessel J",
-                    "complex Bessel I" => "complex bounded Bessel I",
-                    _ => "complex bounded scaled Bessel I",
-                }
-            }
-            ("bessel_y", [v, z])
-                if bessel_range(self.module, *v, -16.0, 16.0)
-                    && bessel_range(self.module, *z, 0.125, 64.0) =>
-            {
-                "bounded Bessel Y"
+                "complex bounded scaled Bessel I"
             }
             ("log_bessel_i", [v, z])
                 if bessel_range(self.module, *v, 0.0, 16.0)
@@ -1554,12 +1576,11 @@ impl<'a> Plan<'a> {
             {
                 "bounded log Bessel I"
             }
-            ("bessel_k" | "bessel_k_scaled" | "log_bessel_k", [v, z])
+            ("bessel_k_scaled" | "log_bessel_k", [v, z])
                 if bessel_range(self.module, *v, -16.0, 16.0)
                     && bessel_range(self.module, *z, 0.125, 64.0) =>
             {
                 match op {
-                    "bessel_k" => "bounded Bessel K",
                     "bessel_k_scaled" => "bounded scaled Bessel K",
                     _ => "bounded log Bessel K",
                 }
@@ -1670,31 +1691,10 @@ fn special_op(module: &Module, callee: NodeId) -> Option<&'static str> {
             La::Eigen | La::Rank => return None,
         },
         MemberId::SpecialFunctions(member) => match member {
-            Sf::Erf => "erf",
-            Sf::Erfc => "erfc",
-            Sf::Erfcx => "erfcx",
-            Sf::LogNdtr => "log_ndtr",
-            Sf::Gammainc => "gammainc",
-            Sf::Gammaincc => "gammaincc",
-            Sf::LogGammainc => "log_gammainc",
-            Sf::LogGammaincc => "log_gammaincc",
-            Sf::Betainc => "betainc",
-            Sf::Betaincc => "betaincc",
-            Sf::LogBetainc => "log_betainc",
-            Sf::LogBetaincc => "log_betaincc",
-            Sf::Beta => "beta",
-            Sf::Logbeta => "logbeta",
-            Sf::Digamma => "digamma",
-            Sf::Polygamma => "polygamma",
-            Sf::Airy => "airy",
             Sf::BesselJ => "complex Bessel J",
             Sf::BesselI => "complex Bessel I",
             Sf::BesselIScaled => "complex scaled Bessel I",
-            Sf::BesselY => "bessel_y",
-            Sf::BesselK => "bessel_k",
-            Sf::BesselKScaled => "bessel_k_scaled",
-            Sf::LogBesselI => "log_bessel_i",
-            Sf::LogBesselK => "log_bessel_k",
+            _ => member.name(),
         },
         _ => return None,
     })
@@ -1707,7 +1707,11 @@ fn bessel_range(module: &Module, node: NodeId, lower: f64, upper: f64) -> bool {
         Node::Lit(Scalar::Int(value)) => return (lower..=upper).contains(&(*value as f64)),
         _ => {}
     }
-    match module.valueset_of(node) {
+    let mut set = module.valueset_of(node);
+    while let Some(ValueSet::CartPow(elem, _)) = set {
+        set = Some(elem.as_ref());
+    }
+    match set {
         Some(ValueSet::Interval(lo, hi)) => lower <= *lo && *lo <= *hi && *hi <= upper,
         Some(ValueSet::UnitInterval) => lower <= 0.0 && 1.0 <= upper,
         _ => false,
@@ -2094,7 +2098,8 @@ fn multivariate_density(op: &str) -> bool {
 fn structural(op: &str) -> bool {
     matches!(
         op,
-        "sum"
+        "Uniform log density"
+            | "sum"
             | "cumsum"
             | "cumprod"
             | "cummax"
@@ -2123,6 +2128,8 @@ fn structural(op: &str) -> bool {
             | "filter all"
             | "get"
             | "get0"
+            | "scatter"
+            | "scatter0"
             | "stack rows"
             | "stack columns"
             | "pack vector cells"
@@ -2165,18 +2172,15 @@ impl<'a> Step<'a> {
         slot: usize,
     ) -> Result<&'r rules::Template, Error> {
         rules.get(self.rule_key(mode, slot)).ok_or_else(|| {
-            if matches!(self.op, "complex Bessel J" | "complex Bessel I" | "complex scaled Bessel I")
+            if self.op == "complex scaled Bessel I"
                 && slot == 0 {
                 return Error::new(
                     Some(self.node),
-                    "source AD differentiates Bessel J and I projections with respect to order only with inferred order in [0, 16] and argument in [0.125, 4] or [-4, -0.125]",
+                    "source AD differentiates scaled Bessel I projections with respect to order only with inferred order in [0, 16] and argument in [0.125, 4] or [-4, -0.125]",
                 );
             }
-            if slot == 0 && matches!(self.op, "bessel_k" | "bessel_k_scaled" | "log_bessel_k") {
-                return Error::new(Some(self.node), "Bessel K order differentiation requires inferred order in [-16, 16] and argument in [20, 64] or, with numerical integration, [0.125, 64]");
-            }
-            if slot == 0 && self.op == "bessel_y" {
-                return Error::new(Some(self.node), "Bessel Y order differentiation requires inferred order in [-16, 16] and argument in [20, 64] or, with numerical integration, [0.125, 64]");
+            if slot == 0 && matches!(self.op, "bessel_k_scaled" | "log_bessel_k") {
+                return Error::new(Some(self.node), "Bessel K order differentiation requires inferred order in [-16, 16] and argument in [0.125, 64]");
             }
             if slot == 0 && self.op == "log_bessel_i" {
                 return Error::new(Some(self.node), "log Bessel I order differentiation requires inferred order in [0, 16] and argument in [0.125, 4]");
@@ -2201,7 +2205,7 @@ impl<'a> Step<'a> {
 
     fn pointwise(&self, module: &Module) -> bool {
         !structural(self.op)
-            && tensor::real_shape(module, self.node).is_some_and(|shape| !shape.is_empty())
+            && tensor::tangent_axes(module, self.node).is_some_and(|shape| !shape.is_empty())
     }
 
     fn record_access(&self, module: &Module) -> Option<Vec<Symbol>> {
@@ -2215,6 +2219,25 @@ impl<'a> Step<'a> {
     fn check_types(&self, module: &Module) -> Result<(), Error> {
         if array_transforms::valid(module, self) {
             return Ok(());
+        }
+        // Only `values` is differentiable. Size and selectors are integers or keywords.
+        if matches!(
+            self.operator,
+            Some(BuiltinId::Scatter | BuiltinId::Scatter0)
+        ) {
+            return if tensor::real_shape(module, self.node).is_some()
+                && self
+                    .args
+                    .first()
+                    .is_some_and(|&values| tensor::numeric_shape(module, values).is_some())
+            {
+                Ok(())
+            } else {
+                Err(Error::new(
+                    Some(self.node),
+                    "`scatter` pullback requires a fixed-shape real result",
+                ))
+            };
         }
 
         if self.operator == Some(BuiltinId::Vector)
@@ -2286,20 +2309,56 @@ impl<'a> Step<'a> {
                         i64::from(self.operator == Some(BuiltinId::Get)),
                     )));
         if math::complex_rule_name(self.op) {
-            if math::scalar_arithmetic(module, self.node)
-                && self
-                    .args
-                    .iter()
-                    .all(|&arg| math::scalar_arithmetic(module, arg))
-            {
+            // Undotted array multiplication contracts axes. Only scalar
+            // scaling shares the pointwise rule with a dotted product.
+            let elementwise = self.broadcast
+                || matches!(
+                    self.op,
+                    "complex identity" | "complex add" | "complex sub" | "complex neg"
+                )
+                || (self.op == "complex mul"
+                    && self
+                        .args
+                        .iter()
+                        .any(|&a| math::scalar_arithmetic(module, a)))
+                || (self.op == "complex divide" && math::scalar_arithmetic(module, self.args[1]));
+            let arithmetic = |node| {
+                if elementwise {
+                    tensor::numeric_axes(module, node).is_some()
+                        || tensor::complex_axes(module, node).is_some()
+                } else {
+                    math::scalar_arithmetic(module, node)
+                }
+            };
+            if arithmetic(self.node) && self.args.iter().copied().all(arithmetic) {
                 return Ok(());
             }
             return Err(Error::new(
                 Some(self.node),
-                "complex pullbacks currently require scalar intermediates",
+                "complex pullbacks require scalar or broadcast arithmetic",
             ));
         }
-        let have_shapes = (tensor::real_shape(module, self.node).is_some()
+        if matches!(self.op, "sum" | "mean")
+            && let [input] = *self.args
+            && tensor::complex_axes(module, input).is_some_and(|axes| !axes.is_empty())
+            && math::scalar_complex(module, self.node)
+        {
+            return Ok(());
+        }
+        // These rules preserve the primal axes or contract them at runtime.
+        // Keep the fixed-shape gate for rules that build static selectors.
+        let runtime_axes = self.pointwise(module) || matches!(self.op, "sum" | "matrix product");
+        let output_shape = if runtime_axes {
+            tensor::real_axes
+        } else {
+            tensor::real_shape
+        };
+        let input_shape = if runtime_axes {
+            tensor::numeric_axes
+        } else {
+            tensor::numeric_shape
+        };
+        let have_shapes = (output_shape(module, self.node).is_some()
             || matches!(
                 self.op,
                 "vector" | "cat" | "get" | "get0" | "pack vector cells" | "pack matrix rows"
@@ -2324,7 +2383,7 @@ impl<'a> Step<'a> {
                         axes.is_some()
                     }
                 } else {
-                    tensor::numeric_shape(module, arg).is_some()
+                    input_shape(module, arg).is_some()
                         || matches!(
                             self.op,
                             "rowstack"
@@ -2455,6 +2514,10 @@ struct Emitter {
     unstacked: HashMap<NodeId, (NodeId, bool)>,
     /// Bindings of such vectors that `tensor::restack` folded. Unread ones are dropped.
     folded: HashSet<BindingId>,
+    /// Bound primal calls by head and resolved operands, built on first use.
+    bound: Option<HashMap<(BuiltinId, Vec<NodeId>), Symbol>>,
+    /// Bindings a later product selects. Its derivative must not read them for their expression.
+    independent: HashSet<Symbol>,
 }
 
 impl Emitter {
@@ -2477,7 +2540,53 @@ impl Emitter {
             vector_scan_bars: HashMap::new(),
             unstacked: HashMap::new(),
             folded: HashSet::new(),
+            bound: None,
+            independent: HashSet::new(),
         }
+    }
+
+    /// The binding of a primal call equal to `op(args)`, so a rule reads the
+    /// model's own value instead of computing it again.
+    fn bound_call(&mut self, op: BuiltinId, args: &[NodeId]) -> Option<NodeId> {
+        let module = &self.module;
+        let bound = self.bound.get_or_insert_with(|| {
+            let selected = &self.independent;
+            let mut bound = HashMap::new();
+            for (&rhs, &name) in &self.names {
+                if selected.contains(&name) {
+                    continue;
+                }
+                let Node::Call(call) = module.node(rhs) else {
+                    continue;
+                };
+                let Some(head) = call.head.builtin() else {
+                    continue;
+                };
+                if !call.named.is_empty() || call.inputs.is_some() {
+                    continue;
+                }
+                let operands = call
+                    .args
+                    .iter()
+                    .map(|&arg| graph::resolve_ref(module, arg).0)
+                    .collect();
+                bound
+                    .entry((head, operands))
+                    .and_modify(|current: &mut Symbol| {
+                        if module.resolve(name) < module.resolve(*current) {
+                            *current = name;
+                        }
+                    })
+                    .or_insert(name);
+            }
+            bound
+        });
+        let operands = args
+            .iter()
+            .map(|&arg| graph::resolve_ref(module, arg).0)
+            .collect();
+        let name = *bound.get(&(op, operands))?;
+        Some(self.reference(name))
     }
 
     fn primal(&mut self, id: NodeId) -> NodeId {

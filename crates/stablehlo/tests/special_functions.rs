@@ -201,6 +201,15 @@ fn remaining_special_functions_lower_with_live_inputs() {
         "sf.airy(x)",
         "sf.gammainc(v, x)",
         "sf.betainc(v, 3.0, x)",
+        "sf.erfcx_grad_x(x)",
+        "sf.airy_grad_x(x)",
+        "sf.gammainc_grad_a(v, x)",
+        "sf.betainc_grad_a(v, 3.0, x)",
+        "sf.betainc_grad_b(x=x, a=v, b=3.0)",
+        "real(sf.bessel_j_grad_v(v, x))",
+        "imag(sf.bessel_i_grad_v(z=x, v=v))",
+        "sf.bessel_y_grad_v(v, x)",
+        "sf.bessel_k_grad_v(v, x)",
     ] {
         let source = format!(
             "{SF}\nv = external(reals)\nx = external(reals)\ninputs = (v, x)\noutputs = {expression}"

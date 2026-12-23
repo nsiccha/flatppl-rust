@@ -14,5 +14,8 @@ flatppl-determinizer = { path = "../determinizer" }
 flatppl-infer = { path = "../infer" }
 flatppl-optimise = { path = "../optimise" }
 
+[build-dependencies]
+egglog = { version = "3.0", default-features = false }
+
 [dev-dependencies]
 flatppl-syntax = { path = "../syntax" }

@@ -26,50 +26,34 @@ pub fn bind_call_args(
     named: &[NamedArg],
     keyword_only: bool,
 ) -> Option<Vec<NodeId>> {
-    bind_optional_call_args(m, names, names.len(), args, named, keyword_only)
-}
-
-/// Bind a catalogue interface with an optional trailing parameter suffix.
-pub fn bind_optional_call_args(
-    m: &mut Module,
-    names: &[Symbol],
-    required: usize,
-    args: &[NodeId],
-    named: &[NamedArg],
-    keyword_only: bool,
-) -> Option<Vec<NodeId>> {
-    // A sole tuple argument of an ordered callable that does not accept a lone
-    // positional argument splats into positional arguments (spec §04). A count
-    // outside `required..=names.len()` is a static error, refused here as it is
-    // for a record.
+    // A sole tuple splats only when the ordered callable takes multiple inputs.
     if !keyword_only
-        && required > 1
+        && names.len() > 1
         && named.is_empty()
         && args.len() == 1
         && let Some(count) = tuple_arity(m, args[0])
     {
-        if count < required || count > names.len() {
+        if count != names.len() {
             return None;
         }
         return (0..count).map(|i| tuple_element(m, args[0], i)).collect();
     }
-    if (keyword_only || required > 1 || names.is_empty())
+    if (keyword_only || names.len() != 1)
         && named.is_empty()
         && args.len() == 1
         && is_splattable(m, args[0])
     {
         let fields = splat_fields(m, args[0])?;
-        if fields.len() < required || !fields.iter().all(|name| names.contains(name)) {
+        if fields.len() != names.len() || !fields.iter().all(|field| names.contains(field)) {
             return None;
         }
         return names
-            .get(..fields.len())?
             .iter()
             .map(|name| record_field(m, args[0], *name))
             .collect();
     }
     let count = args.len() + named.len();
-    if count < required || count > names.len() || (keyword_only && !args.is_empty()) {
+    if count != names.len() || (keyword_only && !args.is_empty()) {
         return None;
     }
     let mut values = vec![None; names.len()];
@@ -85,7 +69,7 @@ pub fn bind_optional_call_args(
             return None;
         }
     }
-    values.into_iter().take(count).collect()
+    values.into_iter().collect()
 }
 
 /// The element count of a tuple value: a written `tuple(…)` literal, or a value

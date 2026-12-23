@@ -165,7 +165,12 @@ pub(crate) fn lower_cumulative_extremum(
     if n == 0 {
         return Ok(xs);
     }
-    e.prefix_scan_extremum(id, kind, &xs)
+    let out = e.prefix_scan_extremum(id, kind, &xs)?;
+    // A running extremum takes only values of its input.
+    if let Some(range) = e.known_range(&xs) {
+        e.set_range(&out, range);
+    }
+    Ok(out)
 }
 
 // ---- §07 the infinity norm -----------------------------------------------------

@@ -46,7 +46,7 @@ fn fields_are_differentiable(fields: &Fields) -> bool {
 pub(super) fn is_passive(ty: &Type) -> bool {
     match ty {
         Type::Scalar(ScalarType::Integer | ScalarType::Boolean) => true,
-        Type::Array { elem, .. } => is_passive(elem),
+        Type::Array { elem, .. } | Type::TVector { elem, .. } => is_passive(elem),
         Type::Tuple(items) => !items.is_empty() && items.iter().all(is_passive),
         Type::Record(fields)
         | Type::Table {

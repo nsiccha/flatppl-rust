@@ -348,10 +348,11 @@ fn batched_scan_keeps_one_time_loop() -> Result<(), Box<dyn std::error::Error>> 
 
 #[test]
 fn a_batched_terminal_scan_keeps_the_mapped_history() -> Result<(), Box<dyn std::error::Error>> {
+    // Twelve steps keep the unbatched scan in a loop on the CPU target.
     let query = Context::default().parse(
-        "seed = external(reals)\nxs = external(cartpow(reals, 5))\n\
+        "seed = external(reals)\nxs = external(cartpow(reals, 12))\n\
          history = scan((s,x) -> tanh(s+x), seed, xs)\n\
-         inputs = (seed,xs)\noutputs = history[5]",
+         inputs = (seed,xs)\noutputs = history[12]",
         None,
         None,
     )?;
@@ -382,14 +383,14 @@ fn a_batched_terminal_scan_keeps_the_mapped_history() -> Result<(), Box<dyn std:
         .lines()
         .find(|line| line.contains("stablehlo.while"))
         .expect("scan loop");
-    assert!(scan.contains("tensor<5xf32>"), "{scan}");
+    assert!(scan.contains("tensor<12xf32>"), "{scan}");
     assert_eq!(query.compile(&options)?.stablehlo, unbatched);
     assert_eq!(batched.matches("stablehlo.while").count(), 1);
     assert!(
         batched.contains("stablehlo.dynamic_update_slice"),
         "{batched}"
     );
-    assert!(batched.contains("tensor<3x5xf32>"), "{batched}");
+    assert!(batched.contains("tensor<3x12xf32>"), "{batched}");
     Ok(())
 }
 
@@ -856,7 +857,7 @@ fn runtime_status_keeps_authored_zero_outputs_in_scalar_and_batched_exports()
         (
             "e=standard_module(\"ext-linear-algebra\",\"0.1\")\n\
           z=lengthof(filter(fn(_ > 2),[1]))\nx=external(reals)\n\
-          inputs=x\noutputs=e.rank(fill(x,[z,z]))",
+          inputs=x\noutputs=e.rank(fill(x,[z,z]), -1.0, 0.0)",
             1,
             vec![12],
         ),

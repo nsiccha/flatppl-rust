@@ -31,50 +31,49 @@ const TYPE_ORDER: [&str; 7] = [
 /// that exist for every channel, so its parameters sort by name. A name shared
 /// by two types (normsys and histosys) is one parameter, at its first position.
 /// (`pyhf.pdf._nominal_and_modifiers_from_spec`, `pyhf.mixins`.)
-pub(crate) fn registration_order(doc: &PyhfDocument) -> Vec<String> {
-    let channels: BTreeSet<&str> = doc.channels().iter().map(|c| c.name.as_str()).collect();
-    let samples: BTreeSet<&str> = doc
-        .channels()
-        .iter()
-        .flat_map(|c| &c.samples)
-        .map(|s| s.name.as_str())
-        .collect();
-    let mut first: BTreeMap<&str, BTreeMap<String, (usize, usize)>> = BTreeMap::new();
-    for (ci, channel) in channels.iter().enumerate() {
-        let Some(c) = doc.channels().iter().find(|c| c.name == *channel) else {
-            continue;
-        };
-        for (si, sample) in samples.iter().enumerate() {
-            let Some(s) = c.samples.iter().find(|s| s.name == *sample) else {
-                continue;
-            };
-            for m in &s.modifiers {
-                if let Some(name) = m.effective_param() {
-                    first
-                        .entry(m.kind.as_str())
-                        .or_default()
-                        .entry(name)
-                        .or_insert((ci, si));
+fn parameters(
+    doc: &PyhfDocument,
+    emitted: &Emitted<'_>,
+    original: &HashMap<String, String>,
+) -> Result<Vec<(String, Derived)>> {
+    // Index occurrences once. Each retained modifier supplies the data for
+    // both the measurement record and the external auxiliary input.
+    let mut first = HashMap::new();
+    for channel in doc.channels() {
+        for sample in &channel.samples {
+            for modifier in &sample.modifiers {
+                let Some(name) = modifier.effective_param() else {
+                    continue;
+                };
+                let Some(rank) = TYPE_ORDER.iter().position(|&k| k == modifier.kind) else {
+                    continue;
+                };
+                let location =
+                    (modifier.kind != "staterror").then_some((&channel.name, &sample.name));
+                let key = (rank, location);
+                let entry = first.entry(name).or_insert((key, modifier, &sample.data));
+                if key < entry.0 {
+                    *entry = (key, modifier, &sample.data);
                 }
             }
         }
     }
-    let mut order: Vec<String> = Vec::new();
-    for kind in TYPE_ORDER {
-        let Some(names) = first.get(kind) else {
-            continue;
-        };
-        let mut sorted: Vec<_> = names.iter().collect();
-        if kind != "staterror" {
-            sorted.sort_by(|(a, pa), (b, pb)| (pa, a).cmp(&(pb, b)));
-        }
-        for (name, _) in sorted {
-            if !order.contains(name) {
-                order.push(name.clone());
-            }
-        }
-    }
-    order
+    let mut entries: Vec<_> = first.into_iter().collect();
+    entries.sort_unstable_by(|(a, (ka, ..)), (b, (kb, ..))| {
+        ka.cmp(kb).then_with(|| {
+            original
+                .get(a)
+                .unwrap_or(a)
+                .cmp(original.get(b).unwrap_or(b))
+        })
+    });
+    entries
+        .into_iter()
+        .map(|(name, ((rank, _), modifier, nominal))| {
+            let data = derive(&name, TYPE_ORDER[rank], modifier, nominal, emitted)?;
+            Ok((name, data))
+        })
+        .collect()
 }
 
 /// One channel's layout, for the record's `channels` field.
@@ -114,23 +113,13 @@ pub(crate) struct Emitted<'a> {
     pub staterror: &'a BTreeMap<String, (Vec<f64>, Vec<f64>)>,
 }
 
-fn derive(doc: &PyhfDocument, param: &str, emitted: &Emitted<'_>) -> Result<Derived> {
-    let occurrences: Vec<(&Modifier, &[f64])> = doc
-        .channels()
-        .iter()
-        .flat_map(|c| &c.samples)
-        .flat_map(|s| s.modifiers.iter().map(move |m| (m, s.data.as_slice())))
-        .filter(|(m, _)| m.effective_param().as_deref() == Some(param))
-        .collect();
-    let kind = TYPE_ORDER
-        .into_iter()
-        .find(|kind| occurrences.iter().any(|(m, _)| m.kind == *kind))
-        .ok_or_else(|| Error::Unsupported(format!("parameter `{param}` has no modifier")))?;
-    let (modifier, nominal) = occurrences
-        .iter()
-        .find(|(m, _)| m.kind == kind)
-        .copied()
-        .expect("kind came from an occurrence");
+fn derive(
+    param: &str,
+    kind: &'static str,
+    modifier: &Modifier,
+    nominal: &[f64],
+    emitted: &Emitted<'_>,
+) -> Result<Derived> {
     let scalar = |init, lo, hi, constraint| Derived {
         kind,
         scalar: true,
@@ -221,18 +210,11 @@ fn derive(doc: &PyhfDocument, param: &str, emitted: &Emitted<'_>) -> Result<Deri
 }
 
 /// Bind `name = external(cartprod(<param> = <set>, ...))`, one field per
-/// constrained parameter in `order`, which is pyhf's `auxdata_order`. Gaussian
+/// constrained parameter in pyhf's `auxdata_order`. Gaussian
 /// centres are reals. Poisson centres are counts, possibly fractional.
-pub(crate) fn emit_auxdata(
-    b: &mut Builder,
-    doc: &PyhfDocument,
-    emitted: &Emitted<'_>,
-    order: &[String],
-    name: &str,
-) -> Result<()> {
+fn emit_auxdata(b: &mut Builder, parameters: &[(String, Derived)], name: &str) -> Result<()> {
     let mut fields = Vec::new();
-    for param in order {
-        let derived = derive(doc, param, emitted)?;
+    for (param, derived) in parameters {
         let (set, poisson) = match &derived.constraint {
             None => continue,
             Some(Constraint::Normal { .. }) => ("reals", false),
@@ -356,19 +338,18 @@ fn poisson_width(factors: &[f64]) -> Vec<f64> {
 /// Emit one `pyhf_measurement_<name>` record per measurement, or one
 /// `pyhf_measurement` record for a model without measurements.
 ///
-/// `order` holds emitted parameter names in pyhf's registration order, and
 /// `original` maps an emitted name back to its pyhf name.
 pub(crate) fn emit_records(
     b: &mut Builder,
     doc: &PyhfDocument,
     emitted: &Emitted<'_>,
-    order: &[String],
+    aux: Option<&str>,
     original: &HashMap<String, String>,
 ) -> Result<()> {
-    let derived: Vec<(&String, Derived)> = order
-        .iter()
-        .map(|p| derive(doc, p, emitted).map(|d| (p, d)))
-        .collect::<Result<_>>()?;
+    let derived = parameters(doc, emitted, original)?;
+    if let Some(name) = aux {
+        emit_auxdata(b, &derived, name)?;
+    }
     let measurements: Vec<_> = doc.measurements().collect();
     if measurements.is_empty() {
         let record = record(
@@ -420,13 +401,14 @@ fn record(
     selected: bool,
     poi: Option<&str>,
     config: &[PyhfParam],
-    derived: &[(&String, Derived)],
+    derived: &[(String, Derived)],
     emitted: &Emitted<'_>,
     original: &HashMap<String, String>,
 ) -> Result<NodeId> {
     let mut parameters = Vec::new();
+    let config: HashMap<_, _> = config.iter().rev().map(|p| (&p.name, p)).collect();
     for (param, d) in derived {
-        let values = resolve(param, d, config.iter().find(|p| &p.name == *param))?;
+        let values = resolve(param, d, config.get(param).copied())?;
         let reals = |b: &mut Builder, v: &[f64]| -> NodeId {
             if d.scalar {
                 b.lit_real(v[0])
@@ -436,7 +418,7 @@ fn record(
             }
         };
         let mut fields: Vec<(String, NodeId)> = Vec::new();
-        let pyhf_name = original.get(*param).map_or(param.as_str(), String::as_str);
+        let pyhf_name = original.get(param).map_or(param.as_str(), String::as_str);
         fields.push(("pyhf".into(), b.str_lit(pyhf_name)));
         fields.push(("type".into(), b.str_lit(d.kind)));
         if let Some(init) = &values.init {
@@ -470,7 +452,7 @@ fn record(
             fields.push(("auxdata".into(), reals(b, auxdata)));
         }
         let fields: Vec<(&str, NodeId)> = fields.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-        parameters.push(((*param).clone(), b.call_fields("record", &fields)));
+        parameters.push((param.clone(), b.call_fields("record", &fields)));
     }
     let parameters: Vec<(&str, NodeId)> =
         parameters.iter().map(|(k, v)| (k.as_str(), *v)).collect();

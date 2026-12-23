@@ -4,7 +4,7 @@ use super::{likelihood_factors, map, named_fields, op, operands, positive, real}
 use crate::conjugacy::split_kernel_constructor;
 use flatppl_core::calling::{project_field, reified_inputs, splat_fields};
 use flatppl_core::graph::{
-    expect_builtin_call, fold_add, is_input_ref, resolve_ref, resolve_ref_one,
+    expect_builtin_call, fold_add, is_input_ref, main_diagonal, resolve_ref, resolve_ref_one,
 };
 use flatppl_core::{Module, Node, NodeId, RefNs, Scalar, ScalarType, Symbol, Type};
 use flatppl_infer::constructors::find_parameter;
@@ -328,7 +328,7 @@ fn factor(m: &mut Module, update: NodeId, priors: Vec<Prior>, rows: Vec<Row>) ->
     let projected = op(m, "mul", &[qt, response]);
     let reconstructed = op(m, "mul", &[q, projected]);
     let residual = map(m, "sub", &[response, reconstructed]);
-    let diag = op(m, "diag", &[r]);
+    let diag = main_diagonal(m, r);
     let finite = map(m, "isfinite", &[diag]);
     let magnitude = map(m, "abs", &[diag]);
     let nz = map(m, "gt", &[magnitude, zero]);
@@ -413,7 +413,7 @@ impl GaussianBlock {
     }
 
     fn log_determinant(&self, m: &mut Module) -> NodeId {
-        let diag = op(m, "diag", &[self.factor]);
+        let diag = main_diagonal(m, self.factor);
         let abs = map(m, "abs", &[diag]);
         let log = map(m, "log", &[abs]);
         op(m, "sum", &[log])

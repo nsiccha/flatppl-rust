@@ -200,3 +200,38 @@ fn invalid_boundary_and_direction_do_not_produce_a_valid_product() {
         );
     }
 }
+
+#[test]
+fn a_failed_gradient_reports_one_error_in_its_own_terms() {
+    for (source, expected) in [
+        (
+            "x = elementof(cartpow(reals, 2))\ng = gradient(x .* x, x)\n",
+            "`gradient` requires a real scalar value",
+        ),
+        (
+            "n = 5\na = 2.0\ng = gradient(a * n, n)\n",
+            "selected derivative variables must have real coordinates",
+        ),
+        (
+            "x = elementof(reals)\ng = gradient(floor(x), x)\n",
+            "the derivative output must have real coordinates",
+        ),
+    ] {
+        let mut module = flatppl_syntax::parse(source).unwrap();
+        let errors: Vec<_> = infer(&mut module)
+            .into_iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| d.message)
+            .collect();
+        assert_eq!(errors, [expected], "{source}");
+    }
+    let mut module =
+        flatppl_syntax::parse("x = elementof(cartpow(reals, 2))\ng = vjp(x .* x, 1.0, x)\n")
+            .unwrap();
+    let errors: Vec<_> = infer(&mut module)
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.message)
+        .collect();
+    assert_eq!(errors, ["`vjp` direction must have type real[2]"]);
+}

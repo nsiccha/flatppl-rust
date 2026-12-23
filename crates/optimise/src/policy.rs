@@ -15,6 +15,7 @@ const PROGRAMS: &[(&str, &str)] = &[
     ),
     ("concat.egg", include_str!("rules/concat.egg")),
     ("conjugacy.egg", include_str!("rules/conjugacy.egg")),
+    ("fixed_counts.egg", include_str!("rules/fixed_counts.egg")),
     ("fixed_poisson.egg", include_str!("rules/fixed_poisson.egg")),
     ("gaussian.egg", include_str!("rules/gaussian.egg")),
     ("glm.egg", include_str!("rules/glm.egg")),
@@ -32,6 +33,10 @@ const PROGRAMS: &[(&str, &str)] = &[
     ("ordered_scan.egg", include_str!("rules/ordered_scan.egg")),
     ("portable.egg", include_str!("rules/portable.egg")),
     ("scan_demand.egg", include_str!("rules/scan_demand.egg")),
+    (
+        "selected_product.egg",
+        include_str!("rules/selected_product.egg"),
+    ),
     ("schema.egg", include_str!("rules/schema.egg")),
     ("sharing.egg", include_str!("rules/sharing.egg")),
     (

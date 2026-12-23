@@ -9,6 +9,7 @@ The `flatppl` binary: a thin surface over the library crates. Conversion logic l
 flatppl convert model.flatppl model.flatpir     # FlatPPL → FlatPIR
 flatppl convert model.flatpir model.flatppl     # FlatPIR → FlatPPL (--syntax minimal for lowered form)
 flatppl convert --from hs3  model.json m.flatppl  # import native HS3
+flatppl convert --from hs3 model.json model.zip  # HS3 0.3 workspace with separate datasets
 flatppl convert --from hs3 --check model.json    # check HS3 0.3, without writing a model
 flatppl convert --from pyhf ws.json    m.flatppl  # import a pyhf workspace
 flatppl infer model.flatppl typed.flatpir       # type/phase-annotated FlatPIR (--level phase|type|…|shape)

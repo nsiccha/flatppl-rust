@@ -1054,3 +1054,60 @@ fn a_reduced_poisson_score_takes_its_limit_at_an_infinite_rate() {
         assert!(printed.contains("inf <= "), "{law}:\n{printed}");
     }
 }
+
+#[test]
+fn repeated_composite_events_keep_the_original_cell_function_and_order() {
+    use flatppl_determinizer::{
+        ReductionOutcome, ReductionReport, sufficient_statistics_with_report,
+    };
+    let source = "w=elementof(unitinterval)
+p=elementof(cartpow(unitinterval,2))
+event_law=normalize(superpose(weighted(w,Bernoulli.(p)),weighted(1-w,Dirac([false,false]))))
+obs=[[0,1],[1,0],[0,1],[1,0],[0,1],[0,0]]
+inputs=(w,p)
+outputs=logdensityof(iid(event_law,6),obs)";
+    let mut m = lower(source, false);
+    let mut report = ReductionReport::default();
+    sufficient_statistics_with_report(&mut m, &mut report);
+    let grouped = report.decisions.iter().any(|d| {
+        matches!(&d.outcome, ReductionOutcome::Reduced {
+            rule: "repeated fixed events", partition: Some(p),
+        } if (p.observations, p.groups, p.singletons) == (6,3,1))
+    });
+    assert!(grouped, "{report}");
+    let out = flatppl_syntax::print(&m);
+    assert!(out.contains("obs[[1, 2, 6]]"), "{out}");
+    let mut promoted = lower(&source.replace("inputs=(w,p)", "inputs=(w,p,obs)"), false);
+    let mut promoted_report = ReductionReport::default();
+    sufficient_statistics_with_report(&mut promoted, &mut promoted_report);
+    assert!(
+        !promoted_report
+            .to_string()
+            .contains("repeated fixed events")
+    );
+}
+
+#[test]
+fn a_split_count_keeps_the_final_observation_in_order() {
+    // All 31 counts occur three times. One occurrence of the last count can
+    // fill the last score lane without adding an out-of-support dummy event.
+    let values = (0..93).map(|i| (i % 31).to_string()).collect::<Vec<_>>();
+    let source = format!(
+        "p=elementof(unitinterval)\n\
+         m=normalize(superpose(weighted(p,Binomial(30,p)),weighted(1-p,Dirac(0))))\n\
+         obs=[{}]\ninputs=p\noutputs=logdensityof(iid(m,93),obs)",
+        values.join(",")
+    );
+    let reduced = flatppl_syntax::print(&lower(&source, true));
+    let indices = (1..=31)
+        .chain([93])
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>();
+    assert!(
+        reduced
+            .split_whitespace()
+            .collect::<String>()
+            .contains(&format!("obs[[{}]]", indices.join(","))),
+        "{reduced}"
+    );
+}

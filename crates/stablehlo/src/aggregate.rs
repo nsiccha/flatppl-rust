@@ -340,6 +340,27 @@ impl RowScatter {
     }
 }
 
+/// `scatter(updates, [rows, n], indices, all)` whose rows are a word-masked
+/// quotient: the fused pair form of [`paired_scatter`], when it applies.
+pub(crate) fn paired_row_scatter(
+    e: &mut Emitter,
+    rows: u64,
+    base: i64,
+    indices: NodeId,
+    updates: NodeId,
+) -> Result<Option<Value>, EmitError> {
+    let row = RowScatter {
+        len: rows,
+        base,
+        indices,
+        updates,
+    };
+    match paired_scatter::PairedScatter::read(e, &row) {
+        Some(paired) => paired.lower(e),
+        None => Ok(None),
+    }
+}
+
 fn builtin_args<'m>(e: &'m Emitter, node: NodeId, name: &str) -> Option<&'m [NodeId]> {
     let Node::Call(call) = e.node(node) else {
         return None;

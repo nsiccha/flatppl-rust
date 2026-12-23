@@ -228,9 +228,15 @@ pub(crate) fn fragment(
                         mathml::expr(&Math::binding(name))
                     );
                     for header in &grid.headers {
+                        let column = match header {
+                            Math::Ident(id) => {
+                                format!(" data-flatppl-column=\"{}\"", escape(&id.name))
+                            }
+                            _ => String::new(),
+                        };
                         let _ = write!(
                             body,
-                            "<th scope=\"col\"><math>{}</math></th>",
+                            "<th scope=\"col\"{column}><math>{}</math></th>",
                             mathml::expr(header)
                         );
                     }

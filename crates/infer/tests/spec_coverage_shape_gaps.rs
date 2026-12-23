@@ -565,10 +565,10 @@ fn vector_result_functions_infer() {
         out.contains("(%array 1 (5) (%scalar real))") && out.contains("(linspace"),
         "linspace should infer a real vector of 5 points, got:\n{out}"
     );
-    let out = ir("A = rowstack([[1.0, 2.0], [3.0, 4.0]])\nx = diag(A)");
+    let out = ir("A = rowstack([[1.0, 2.0], [3.0, 4.0]])\nx = diag(A, 0)");
     assert!(
         out.contains("(%array 1 (2) (%scalar real))") && out.contains("(diag"),
-        "diag(2x2 real matrix) should infer a length-2 real vector, got:\n{out}"
+        "diag(2x2 real matrix, 0) should infer a length-2 real vector, got:\n{out}"
     );
 }
 

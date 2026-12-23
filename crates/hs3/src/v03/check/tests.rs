@@ -8,7 +8,7 @@ fn reports_independent_errors_at_their_document_paths() {
             {"name":"dupe","type":"poisson_dist","x":"y","mean":1}],
             "functions":[{"name":"dupe","type":"generic","expression":"x +"}],
             "likelihoods":[{"name":"l","distributions":["absent"],"data":[null,0]}]});
-    let ds = validate(&v);
+    let ds = validate(&v).0;
     let paths: BTreeSet<_> = ds.iter().map(|d| d.path.as_str()).collect();
     for path in [
         "/distributions/0/name",
@@ -28,7 +28,7 @@ fn reports_independent_errors_at_their_document_paths() {
 fn rejects_unknown_components_at_their_json_pointers() {
     let v = json!({"metadata":{"hs3_version":"0.3"},"distributons":[], "misc":{"anything":true},
             "distributions":[{"name":"normal","type":"gaussian_dist","x":"x","mean":0,"sigma":1,"sigm/a":2}]});
-    let ds = validate(&v);
+    let ds = validate(&v).0;
     let paths: BTreeSet<_> = ds.iter().map(|d| d.path.as_str()).collect();
     assert_eq!(
         paths,
@@ -80,7 +80,7 @@ fn checks_valid_documents_independently_of_lowering_and_analysis_names() {
             "data":[{"name":"measurement","type":"point","value":2,"uncertainty":0.1}],
             "likelihoods":[{"name":"fit","distributions":["decay"],"data":["measurement"]}],
             "analyses":[{"name":"fit","likelihood":"fit","domains":[]}]});
-    assert!(validate(&v).is_empty());
+    assert!(validate(&v).0.is_empty());
 }
 
 #[test]
@@ -127,11 +127,39 @@ fn combined_union_checks_components_without_observed_data() {
 }
 
 #[test]
+fn combined_templates_compare_both_axes_and_sample_contents() {
+    let mut doc = json!({
+        "metadata":{"hs3_version":"0.3"},
+        "domains":[{"name":"domain","type":"product_domain","axes":[{"name":"region","categories":["a","b"]}]}],
+        "distributions":[
+            {"type":"histfactory_dist","name":"p","axes":[{"name":"x","edges":[0,1]}],"samples":[{"data":{"contents":[1]},"modifiers":[]}]},
+            {"type":"histfactory_dist","name":"q","axes":[{"name":"x","edges":[0,1]}],"samples":[{"data":{"contents":[2]},"modifiers":[]}]},
+            {"type":"combined_dist","name":"both","columns":["region"],"components":[{"key":["a"],"dist":"p"},{"key":["b"],"dist":"q"}]}],
+        "data":[
+            {"type":"binned","name":"one","axes":[{"name":"x","edges":[0,1]}],"contents":[1]},
+            {"type":"binned","name":"two","axes":[{"name":"x","edges":[0,1]}],"contents":[2]},
+            {"type":"combined","name":"bins","columns":["region"],"components":[{"key":["a"],"dataset":"one"},{"key":["b"],"dataset":"two"}]}],
+        "likelihoods":[{"name":"fit","distributions":["both"],"data":["bins"]}]
+    });
+    crate::check_hs3(&doc.to_string()).unwrap();
+    doc["distributions"][1]["samples"][0]["data"]["contents"][0] = json!(1.0);
+    let error = crate::check_hs3(&doc.to_string()).unwrap_err();
+    assert!(
+        error.to_string().contains("different observations"),
+        "{error}"
+    );
+    doc["distributions"][1]["axes"][0]["name"] = json!("y");
+    doc["data"][1]["axes"][0]["name"] = json!("y");
+    crate::check_hs3(&doc.to_string()).unwrap();
+}
+
+#[test]
 fn rejects_cycles_through_generic_expressions() {
     let v = json!({"metadata":{"hs3_version":"0.3"},
             "functions":[{"name":"p","type":"generic","expression":"q+1"},{"name":"q","type":"sum","summands":["p",2]}]});
     assert!(
         validate(&v)
+            .0
             .iter()
             .any(|d| d.path == "/functions/1/summands/0")
     );

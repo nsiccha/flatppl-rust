@@ -35,6 +35,20 @@ impl Emitter<'_> {
             // Keep static selectors visible to the gather and segment passes.
             return Ok(index.clone());
         }
+        // A producer's range, or an earlier check of the same index, needs no new check.
+        if self
+            .known_range(index)
+            .is_some_and(|(lo, hi)| lo >= base && u64::try_from(hi).is_ok_and(|hi| hi <= upper))
+        {
+            return Ok(index.clone());
+        }
+        let key = (index.ssa.clone(), base, upper);
+        // Reuse only a check whose result is still in scope in this region.
+        if let Some(checked) = self.checked_indices.get(&key)
+            && self.pure_in_scope(&checked.ssa)
+        {
+            return Ok(checked.clone());
+        }
         let lower = self.int_value_const(base);
         let mut valid = self.compare("GE", index, &lower);
         let max = match self.dtype() {
@@ -47,7 +61,12 @@ impl Emitter<'_> {
             valid = self.and(&valid, &below);
         }
         self.record_runtime_error(&valid, 1);
-        Ok(self.select(&valid, index, &lower))
+        let checked = self.select(&valid, index, &lower);
+        if let Ok(upper) = i64::try_from(upper) {
+            self.set_range(&checked, (base, upper));
+        }
+        self.checked_indices.insert(key, checked.clone());
+        Ok(checked)
     }
 
     /// Integral real values must also fit the target integer width. Checking

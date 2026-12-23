@@ -34,7 +34,8 @@ use std::collections::{HashMap, HashSet};
 
 use flatppl_core::graph::callee_member;
 use flatppl_core::{
-    BuiltinId, Call, CallHead, Inputs, MemberId, Module, Node, NodeId, Ref, RefNs, Scalar, Type,
+    BuiltinId, Call, CallHead, Inputs, MemberId, Module, Node, NodeId, Ref, RefNs, Scalar,
+    ScalarType, Type,
 };
 
 use crate::density::resolve_ref;
@@ -173,17 +174,9 @@ fn normalize_member_call(m: &mut Module, id: NodeId, member: MemberId) -> Option
     };
     let mut call = call.clone();
     let names = flatppl_infer::builtin_catalogue().module_param_names(module, member)?;
-    let arity = flatppl_infer::builtin_catalogue().module_arity(module, member)?;
     let names: Vec<_> = names.iter().map(|name| m.intern(name)).collect();
     let offset = usize::from(matches!(call.head, CallHead::Builtin(BuiltinId::Broadcast)));
-    let bound = crate::kernel::bind_optional_call_args(
-        m,
-        &names,
-        arity.min,
-        &call.args[offset..],
-        &call.named,
-        false,
-    )?;
+    let bound = crate::kernel::bind_call_args(m, &names, &call.args[offset..], &call.named, false)?;
     let args: Vec<_> = call.args[..offset].iter().copied().chain(bound).collect();
     if call.named.is_empty() && call.args.as_ref() == args {
         return None;
@@ -200,7 +193,7 @@ fn lower_member_call(
     m: &mut Module,
     id: NodeId,
     member_id: MemberId,
-    pyhf_functions: &mut HashMap<String, NodeId>,
+    pyhf_functions: &mut pyhf::Functions,
 ) -> Option<NodeId> {
     let id = normalize_member_call(m, id, member_id).unwrap_or(id);
     let c = match m.node(id) {
@@ -242,12 +235,7 @@ fn lower_member_broadcast(m: &mut Module, args: &[NodeId], member: MemberId) -> 
         let cell = if matches!(m.node(resolved), Node::Lit(_)) {
             resolved
         } else {
-            let ty = match m.type_of(arg).or_else(|| m.type_of(resolved)).cloned() {
-                Some(Type::Array { elem, .. } | Type::TVector { elem, .. }) => *elem,
-                Some(Type::Table { columns, .. }) => Type::Record(columns),
-                Some(ty) => ty,
-                None => Type::Any,
-            };
+            let ty = formal_type(m, arg);
             let cell = m.alloc(Node::Ref(reference));
             m.set_type(cell, ty);
             cell
@@ -266,6 +254,23 @@ fn lower_member_broadcast(m: &mut Module, args: &[NodeId], member: MemberId) -> 
     mapped_args.push(function);
     mapped_args.extend_from_slice(args);
     Some(graph::call(m, BuiltinId::Broadcast, &mapped_args))
+}
+
+/// The type of one broadcast cell of `arg`. The identity folds trust this type,
+/// so it must describe the bound argument, not the declared domain.
+fn formal_type(m: &Module, arg: NodeId) -> Type {
+    let resolved = resolve_ref(m, arg).0;
+    match m.type_of(arg).or_else(|| m.type_of(resolved)).cloned() {
+        Some(Type::Array { elem, .. } | Type::TVector { elem, .. }) => *elem,
+        Some(Type::Table { columns, .. }) => Type::Record(columns),
+        Some(ty) => ty,
+        None => match m.node(resolved) {
+            Node::Lit(Scalar::Real(_)) => Type::Scalar(ScalarType::Real),
+            Node::Lit(Scalar::Int(_)) => Type::Scalar(ScalarType::Integer),
+            Node::Lit(Scalar::Bool(_)) => Type::Scalar(ScalarType::Boolean),
+            _ => Type::Any,
+        },
+    }
 }
 
 /// Whether [`lower_member_function`] expands `module.member` into base ops. Such a
@@ -416,17 +421,89 @@ fn lit(m: &mut Module, v: f64) -> NodeId {
     }
     m.alloc(Node::Lit(Scalar::Real(v)))
 }
+// Adding or subtracting zero, and multiplying or dividing by one, return `x`
+// promoted to real. FlatPPL real arithmetic has no signed zero.
 fn add(m: &mut Module, a: NodeId, b: NodeId) -> NodeId {
+    if is_zero(m, a) {
+        return promote(m, b);
+    }
+    if is_zero(m, b) {
+        return promote(m, a);
+    }
     graph::call(m, BuiltinId::Add, &[a, b])
 }
 fn sub(m: &mut Module, a: NodeId, b: NodeId) -> NodeId {
+    if is_zero(m, b) {
+        return promote(m, a);
+    }
     graph::call(m, BuiltinId::Sub, &[a, b])
 }
 fn mul(m: &mut Module, a: NodeId, b: NodeId) -> NodeId {
+    if is_one(m, a) {
+        return promote(m, b);
+    }
+    if is_one(m, b) {
+        return promote(m, a);
+    }
     graph::call(m, BuiltinId::Mul, &[a, b])
 }
 fn divide(m: &mut Module, a: NodeId, b: NodeId) -> NodeId {
+    if is_one(m, b) {
+        return promote(m, a);
+    }
     graph::call(m, BuiltinId::Divide, &[a, b])
+}
+
+/// `x` itself when its elements are real or complex, else `x / 1.0`. The
+/// integer arithmetic that follows would otherwise wrap where real arithmetic
+/// does not.
+fn promote(m: &mut Module, x: NodeId) -> NodeId {
+    if is_floating(m, x, 8) {
+        return x;
+    }
+    let one = lit(m, 1.0);
+    graph::call(m, BuiltinId::Divide, &[x, one])
+}
+
+fn is_zero(m: &Module, id: NodeId) -> bool {
+    matches!(m.node(id), Node::Lit(Scalar::Real(v)) if *v == 0.0)
+}
+
+fn is_one(m: &Module, id: NodeId) -> bool {
+    matches!(m.node(id), Node::Lit(Scalar::Real(v)) if *v == 1.0)
+}
+
+/// Whether the elements of `id` are real or complex. Then adding zero or
+/// multiplying by one changes neither the value nor the type. An integer or
+/// Boolean operand would be promoted. Nodes made here carry no type until
+/// inference runs, so the operations that build them decide.
+fn is_floating(m: &Module, id: NodeId, depth: usize) -> bool {
+    let floating = |ty: &Type| matches!(ty, Type::Scalar(ScalarType::Real | ScalarType::Complex));
+    if let Some(ty) = m.type_of(id) {
+        return match ty {
+            Type::Array { elem, .. } | Type::TVector { elem, .. } => floating(elem),
+            ty => floating(ty),
+        };
+    }
+    let Node::Call(c) = m.node(id) else {
+        return matches!(m.node(id), Node::Lit(Scalar::Real(_)));
+    };
+    let CallHead::Builtin(head) = c.head else {
+        return false;
+    };
+    match head {
+        BuiltinId::Divide | BuiltinId::Exp | BuiltinId::Log | BuiltinId::Sqrt => true,
+        BuiltinId::Add | BuiltinId::Sub | BuiltinId::Mul | BuiltinId::Neg => {
+            depth > 0 && c.args.iter().any(|&a| is_floating(m, a, depth - 1))
+        }
+        BuiltinId::Get => depth > 0 && is_floating(m, c.args[0], depth - 1),
+        BuiltinId::Ifelse => {
+            depth > 0
+                && c.args.len() == 3
+                && c.args[1..].iter().all(|&a| is_floating(m, a, depth - 1))
+        }
+        _ => false,
+    }
 }
 fn neg(m: &mut Module, a: NodeId) -> NodeId {
     graph::call(m, BuiltinId::Neg, &[a])
@@ -925,4 +1002,82 @@ pub(crate) fn residual_std_member(m: &Module, call: NodeId) -> Option<String> {
     m.binding_by_name(alias)
         .is_none()
         .then(|| format!("{}.{}", m.resolve(alias), m.resolve(member)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Fold = fn(&mut Module, NodeId) -> NodeId;
+
+    /// The six identity folds, each applied to an operand `x`.
+    const FOLDS: [(&str, Fold); 6] = [
+        ("0.0 + x", |m, x| {
+            let zero = lit(m, 0.0);
+            add(m, zero, x)
+        }),
+        ("x + 0.0", |m, x| {
+            let zero = lit(m, 0.0);
+            add(m, x, zero)
+        }),
+        ("x - 0.0", |m, x| {
+            let zero = lit(m, 0.0);
+            sub(m, x, zero)
+        }),
+        ("x / 1.0", |m, x| {
+            let one = lit(m, 1.0);
+            divide(m, x, one)
+        }),
+        ("1.0 * x", |m, x| {
+            let one = lit(m, 1.0);
+            mul(m, one, x)
+        }),
+        ("x * 1.0", |m, x| {
+            let one = lit(m, 1.0);
+            mul(m, x, one)
+        }),
+    ];
+
+    fn operand(m: &mut Module, ty: Option<ScalarType>) -> NodeId {
+        let name = m.intern("x");
+        let x = m.alloc(Node::Ref(Ref {
+            ns: RefNs::Local,
+            name,
+        }));
+        if let Some(ty) = ty {
+            m.set_type(x, Type::Scalar(ty));
+        }
+        x
+    }
+
+    fn is_promotion(m: &Module, id: NodeId, x: NodeId) -> bool {
+        matches!(m.node(id), Node::Call(c)
+            if c.head == CallHead::Builtin(BuiltinId::Divide)
+                && c.args[0] == x
+                && is_one(m, c.args[1]))
+    }
+
+    #[test]
+    fn identity_folds_return_a_floating_operand() {
+        for ty in [ScalarType::Real, ScalarType::Complex] {
+            for (name, fold) in FOLDS {
+                let mut m = Module::new();
+                let x = operand(&mut m, Some(ty));
+                assert_eq!(fold(&mut m, x), x, "{name} on {ty:?}");
+            }
+        }
+    }
+
+    /// Integer sums near the limit wrap, so the fold keeps the operand real.
+    #[test]
+    fn identity_folds_promote_an_operand_not_proven_real() {
+        for ty in [Some(ScalarType::Integer), Some(ScalarType::Boolean), None] {
+            for (name, fold) in FOLDS {
+                let mut m = Module::new();
+                let x = operand(&mut m, ty);
+                let folded = fold(&mut m, x);
+                assert!(is_promotion(&m, folded, x), "{name} on {ty:?}");
+            }
+        }
+    }
 }

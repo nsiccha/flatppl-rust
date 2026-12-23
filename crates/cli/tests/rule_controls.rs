@@ -241,13 +241,14 @@ fn portable_rule_masks_reach_the_measure_lowering_front_end() {
 #[cfg(feature = "stablehlo")]
 #[test]
 fn stablehlo_rule_masks_reach_the_cpu_scan_demand_planner() {
+    // Twelve steps keep the scans in a loop on the CPU target.
     let source = r#"seed = external(cartpow(reals, 2))
-xs = external(cartpow(reals, 5))
+xs = external(cartpow(reals, 12))
 terminal = scan((s, x) -> s .* x, seed, xs)
 step(s, x) = record(wanted = s.wanted + x, hidden = s.hidden * x)
 histories = scan(step, record(wanted = 0.0, hidden = 0.5), xs)
 inputs = (seed, xs)
-outputs = (terminal[5], histories.wanted)
+outputs = (terminal[12], histories.wanted)
 "#;
     let scratch = Scratch::new("scan-demand-rule-mask");
     let query = model(&scratch, "query.flatppl", source);
@@ -264,8 +265,8 @@ outputs = (terminal[5], histories.wanted)
 
     for (ir, history_type) in [
         (&regular, "tensor<1x2xf64>"),
-        (&terminal_kept, "tensor<5x2xf64>"),
-        (&all_kept, "tensor<5x2xf64>"),
+        (&terminal_kept, "tensor<12x2xf64>"),
+        (&all_kept, "tensor<12x2xf64>"),
     ] {
         let terminal_scan = ir
             .lines()

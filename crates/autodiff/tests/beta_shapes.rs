@@ -23,6 +23,11 @@ fn beta_shape_products_are_portable_for_both_tails_and_broadcasts() {
                 let mut derivative = differentiate(&module, &["a", "b", "x"]).unwrap();
                 prepare_source(&mut derivative);
                 let printed = flatppl_syntax::print(&derivative);
+                if !name.starts_with("log_") {
+                    assert!(
+                        printed.contains("betainc_grad_a") && printed.contains("betainc_grad_b")
+                    );
+                }
                 assert!(printed.len() < 1_000_000, "expanded Beta callback source");
                 let mut reparsed = flatppl_syntax::parse(&printed).unwrap();
                 assert_inferred(&mut reparsed);

@@ -76,6 +76,12 @@ fn generated_captures_refuse_crossed_graph_cuts_without_freezing_authored_inputs
         let source = format!(
             "x=external(reals)\nalias=x\nu=x*x\ny=external(reals)\nr=external(cartpow(reals,2))\nf=functionof(x+y,t=x)\ninputs=(y,alias,u,r)\noutputs=logdensityof(Normal(1.,2.),x)+logdensityof(Normal({mean},3.),y)+sum(f.(r))"
         );
+        let err = context.parse(&source, None, None).err().unwrap();
+        assert!(err.message.contains("boundary input `x` has fixed phase"));
+        // The derived square is no longer a fixed query input.
+        let source = source
+            .replace("x=external(reals)", "x=elementof(reals)")
+            .replace("inputs=(y,alias,u,r)", "inputs=(y,alias,r)");
         let module = context.parse(&source, None, None).unwrap();
         let before = module.compile(&EmitOptions::default()).unwrap().stablehlo;
         assert!(
@@ -99,7 +105,11 @@ fn generated_captures_refuse_crossed_graph_cuts_without_freezing_authored_inputs
             before
         );
     }
-    let module=context.parse("x=external(reals)\ny=external(reals)\nr=external(cartpow(reals,2))\nf=functionof(x+y,t=x)\ninputs=(x,y,r)\noutputs=logdensityof(Normal(5.,3.),y)+sum(f.(r))",None,None).unwrap();
+    let module=context.parse("x=elementof(reals)\ny=external(reals)\nr=external(cartpow(reals,2))\nf=functionof(x+y,t=x)\ninputs=(x,y,r)\noutputs=logdensityof(Normal(5.,3.),y)+sum(f.(r))",None,None).unwrap();
+    let single = context
+        .prepare_normal_coordinate_queries(&module, &[], "y", true, Dtype::F64)
+        .unwrap();
+    single.score.compile(&EmitOptions::default()).unwrap();
     let plan = context
         .prepare_normal_coordinates_queries(&module, &[], &[path("y", &[])], true, Dtype::F64)
         .unwrap();
@@ -109,4 +119,28 @@ fn generated_captures_refuse_crossed_graph_cuts_without_freezing_authored_inputs
             ..Default::default()
         })
         .unwrap();
+}
+
+#[test]
+fn a_fixed_derived_query_input_remains_a_separate_argument() {
+    let mut context = Context::default();
+    let module=context.parse("x=external(reals)\nu=x*x\ny=external(reals)\nz=elementof(reals)\nr=external(cartpow(reals,2))\nf=functionof(z+y,t=z)\ninputs=(y,u,r,z,x)\noutputs=logdensityof(Normal(u,3.),y)+sum(f.(r))",None,None).unwrap();
+    let plan = context
+        .prepare_normal_coordinates_queries(&module, &[], &[path("y", &[])], true, Dtype::F64)
+        .unwrap();
+    let score = plan
+        .score
+        .compile(&EmitOptions {
+            dtype: Dtype::F64,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        score
+            .inputs
+            .iter()
+            .map(|i| i.name.as_str())
+            .collect::<Vec<_>>(),
+        ["y", "u", "r", "z", "x"]
+    );
 }

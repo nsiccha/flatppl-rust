@@ -52,13 +52,19 @@ pub(crate) fn declared_input_types(inf: &Inferencer<'_, '_>, callee: NodeId) -> 
 /// ⊂ complexes`, a record's field order is part of its identity (§03), and a
 /// table's row count is part of its type. Anything undecided is compatible.
 fn incompatible(expected: &Type, actual: &Type) -> bool {
-    mismatched(expected, actual, true)
+    mismatched(expected, actual, Comparison::Input)
 }
 
-/// As [`incompatible`] when `strict`. Otherwise only shape and structure count:
-/// scalar kinds are not compared, and record fields and table columns match by
-/// name in any order.
-fn mismatched(expected: &Type, actual: &Type, strict: bool) -> bool {
+/// Inputs admit scalar inclusions. Summands may use either scalar kind, but
+/// their fields must agree in order (§03). A point binds its fields by name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Comparison {
+    Input,
+    Summand,
+    Point,
+}
+
+fn mismatched(expected: &Type, actual: &Type, mode: Comparison) -> bool {
     use Type::*;
     let rank = |kind: &flatppl_core::ScalarType| match kind {
         flatppl_core::ScalarType::Boolean => 0,
@@ -70,38 +76,41 @@ fn mismatched(expected: &Type, actual: &Type, strict: bool) -> bool {
         if a.len() != b.len() {
             return true;
         }
-        if strict {
+        if mode != Comparison::Point {
             return a
                 .iter()
                 .zip(b.iter())
-                .any(|((p, t), (q, u))| p != q || mismatched(t, u, strict));
+                .any(|((p, t), (q, u))| p != q || mismatched(t, u, mode));
         }
         a.iter().any(|(p, t)| match b.iter().find(|(q, _)| q == p) {
-            Some((_, u)) => mismatched(t, u, strict),
+            Some((_, u)) => mismatched(t, u, mode),
             None => true,
         })
     };
     match (expected, actual) {
-        (Tangent(a), Tangent(b)) | (Cotangent(a), Cotangent(b)) => mismatched(a, b, true),
+        (Tangent(a), Tangent(b)) | (Cotangent(a), Cotangent(b)) => incompatible(a, b),
         (Tangent(_) | Cotangent(_), other) | (other, Tangent(_) | Cotangent(_)) => {
             !matches!(other, Deferred | Failed(_) | Any | Var(_))
         }
-        (Scalar(want), Scalar(have)) => strict && rank(have) > rank(want),
+        (Scalar(want), Scalar(have)) => mode == Comparison::Input && rank(have) > rank(want),
         (Scalar(_), Array { .. } | TVector { .. } | Record(_) | Tuple(_) | Table { .. }) => true,
         (Array { .. } | TVector { .. }, Scalar(_) | Record(_) | Tuple(_) | Table { .. }) => true,
         (Record(_), Scalar(_) | Array { .. } | TVector { .. } | Tuple(_) | Table { .. }) => true,
         (Tuple(_), Scalar(_) | Array { .. } | TVector { .. } | Record(_) | Table { .. }) => true,
         (Table { .. }, Scalar(_) | Array { .. } | TVector { .. } | Record(_) | Tuple(_)) => true,
+        (Array { .. }, TVector { .. }) | (TVector { .. }, Array { .. }) => {
+            mode == Comparison::Summand
+        }
         (Array { shape: a, elem: x }, Array { shape: b, elem: y }) => {
             a.len() != b.len()
                 || a.iter().zip(b.iter()).any(|pair| match pair {
                     (Dim::Static(p), Dim::Static(q)) => p != q,
                     _ => false,
                 })
-                || mismatched(x, y, strict)
+                || mismatched(x, y, mode)
         }
         (TVector { len: a, elem: x }, TVector { len: b, elem: y }) => {
-            matches!((a, b), (Dim::Static(p), Dim::Static(q)) if p != q) || mismatched(x, y, strict)
+            matches!((a, b), (Dim::Static(p), Dim::Static(q)) if p != q) || mismatched(x, y, mode)
         }
         (Record(a), Record(b)) => fields(a, b),
         (
@@ -115,10 +124,7 @@ fn mismatched(expected: &Type, actual: &Type, strict: bool) -> bool {
             },
         ) => matches!((p, q), (Dim::Static(m), Dim::Static(n)) if m != n) || fields(a, b),
         (Tuple(a), Tuple(b)) => {
-            a.len() != b.len()
-                || a.iter()
-                    .zip(b.iter())
-                    .any(|(t, u)| mismatched(t, u, strict))
+            a.len() != b.len() || a.iter().zip(b.iter()).any(|(t, u)| mismatched(t, u, mode))
         }
         _ => false,
     }
@@ -242,6 +248,33 @@ pub(crate) fn refuse_bad_likelihood_point(
     check_point_types(inf, name, what, at, &interface, &declared, &point_ty)
 }
 
+/// Summands can have different supports within a common variate space.
+/// A deferred dimension in the first summand may hide a later mismatch.
+pub(crate) fn refuse_mismatched_summands(
+    inf: &mut Inferencer<'_, '_>,
+    args: &[ArgInfo],
+) -> Option<Type> {
+    for (i, (at, ty, _)) in args.iter().enumerate() {
+        let Type::Measure { domain, .. } = ty else {
+            continue;
+        };
+        for (_, other, _) in &args[..i] {
+            if let Type::Measure { domain: prior, .. } = other
+                && mismatched(prior, domain, Comparison::Summand)
+            {
+                let message = format!(
+                    "`superpose` requires a common variate space (spec §06), got {} and {}",
+                    show(inf, prior),
+                    show(inf, domain),
+                );
+                inf.diags.push(crate::Diagnostic::error_at(*at, message));
+                return Some(Type::Failed("incompatible variate spaces".into()));
+            }
+        }
+    }
+    None
+}
+
 /// `densityof(M, x)` and `logdensityof(M, x)` evaluate the density of `M` at a
 /// point of its variate space (spec §06), and `logdensityof.(M, grid)` does so at
 /// each grid element. A point whose shape or structure no variate of `M` has is a
@@ -262,7 +295,7 @@ pub(crate) fn refuse_point_outside_variate(
     // Shape and structure only. A point of another scalar kind, like 2.5 for a
     // Poisson, lies outside the support and has density zero (§08), and the
     // engines bind a record point's fields by name.
-    if !mismatched(domain, point, false) {
+    if !mismatched(domain, point, Comparison::Point) {
         return None;
     }
     let message = format!(
@@ -287,7 +320,7 @@ pub(crate) fn refuse_observation_outside_variate(
     observation: &ArgInfo,
 ) -> Option<Type> {
     let (at, observed, _) = observation;
-    if !mismatched(obstype, observed, false) {
+    if !mismatched(obstype, observed, Comparison::Point) {
         return None;
     }
     let message = format!(

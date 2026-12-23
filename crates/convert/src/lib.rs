@@ -199,6 +199,16 @@ impl<'m> Builder<'m> {
 
     /// Sum a matrix's rows while retaining its columns (spec §04 aggregate).
     pub fn column_sums(&mut self, matrix: NodeId) -> NodeId {
+        self.matrix_reduction("sum", matrix, false)
+    }
+
+    /// Multiply each row's entries while retaining the rows (spec §04 aggregate).
+    pub fn row_products(&mut self, matrix: NodeId) -> NodeId {
+        self.matrix_reduction("prod", matrix, true)
+    }
+
+    /// `aggregate(reduction, [.row] or [.col], matrix[.row, .col])`.
+    fn matrix_reduction(&mut self, reduction: &str, matrix: NodeId, keep_rows: bool) -> NodeId {
         let mut axis = |name: &str| {
             let name = self.sym(name);
             self.m.alloc(Node::Axis(Axis {
@@ -209,9 +219,9 @@ impl<'m> Builder<'m> {
         let row = axis("row");
         let col = axis("col");
         let cell = self.call("get", &[matrix, row, col]);
-        let outputs = self.array(&[col]);
-        let sum = self.call_head("sum");
-        self.call("aggregate", &[sum, outputs, cell])
+        let outputs = self.array(&[if keep_rows { row } else { col }]);
+        let reduction = self.call_head(reduction);
+        self.call("aggregate", &[reduction, outputs, cell])
     }
 
     /// Stamp the module with `flatppl_compat = "<version>"` (spec §11: an ordinary
@@ -312,6 +322,13 @@ impl<'m> Builder<'m> {
             cand = format!("{base}_{i}");
             i += 1;
         }
+    }
+
+    /// Like [`Self::bind_unique_doc`] with no doc-comment.
+    pub fn bind_unique(&mut self, desired: &str, rhs: NodeId) -> String {
+        let name = self.alloc_name(desired);
+        self.bind(&name, rhs);
+        name
     }
 
     /// [`Self::alloc_name`] + [`Self::bind_doc`]: bind `rhs` under a clash-free name derived

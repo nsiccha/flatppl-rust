@@ -23,7 +23,7 @@ mod v03;
 use flatppl_core::Module;
 use flatppl_syntax::{Syntax, parse, print_with};
 
-/// Policy for the fixed constants omitted from some ROOT analysis selections.
+/// Strict HS3 validation or the documented, reported ROOT compatibility rules.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum Hs3Mode {
     #[default]
@@ -36,19 +36,19 @@ pub enum Hs3Mode {
 pub struct Diagnostic {
     pub path: String,
     pub message: String,
-    root_default: bool,
+    root_compatible: bool,
 }
 impl Diagnostic {
     fn error(path: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             path: path.into(),
             message: message.into(),
-            root_default: false,
+            root_compatible: false,
         }
     }
     fn fallback(path: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
-            root_default: true,
+            root_compatible: true,
             ..Self::error(path, message)
         }
     }
@@ -59,7 +59,7 @@ impl std::fmt::Display for Diagnostic {
     }
 }
 
-/// Converted model and the ROOT defaults actually used during conversion.
+/// Converted model and the ROOT compatibility warnings from conversion.
 pub struct Hs3Conversion {
     pub module: Module,
     pub warnings: Vec<Diagnostic>,
@@ -80,6 +80,24 @@ pub fn read_hs3_with(source: &str, mode: Hs3Mode) -> Result<Hs3Conversion> {
     let mut result = native(reader::parse(source)?, mode)?;
     result.module = validate_round_trip(result.module)?;
     Ok(result)
+}
+
+/// Convert an HS3 0.3 workspace into a main module and its relative data files.
+/// The caller can write these members to a directory or a FlatPPL ZIP.
+pub fn read_hs3_workspace(
+    source: &str,
+    mode: Hs3Mode,
+) -> Result<(Hs3Conversion, std::collections::BTreeMap<String, Vec<u8>>)> {
+    let value = reader::parse(source)?;
+    if matches!(reader::version(&value)?, reader::Version::Legacy) {
+        return Err(Error::Unsupported(
+            "workspace export requires HS3 0.3".into(),
+        ));
+    }
+    let mut files = std::collections::BTreeMap::new();
+    let mut result = v03::convert(&value, mode, Some(&mut files))?;
+    result.module = validate_round_trip(result.module)?;
+    Ok((result, files))
 }
 
 /// Validate that a freshly built module survives a print-then-reparse round
@@ -174,7 +192,7 @@ pub fn read_hs3_unchecked(json: &str) -> Result<Module> {
     Ok(native(reader::parse(json)?, Hs3Mode::default())?.module)
 }
 
-fn native(value: serde_json::Value, mode: Hs3Mode) -> Result<Hs3Conversion> {
+fn native(mut value: serde_json::Value, mode: Hs3Mode) -> Result<Hs3Conversion> {
     if value.get("channels").is_some() {
         return Err(Error::Unsupported(
             "this looks like a pyhf workspace (top-level `channels` present); \
@@ -183,6 +201,9 @@ fn native(value: serde_json::Value, mode: Hs3Mode) -> Result<Hs3Conversion> {
         ));
     }
     match reader::version(&value)? {
+        reader::Version::Legacy if reader::upgrade_root_response(&mut value) => {
+            v03::convert(&value, mode, None)
+        }
         reader::Version::Legacy => {
             let legacy_analyses = value_has_analyses(&value);
             let module = convert::document_to_module(&serde_json::from_value(value)?)?;
@@ -192,7 +213,7 @@ fn native(value: serde_json::Value, mode: Hs3Mode) -> Result<Hs3Conversion> {
                 legacy_analyses,
             })
         }
-        reader::Version::V03 => v03::convert(&value, mode),
+        reader::Version::V03 => v03::convert(&value, mode, None),
     }
 }
 

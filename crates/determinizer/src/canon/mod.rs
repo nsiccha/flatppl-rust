@@ -10,8 +10,9 @@ use flatppl_core::{Module, Symbol};
 
 pub(crate) use flatppl_core::graph::retain_reachable;
 mod flatten;
-pub(crate) use flatten::{project, project_tuple};
+pub(crate) use flatten::{authored_container, project, project_tuple};
 mod fold;
+pub(crate) use fold::folded_scalar;
 mod inline;
 pub(crate) use inline::{
     expand_composed_call, inline_expression, inline_user_calls, normalize_call_wrappers,
@@ -104,7 +105,7 @@ pub fn resolve_fixed_values(m: &mut Module) {
     loop {
         let changed = fold::const_fold(m)
             | fold::resolve_alias_refs(m)
-            | inline::inline_user_calls(m)
+            | inline::inline_functions(m)
             | flatten::flatten_structural(m);
         if !changed {
             break;

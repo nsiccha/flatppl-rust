@@ -155,7 +155,7 @@ fn hermitian_part(
         let bar = math::symmetric(m, bar);
         let transformed = product(m, vt, bar);
         let transformed = product(m, transformed, vectors);
-        let values = graph::call(m, BuiltinId::Diag, &[transformed]);
+        let values = graph::main_diagonal(m, transformed);
         let values = guarded(m, values, simple);
         if !with_vectors {
             return values;
@@ -231,7 +231,7 @@ fn extremum_part(
     let result = if forward {
         let transformed = product(m, inverse, bar);
         let transformed = product(m, transformed, vectors);
-        let rates = graph::call(m, BuiltinId::Diag, &[transformed]);
+        let rates = graph::main_diagonal(m, transformed);
         math::dot(m, rates, selector)
     } else {
         let weights = product(m, bar, selector);

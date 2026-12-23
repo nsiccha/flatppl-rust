@@ -145,7 +145,12 @@ fn scalar_param(e: &mut Emitter, p: &Params, name: &str) -> Result<Value, EmitEr
     Ok(value)
 }
 
-fn predictors(e: &mut Emitter, p: &Params, family: Family) -> Result<(Value, u64), EmitError> {
+fn predictors(
+    e: &mut Emitter,
+    p: &Params,
+    family: Family,
+    selected_rows: Option<&Value>,
+) -> Result<(Value, u64), EmitError> {
     let x = p.get(e, "x")?;
     let xd = dimensions(e, p, &x, 2, "x")?;
     let beta = p.get(e, "beta")?;
@@ -178,7 +183,7 @@ fn predictors(e: &mut Emitter, p: &Params, family: Family) -> Result<(Value, u64
         let alpha = e.reshape_cell(&alpha, MlirTy::Ranked(vec![Some(1), Some(ad[0])]));
         return Ok((e.add(&xb, &alpha), xd[0]));
     }
-    let xb = e.matvec(&x, &beta);
+    let xb = e.matvec(selected_rows.unwrap_or(&x), &beta);
     if family == Family::Ordered {
         let cuts = p.get(e, "cutpoints")?;
         let cd = dimensions(e, p, &cuts, 1, "cutpoints")?;
@@ -288,7 +293,13 @@ fn finish(e: &mut Emitter, supported: &Value, rows: &Value) -> Value {
 }
 
 fn score(e: &mut Emitter, p: &Params, y: &Value, family: Family) -> Result<Value, EmitError> {
-    let (eta, n) = predictors(e, p, family)?;
+    let grouped = if family == Family::Bernoulli && e.sufficient_statistics {
+        let x = p.get(e, "x")?;
+        e.bernoulli_regression_rows(&x, y)
+    } else {
+        None
+    };
+    let (eta, n) = predictors(e, p, family, grouped.as_ref().map(|(x, _, _)| x))?;
     let yd = dimensions(e, p, y, 1, "response")?;
     if yd != [n] {
         return Err(EmitError::at(
@@ -303,8 +314,9 @@ fn score(e: &mut Emitter, p: &Params, y: &Value, family: Family) -> Result<Value
         return ordered_density(e, p, y, &eta);
     }
     if family == Family::Bernoulli {
-        if let Some(score) = e.reduce_regression_design(&eta, y) {
-            return Ok(score);
+        if let Some((_, hits, misses)) = grouped {
+            let scores = super::binomial_logit_score(e, &eta, &hits, &misses);
+            return Ok(e.reduce_sum_last_axis(&scores));
         }
         // The arithmetic of the broadcast law `Bernoulli.(invlogit.(eta))`.
         let one = e.scalar(1.0);
@@ -856,7 +868,7 @@ fn ordered_density_batched(
 }
 
 fn sample(e: &mut Emitter, p: &Params, family: Family) -> Result<Value, EmitError> {
-    let (eta, rows) = predictors(e, p, family)?;
+    let (eta, rows) = predictors(e, p, family, None)?;
     let outer = e.batch_shape();
     let batch = outer.as_ref().map(|s| s.iter().product::<u64>());
     let lanes = rows * batch.unwrap_or(1);

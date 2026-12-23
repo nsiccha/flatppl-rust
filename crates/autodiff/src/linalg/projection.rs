@@ -119,7 +119,7 @@ pub(crate) fn projection_part(
     let value = if forward {
         let x = product(m, inv, bar);
         let x = product(m, x, v);
-        graph::call(m, BuiltinId::Diag, &[x])
+        graph::main_diagonal(m, x)
     } else {
         // For a real perturbation the real/imag projection commutes with
         // the bilinear trace pairing without conjugating the eigenbasis.
@@ -226,7 +226,7 @@ impl Eigenbasis {
         let valid = graph::call(m, BuiltinId::Land, &[self.simple, phase.valid]);
         let real_dot = |m: &mut Module, x| {
             let inner = product(m, vh, x);
-            graph::call(m, BuiltinId::Diag, &[inner])
+            graph::main_diagonal(m, inner)
         };
         if forward {
             let transformed = product(m, self.inverse, bar);

@@ -124,18 +124,14 @@ pub(super) fn check_types(module: &Module, step: &Step<'_>) -> Result<(), Error>
 }
 
 fn triangular_flags(module: &Module, args: &[NodeId]) -> Option<(bool, bool)> {
-    let [_, _, flags @ ..] = args else {
+    let &[_, _, lower, unit] = args else {
         return None;
     };
-    let flag = |index, default| match flags.get(index) {
-        Some(&node) => match module.node(resolve_ref(module, node).0) {
-            Node::Lit(Scalar::Bool(value)) => Some(*value),
-            _ => None,
-        },
-        None => Some(default),
+    let flag = |node| match module.node(resolve_ref(module, node).0) {
+        Node::Lit(Scalar::Bool(value)) => Some(*value),
+        _ => None,
     };
-    (flags.len() <= 2).then_some(())?;
-    Some((flag(0, true)?, flag(1, false)?))
+    Some((flag(lower)?, flag(unit)?))
 }
 
 fn user_call(module: &mut Module, callee: NodeId, args: &[NodeId]) -> NodeId {

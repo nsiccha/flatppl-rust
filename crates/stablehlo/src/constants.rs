@@ -12,6 +12,10 @@ pub(super) type Constant = flatppl_core::Packed;
 // Bound newly materialized fixed tables and remembered index vectors.
 pub(super) const MAX_FOLDED_ELEMENTS: usize = 4096;
 
+pub(super) fn log_choose(n: i64, k: i64) -> f64 {
+    libm::lgamma(n as f64 + 1.0) - libm::lgamma(k as f64 + 1.0) - libm::lgamma((n - k) as f64 + 1.0)
+}
+
 impl Emitter<'_> {
     /// Read statically valid scalar posterior parameters at reporting precision.
     /// Runtime data and vector parameters keep the symbolic family in the report.
@@ -266,9 +270,7 @@ impl Emitter<'_> {
                 let result = if k < 0 || k > n {
                     0.0
                 } else {
-                    libm::lgamma(n as f64 + 1.0)
-                        - libm::lgamma(k as f64 + 1.0)
-                        - libm::lgamma((n - k) as f64 + 1.0)
+                    log_choose(n, k)
                 };
                 Some(Scalar::Real(result))
             })
@@ -410,7 +412,7 @@ impl Emitter<'_> {
     }
 
     /// Retain a fixed array element through the slice used by scalar indexing.
-    pub(super) fn fold_extract(&mut self, a: &Value, starts: &[u64], ty: MlirTy) -> Option<Value> {
+    pub(crate) fn fold_extract(&mut self, a: &Value, starts: &[u64], ty: MlirTy) -> Option<Value> {
         if element_count(&ty) != Some(1) {
             return None;
         }
@@ -423,6 +425,161 @@ impl Emitter<'_> {
             })?;
         let value = self.fixed_scalar_at(a, index)?;
         self.folded_constant(vec![value], ty, self.axes_of(a))
+    }
+
+    /// The mask of one update point: per selected axis, its positions equal to
+    /// the coordinate. At a fixed point a literal replaces it when the literal is
+    /// shorter than the text the comparisons add, counting shared lines as free.
+    pub(crate) fn one_point_mask(
+        &mut self,
+        dims: &[u64],
+        selected: &[usize],
+        coordinates: &[(Value, Option<usize>)],
+        zero: &Value,
+    ) -> Value {
+        let mut trial = self.clone();
+        let before = trial.body.len();
+        let compared = trial.compared_point_mask(selected, coordinates, zero);
+        if let Some(line) = self.fixed_point_literal(dims, selected, coordinates)
+            && line.len() + 24 < trial.body.len() - before
+        {
+            // Not recorded as fixed data: no other fold may read the mask.
+            let ssa = self.pure(line);
+            return Value {
+                ssa,
+                ty: zero.ty.clone(),
+                elem: ElemKind::Bool,
+            };
+        }
+        *self = trial;
+        compared
+    }
+
+    fn compared_point_mask(
+        &mut self,
+        selected: &[usize],
+        coordinates: &[(Value, Option<usize>)],
+        zero: &Value,
+    ) -> Value {
+        let mut mask: Option<Value> = None;
+        for (&axis, (index, _)) in selected.iter().zip(coordinates) {
+            let positions = self.axis_indices(zero, axis);
+            let index = self.broadcast_in_dim(index, &[], zero.ty.clone());
+            let hit = self.compare("EQ", &positions, &index);
+            mask = Some(match mask {
+                Some(previous) => self.and(&previous, &hit),
+                None => hit,
+            });
+        }
+        mask.expect("a selected axis")
+    }
+
+    /// The constant line of a fixed point's mask, if every coordinate is fixed.
+    fn fixed_point_literal(
+        &self,
+        dims: &[u64],
+        selected: &[usize],
+        coordinates: &[(Value, Option<usize>)],
+    ) -> Option<String> {
+        let point = coordinates
+            .iter()
+            .zip(selected)
+            .map(|((index, _), &axis)| {
+                let c = usize::try_from(self.constant_int(index)?).ok()?;
+                (c < usize::try_from(dims[axis]).ok()?).then_some((axis, c))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let ty = MlirTy::Ranked(dims.iter().map(|&d| Some(d)).collect());
+        let count = element_count(&ty)?;
+        if count > MAX_FOLDED_ELEMENTS {
+            return None;
+        }
+        let cells: Vec<Scalar> = (0..count)
+            .map(|i| {
+                let at = coordinates_of(&ty, i)?;
+                Some(Scalar::Bool(point.iter().all(|&(axis, c)| at[axis] == c)))
+            })
+            .collect::<Option<_>>()?;
+        let literal = dense_literal(&cells, shape(&ty))?;
+        Some(format!(
+            "stablehlo.constant dense<{literal}> : {}",
+            super::render_i1(&ty)
+        ))
+    }
+
+    /// A scatter-add of fixed updates at fixed coordinates. Coordinate `k`
+    /// gives operand axis `selected[k]`, constant or varying along one non-window
+    /// update axis. The other operand axes follow the `window` update axes.
+    pub(crate) fn fold_scatter(
+        &mut self,
+        dims: &[u64],
+        selected: &[usize],
+        coordinates: &[(Value, Option<usize>)],
+        window: &[usize],
+        updates: &Value,
+    ) -> Option<Value> {
+        let cells = usize::try_from(dims.iter().product::<u64>()).ok()?;
+        let update_dims: Vec<usize> = shape(&updates.ty)
+            .iter()
+            .map(|d| usize::try_from((*d)?).ok())
+            .collect::<Option<_>>()?;
+        let count: usize = update_dims.iter().product();
+        if cells > MAX_FOLDED_ELEMENTS || count > MAX_FOLDED_ELEMENTS {
+            return None;
+        }
+        let at = |data: &Constant, i: usize| data.get(if data.len() == 1 { 0 } else { i });
+        let values = self.constants.get(&updates.ssa)?.clone();
+        if values.len() != 1 && values.len() != count {
+            return None;
+        }
+        let indices: Vec<Constant> = coordinates
+            .iter()
+            .map(|(c, _)| self.constants.get(&c.ssa).cloned())
+            .collect::<Option<_>>()?;
+        let mut sums = vec![0.0f64; cells];
+        let mut ints = vec![0i64; cells];
+        for u in 0..count {
+            // Row-major digits of `u` over the update axes.
+            let mut rest = u;
+            let mut digits = vec![0usize; update_dims.len()];
+            for (axis, &n) in update_dims.iter().enumerate().rev() {
+                digits[axis] = rest % n;
+                rest /= n;
+            }
+            let along: Vec<usize> = (0..update_dims.len())
+                .filter(|a| !window.contains(a))
+                .map(|a| digits[a])
+                .collect();
+            let mut windows = window.iter().map(|&a| digits[a]);
+            let mut cell = 0usize;
+            for (axis, &n) in dims.iter().enumerate() {
+                let coordinate = match selected.iter().position(|&s| s == axis) {
+                    Some(k) => {
+                        let i = coordinates[k].1.map_or(0, |p| along[p]);
+                        match at(&indices[k], i)? {
+                            Scalar::Int(i) => {
+                                usize::try_from(i).ok().filter(|&i| (i as u64) < n)?
+                            }
+                            _ => return None,
+                        }
+                    }
+                    None => windows.next()?,
+                };
+                cell = cell * usize::try_from(n).ok()? + coordinate;
+            }
+            match at(&values, u)? {
+                Scalar::Real(x) => sums[cell] += x,
+                Scalar::Int(i) => ints[cell] = ints[cell].checked_add(i)?,
+                _ => return None,
+            }
+        }
+        let result = if updates.elem == ElemKind::Int {
+            ints.into_iter().map(Scalar::Int).collect()
+        } else {
+            sums.into_iter().map(Scalar::Real).collect()
+        };
+        let ty = MlirTy::Ranked(dims.iter().map(|&d| Some(d)).collect());
+        self.folded_constant(result, ty, Axes::default())
     }
 
     pub(super) fn fold_vector(&mut self, elems: &[Value], ty: MlirTy, axes: Axes) -> Option<Value> {

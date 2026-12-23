@@ -134,26 +134,55 @@ impl Emitter<'_> {
         Some(result)
     }
 
-    /// A §09 Bernoulli regression on a fixed design counts its rows the same
-    /// way. `z` is the emitted linear predictor, `y` the fixed response.
-    pub(crate) fn reduce_regression_design(&mut self, z: &Value, y: &Value) -> Option<Value> {
-        if self.target != crate::Target::Cpu
-            || self.fold_design_scans
+    /// Select fixed rows before applying a shared GLM coefficient vector.
+    pub(crate) fn bernoulli_regression_rows(
+        &mut self,
+        x: &Value,
+        y: &Value,
+    ) -> Option<(Value, Value, Value)> {
+        let [Some(rows), Some(width)] = shape(&x.ty) else {
+            return None;
+        };
+        if self.fold_design_scans
             || !self.call_frame.is_empty()
-            || !matches!(element_count(&y.ty), Some(2..=MAX_FOLDED_ELEMENTS))
+            || self.batch_rank(x) != 0
             || self.batch_rank(y) != 0
-            || self.batch_rank(z) != 0
+            || shape(&y.ty) != [Some(*rows)]
+            || !matches!(element_count(&y.ty), Some(2..=MAX_FOLDED_ELEMENTS))
             || self.fixed_scalar_at(y, 0).is_none()
         {
             return None;
         }
-        self.count_bernoulli_rows(z, y)
+        let (rows, width) = (usize::try_from(*rows).ok()?, *width);
+        let mut design = Design::default();
+        design.fixed_rows(self, x, rows, usize::try_from(width).ok()?)?;
+        let (indices, hits, misses) = self.bernoulli_partition(&design, y, rows)?;
+        let ty = MlirTy::Ranked(vec![shape(&indices.ty)[0], Some(width)]);
+        let representatives = self.fold_gather_cells(x, &indices, ty, self.axes_of(x))?;
+        Some((representatives, hits, misses))
     }
 
     fn count_bernoulli_rows(&mut self, z: &Value, y: &Value) -> Option<Value> {
         let rows = element_count(&y.ty)?;
         let mut design = Design::default();
         design.visit(self, z, rows)?;
+        let (indices, hits, misses) = self.bernoulli_partition(&design, y, rows)?;
+        let flat = self.reshape_axes(
+            z,
+            MlirTy::Ranked(vec![Some(rows as u64)]),
+            self.axes_of(&indices),
+        );
+        let reps = self.gather(&flat, &indices, 0);
+        let scores = crate::registry::binomial_logit_score(self, &reps, &hits, &misses);
+        Some(self.reduce_sum(&scores))
+    }
+
+    fn bernoulli_partition(
+        &mut self,
+        design: &Design,
+        y: &Value,
+        rows: usize,
+    ) -> Option<(Value, Value, Value)> {
         if design.columns.is_empty() {
             return None;
         }
@@ -197,10 +226,7 @@ impl Emitter<'_> {
             .collect();
         let hits = self.folded_constant(hits, ty.clone(), axes.clone())?;
         let misses = self.folded_constant(misses, ty.clone(), axes.clone())?;
-        let indices = self.folded_constant(indices, ty, axes.clone())?;
-        let flat = self.reshape_axes(z, MlirTy::Ranked(vec![Some(rows as u64)]), axes);
-        let reps = self.gather(&flat, &indices, 0);
-        let scores = crate::registry::binomial_logit_score(self, &reps, &hits, &misses);
-        Some(self.reduce_sum(&scores))
+        let indices = self.folded_constant(indices, ty, axes)?;
+        Some((indices, hits, misses))
     }
 }

@@ -50,6 +50,11 @@ impl Layout {
         if ty.has_real_components() {
             components.push(node);
             Ok(Self::Component)
+        } else if matches!(ty, Type::Any | Type::Deferred | Type::Var(_)) {
+            Err(Error::new(
+                Some(node),
+                "the differentiated value has no inferred type",
+            ))
         } else {
             let zero = ty.tuple_tangent_component().ok_or_else(|| {
                 Error::new(Some(node), "unsupported discrete derivative component")
@@ -282,17 +287,152 @@ fn sites(module: &Module) -> Vec<(NodeId, Option<NodeId>)> {
 /// Replace the graph requests in an inferred module with ordinary FlatPPL expressions.
 /// The module can contain arbitrary bindings; its query signature is preserved.
 pub fn lower_graph_requests(module: &Module) -> Result<Module, Error> {
-    lower_requests(module, false)
+    lower_graph_requests_with(module, &LoweringOptions::default(), &Default::default())
 }
 
-pub(super) fn lower_requests(module: &Module, preserve_draws: bool) -> Result<Module, Error> {
+/// Lower graph requests in a module prepared with these options and rules.
+/// A nested product is prepared again with them after its inner products are lowered.
+pub fn lower_graph_requests_with(
+    module: &Module,
+    options: &LoweringOptions<'_>,
+    rules: &flatppl_determinizer::RulePolicy,
+) -> Result<Module, Error> {
+    lower_requests(module, false, options, rules)
+}
+
+pub(super) fn lower_requests(
+    module: &Module,
+    preserve_draws: bool,
+    options: &LoweringOptions<'_>,
+    rules: &flatppl_determinizer::RulePolicy,
+) -> Result<Module, Error> {
     if !has_graph_requests(module) {
         return Ok(module.clone());
     }
-    let occurrences = sites(module);
-    if occurrences.is_empty() {
-        return Ok(module.clone());
+    // Later rounds allocate new nodes. Report only nodes of the caller's module.
+    let located = |node: Option<NodeId>| node.filter(|node| node.index() < module.node_count());
+    let mut current = std::borrow::Cow::Borrowed(module);
+    // A product on a differentiated path is ordinary FlatPPL once it is lowered.
+    // Lower inner products first and differentiate their expressions.
+    for _ in 0..DEFAULT_MAX_DEPTH {
+        let occurrences = sites(&current);
+        if occurrences.is_empty() {
+            return Ok(current.into_owned());
+        }
+        let deferred = nested(&current, &occurrences);
+        if deferred.is_empty() {
+            return lower_round(&current, occurrences, preserve_draws).map_err(|mut error| {
+                error.node = located(error.node);
+                error
+            });
+        }
+        let ready: Vec<_> = occurrences
+            .into_iter()
+            .filter(|(site, _)| !deferred.contains(site))
+            .collect();
+        let mut next = lower_round(&current, ready, preserve_draws).map_err(|mut error| {
+            error.node = located(error.node);
+            error
+        })?;
+        if let Some(diagnostic) = flatppl_infer::infer(&mut next)
+            .into_iter()
+            .find(|d| d.severity == flatppl_infer::Severity::Error)
+        {
+            return Err(Error::new(located(diagnostic.node), diagnostic.message));
+        }
+        // Lowered bodies and queries can now be applied and lowered like any other.
+        let roots: Vec<_> = next.bindings().map(|(_, binding)| binding.name).collect();
+        let next = flatppl_determinizer::prepare_graph_requests(
+            &next,
+            &flatppl_infer::ModuleBundle::new(),
+            Some(&roots),
+            options,
+            rules,
+        )
+        .map_err(|error| Error::new(located(Some(error.node)), error.reason))?;
+        current = std::borrow::Cow::Owned(next);
     }
+    Err(Error::new(
+        None,
+        "nested derivatives exceed the expression depth limit",
+    ))
+}
+
+fn is_product(module: &Module, node: NodeId) -> bool {
+    graph::expect_call(module, node, BuiltinId::Jvp).is_some()
+        || graph::expect_call(module, node, BuiltinId::Vjp).is_some()
+}
+
+// Every node a root reads, through bindings and callable bodies.
+fn reachable(module: &Module, roots: &[NodeId]) -> HashSet<NodeId> {
+    let mut seen = HashSet::new();
+    let mut work = roots.to_vec();
+    while let Some(node) = work.pop() {
+        if !seen.insert(node) {
+            continue;
+        }
+        if let Node::Ref(Ref {
+            ns: RefNs::SelfMod,
+            name,
+        }) = module.node(node)
+            && let Some(binding) = module.alias_target(*name)
+        {
+            work.push(module.binding(binding).rhs);
+        }
+        module.for_each_child(node, |child| work.push(child));
+    }
+    seen
+}
+
+/// The sites to keep for a later round: each product whose value or direction
+/// reads another product, and each wrapper an unlowered product still needs.
+fn nested(module: &Module, occurrences: &[(NodeId, Option<NodeId>)]) -> HashSet<NodeId> {
+    let products: HashSet<_> = occurrences
+        .iter()
+        .map(|&(site, _)| site)
+        .filter(|&site| is_product(module, site))
+        .collect();
+    let operands = |site: NodeId| {
+        let Node::Call(call) = module.node(site) else {
+            unreachable!()
+        };
+        call.args.to_vec()
+    };
+    let mut deferred: HashSet<_> = products
+        .iter()
+        .copied()
+        .filter(|&site| {
+            reachable(module, &operands(site))
+                .iter()
+                .any(|node| products.contains(node))
+        })
+        .collect();
+    if deferred.is_empty() {
+        return deferred;
+    }
+    // A later product needs its tangent-typed direction for re-inference.
+    let directions: Vec<_> = deferred.iter().map(|&site| operands(site)[1]).collect();
+    let directions = reachable(module, &directions);
+    for &(site, _) in occurrences {
+        if products.contains(&site) {
+            continue;
+        }
+        if directions.contains(&site)
+            || reachable(module, &operands(site))
+                .iter()
+                .any(|node| deferred.contains(node))
+        {
+            deferred.insert(site);
+        }
+    }
+    deferred
+}
+
+fn lower_round(
+    module: &Module,
+    occurrences: Vec<(NodeId, Option<NodeId>)>,
+    preserve_draws: bool,
+) -> Result<Module, Error> {
     let promoted = promoted(module);
     let mut prepared = module.clone();
     let mut transforms = HashMap::new();
@@ -300,6 +440,7 @@ pub(super) fn lower_requests(module: &Module, preserve_draws: bool) -> Result<Mo
     let mut group_index = HashMap::new();
     let mut replacements = HashMap::new();
 
+    let lowered: HashSet<_> = occurrences.iter().map(|&(site, _)| site).collect();
     for (site, scope) in occurrences {
         let Node::Call(call) = module.node(site) else {
             unreachable!()
@@ -382,7 +523,12 @@ pub(super) fn lower_requests(module: &Module, preserve_draws: bool) -> Result<Mo
             )?;
             for (&draw, &transport) in &expansions {
                 flatppl_infer::annotate_rebuilt(&mut prepared, transport);
-                group.boundary.passive.insert(transforms[&draw].1);
+                let transport = &transforms[&draw];
+                group.boundary.passive.insert(transport.reference);
+                group
+                    .boundary
+                    .passive
+                    .extend(transport.held.iter().copied());
             }
             group.expansions.extend(expansions);
         }
@@ -412,6 +558,18 @@ pub(super) fn lower_requests(module: &Module, preserve_draws: bool) -> Result<Mo
         .symbol("outputs")
         .and_then(|n| prepared.binding_by_name(n));
     let mut emitter = Emitter::new(&prepared, &promoted, output);
+    emitter.independent = (0..module.node_count())
+        .map(NodeId::from_usize)
+        .filter(|&node| is_product(module, node) && !lowered.contains(&node))
+        .filter_map(|node| match module.node(node) {
+            Node::Call(call) => match &call.inputs {
+                Some(Inputs::Spec(entries)) => Some(entries.iter().map(|(_, source)| source.name)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .flatten()
+        .collect();
     // Keep expressions with local operands inside their enclosing callable.
     emitter.inline = true;
     for (group, (plan, roots)) in groups.iter().zip(plans) {
@@ -423,8 +581,29 @@ pub(super) fn lower_requests(module: &Module, preserve_draws: bool) -> Result<Mo
             realizations.entry(binding.rhs).or_insert(binding.name);
         }
     }
-    for (draw, (transport, reference)) in transforms {
-        if preserve_draws {
+    for (
+        draw,
+        pathwise::Transport {
+            value: transport,
+            reference,
+            source,
+            ..
+        },
+    ) in transforms
+    {
+        if let Some(source) = source {
+            // A retained draw is read through the binding that realizes it.
+            let source = if preserve_draws {
+                pathwise::realized_value(
+                    &mut emitter.module,
+                    draw,
+                    realizations.get(&draw).copied(),
+                )
+            } else {
+                source
+            };
+            replacements.insert(reference, source);
+        } else if preserve_draws {
             let fixed = pathwise::source_reference(
                 &mut emitter.module,
                 draw,

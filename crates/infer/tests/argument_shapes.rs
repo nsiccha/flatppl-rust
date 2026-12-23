@@ -83,6 +83,14 @@ fn scalar_parameters_and_their_broadcast_still_type() {
     assert_clean("m = Uniform(interval(0.0, 1.0))");
 }
 
+#[test]
+fn uniform_density_uses_the_support_shape() {
+    assert_clean("p = densityof(Uniform(stdsimplex(2)), [0.25, 0.75])");
+    assert_clean("p = densityof(Uniform(support = cartpow(unitinterval, 2)), [0.25, 0.75])");
+    assert_clean("p = densityof(Uniform(cartprod(a = stdsimplex(2))), record(a = [0.25, 0.75]))");
+    assert_refuses("p = densityof(Uniform(stdsimplex(2)), 0.5)", "array");
+}
+
 /// §04 "Calling conventions" makes `f(table(a = x, b = y))` equivalent to
 /// `f(a = x, b = y)`, so a table's columns reach a scalar parameter as vectors.
 #[test]

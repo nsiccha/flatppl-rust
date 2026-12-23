@@ -449,6 +449,14 @@ impl<'m> Emitter<'m> {
                     repeated.push(e);
                 }
             } else if self.shape(arg).is_some_and(|s| s.rank > 1) {
+                // A broadcast over whole rows retains [1, n] in the
+                // source. The indexed matrix row below has n entries.
+                if matches!(self.ty(arg), Some(Type::Array { shape, .. })
+                    if matches!(shape.as_ref(), [flatppl_core::Dim::Static(1), _]))
+                    && self.real(arg)?.s.contains(loop_)
+                {
+                    continue;
+                }
                 return Err(Refusal::not_yet(
                     Some(mix),
                     "a `Dirac` mixture with a matrix row argument",
@@ -767,13 +775,19 @@ impl<'m> Emitter<'m> {
         }
         if flatppl_infer::measure_chart(self.m, mix) == flatppl_infer::MeasureChart::MixedDimension
         {
+            if !flatppl_determinizer::references_conflict(self.m, mix) {
+                return Err(Refusal::new(
+                    RefusalKind::NotYetSupported,
+                    Some(mix),
+                    "superpose",
+                    "Stan emission does not support a mixture of charts of different dimensions",
+                ));
+            }
             return Err(Refusal::new(
                 RefusalKind::MixedReference,
                 Some(mix),
                 "superpose",
-                "the components of this superposition have reference measures of different \
-                 dimension (§03: a stdsimplex(n) or zerosum(n) support has n − 1 free \
-                 coordinates), so the superposition has no density",
+                "no common reference: the references have different dimensions and disagree on the overlap",
             ));
         }
         let parts = self.parts(mix)?;

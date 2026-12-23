@@ -32,7 +32,7 @@ fn rectangular_decompositions_and_least_squares_preserve_shapes() {
             for (m, n) in [(3, 2), (2, 3)] {
                 let output = emit(
                     &format!(
-                        "A=external(cartpow(reals,[{m},{n}]))\nb=external(cartpow(reals,{m}))\ninputs=(A,b)\nf=la.svd(A)\noutputs=(f.U,f.S,f.V,la.lstsq(A,b),la.rank(A))"
+                        "A=external(cartpow(reals,[{m},{n}]))\nb=external(cartpow(reals,{m}))\ninputs=(A,b)\nf=la.svd(A)\noutputs=(f.U,f.S,f.V,la.lstsq(A,b,-1.0,0.0),la.rank(A,-1.0,0.0))"
                     ),
                     dtype,
                     target,
@@ -52,7 +52,7 @@ fn rectangular_decompositions_and_least_squares_preserve_shapes() {
 #[test]
 fn integer_inputs_produce_real_factors_and_solutions() {
     let output = emit(
-        "A=external(cartpow(integers,[3,2]))\nb=external(cartpow(integers,3))\ninputs=(A,b)\nf=la.svd(A)\noutputs=(f.U,f.V,la.lstsq(A,b))",
+        "A=external(cartpow(integers,[3,2]))\nb=external(cartpow(integers,3))\ninputs=(A,b)\nf=la.svd(A)\noutputs=(f.U,f.V,la.lstsq(A,b,-1.0,0.0))",
         Dtype::F64,
         Target::Cpu,
     );
@@ -62,12 +62,12 @@ fn integer_inputs_produce_real_factors_and_solutions() {
 #[test]
 fn complex_projections_and_matrix_cell_broadcast_lower() {
     emit(
-        "Ar=external(cartpow(reals,[3,2]))\nAi=external(cartpow(reals,[3,2]))\nA=complex.(Ar,Ai)\ninputs=(Ar,Ai)\nf=la.svd(A)\noutputs=(real.(f.U),imag.(f.V),f.S,la.rank(A))",
+        "Ar=external(cartpow(reals,[3,2]))\nAi=external(cartpow(reals,[3,2]))\nA=complex.(Ar,Ai)\ninputs=(Ar,Ai)\nf=la.svd(A)\noutputs=(real.(f.U),imag.(f.V),f.S,la.rank(A,-1.0,0.0))",
         Dtype::F64,
         Target::Cpu,
     );
     emit(
-        "A=external(cartpow(cartpow(reals,[3,2]),4))\nb=external(cartpow(cartpow(reals,3),4))\ninputs=(A,b)\nf=la.svd.(A)\noutputs=(f.U,f.S,f.V,la.lstsq.(A,b),la.rank.(A))",
+        "A=external(cartpow(cartpow(reals,[3,2]),4))\nb=external(cartpow(cartpow(reals,3),4))\ninputs=(A,b)\nf=la.svd.(A)\noutputs=(f.U,f.S,f.V,la.lstsq.(A,b,-1.0,0.0),la.rank.(A,-1.0,0.0))",
         Dtype::F32,
         Target::Gpu,
     );
@@ -80,7 +80,7 @@ fn empty_matrices_keep_thin_factor_and_solution_shapes() {
         let n_expr = if n == 0 { "n" } else { "3" };
         let output = emit(
             &format!(
-                "t=external(reals)\nn=lengthof(filter(fn(_>2),[1]))\nA=fill(t,[{m_expr},{n_expr}])\nb=fill(t,[{m_expr}])\ninputs=t\nf=la.svd(A)\noutputs=(f.U,f.S,f.V,la.lstsq(A,b),la.rank(A))"
+                "t=external(reals)\nn=lengthof(filter(fn(_>2),[1]))\nA=fill(t,[{m_expr},{n_expr}])\nb=fill(t,[{m_expr}])\ninputs=t\nf=la.svd(A)\noutputs=(f.U,f.S,f.V,la.lstsq(A,b,-1.0,0.0),la.rank(A,-1.0,0.0))"
             ),
             Dtype::F64,
             Target::Cpu,

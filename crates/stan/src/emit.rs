@@ -1737,6 +1737,23 @@ impl<'m> Emitter<'m> {
                 }
                 Ok(Ex::atom(out))
             }
+            // The selector stays an integer: the helper indexes with it.
+            ("scatter" | "scatter0", [values, size, selector])
+                if c.named.is_empty()
+                    && self.shape(id).is_some_and(|s| s.rank == 1 && !s.int)
+                    && self.shape(*selector).is_some_and(|s| s.rank <= 1 && s.int) =>
+            {
+                let parts = vec![
+                    self.real(*values)?,
+                    self.expr(*size)?,
+                    self.expr(*selector)?,
+                ];
+                self.table_fn(id, head, None, parts)
+            }
+            ("scatter" | "scatter0", _) => Err(Refusal::not_yet(
+                Some(id),
+                format!("`{head}` other than a real vector from an index or an index vector"),
+            )),
             ("aggregate", _) => {
                 let base = match &self.owner {
                     Some((name, _)) => format!("{name}_agg"),

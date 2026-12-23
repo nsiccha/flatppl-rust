@@ -41,7 +41,7 @@ fn pseudoinverse_exchanges_rectangular_axes_and_preserves_complex_elements() {
     let ir = emit(
         "e=standard_module(\"ext-linear-algebra\",\"0.1\")\n\
          Ar=external(cartpow(reals,[2,3]))\nAi=external(cartpow(reals,[2,3]))\n\
-         p=e.pinv(complex.(Ar,Ai))\ninputs=(Ar,Ai)\noutputs=(real.(p),imag.(p))",
+         p=e.pinv(complex.(Ar,Ai),-1.0,0.0)\ninputs=(Ar,Ai)\noutputs=(real.(p),imag.(p))",
     );
     let signature = ir.lines().find(|l| l.contains("func.func @")).unwrap();
     assert!(
@@ -89,7 +89,7 @@ fn empty_rank_is_an_authored_output_even_when_status_has_the_same_ssa() {
     let ir = emit(
         "e=standard_module(\"ext-linear-algebra\",\"0.1\")\n\
          z=lengthof(filter(fn(_ > 2),[1]))\nt=external(reals)\n\
-         inputs=t\noutputs=e.rank(fill(t,[z,z]))",
+         inputs=t\noutputs=e.rank(fill(t,[z,z]),-1.0,0.0)",
     );
     assert!(ir.contains("flatppl.runtime_status = 1 : i64"), "{ir}");
     let signature = ir.lines().find(|l| l.contains("func.func @")).unwrap();

@@ -10,24 +10,32 @@ mod bessel;
 mod probability;
 
 /// The `special-functions` members this backend lowers, with their arity.
-pub(crate) const SPECIAL_FUNCTIONS: [(&str, usize); 25] = [
+pub(crate) const SPECIAL_FUNCTIONS: [(&str, usize); 34] = [
     ("erf", 1),
     ("erfc", 1),
     ("erfcx", 1),
+    ("erfcx_grad_x", 1),
     ("digamma", 1),
     ("polygamma", 2),
     ("gammainc", 2),
     ("betainc", 3),
     ("bessel_j", 2),
+    ("bessel_j_grad_v", 2),
     ("bessel_y", 2),
+    ("bessel_y_grad_v", 2),
     ("bessel_i", 2),
+    ("bessel_i_grad_v", 2),
     ("bessel_k", 2),
+    ("bessel_k_grad_v", 2),
     ("gammaincc", 2),
     ("log_gammainc", 2),
     ("log_gammaincc", 2),
+    ("gammainc_grad_a", 2),
     ("betaincc", 3),
     ("log_betainc", 3),
     ("log_betaincc", 3),
+    ("betainc_grad_a", 3),
+    ("betainc_grad_b", 3),
     ("beta", 2),
     ("logbeta", 2),
     ("bessel_i_scaled", 2),
@@ -36,6 +44,7 @@ pub(crate) const SPECIAL_FUNCTIONS: [(&str, usize); 25] = [
     ("log_bessel_k", 2),
     ("log_ndtr", 1),
     ("airy", 1),
+    ("airy_grad_x", 1),
 ];
 
 const ERFCX_SPLIT: f64 = 4.0;
@@ -119,7 +128,9 @@ impl Emitter<'_> {
         let member = self.member(callee)?;
         if !matches!(
             member,
-            MemberId::SpecialFunctions(Sf::BesselJ | Sf::BesselI | Sf::BesselIScaled)
+            MemberId::SpecialFunctions(
+                Sf::BesselJ | Sf::BesselI | Sf::BesselIScaled | Sf::BesselJGradV | Sf::BesselIGradV
+            )
         ) {
             return None;
         }
@@ -208,9 +219,17 @@ impl Emitter<'_> {
             // `1 - erf(x)` cancels to zero in the upper tail.
             "erfc" => self.chlo_unary("chlo.erfc", &values[0]),
             "erfcx" => self.erfcx(&values[0], false),
+            "erfcx_grad_x" => self.erfcx_grad(&values[0]),
             "digamma" => self.chlo_unary("chlo.digamma", &values[0]),
             "gammainc" => self.regularized_gamma(&values[0], &values[1]),
+            "gammainc_grad_a" => self.gammainc_grad_a(&values[0], &values[1]),
             "betainc" => self.regularized_beta(&values[0], &values[1], &values[2]),
+            "betainc_grad_a" | "betainc_grad_b" => self.betainc_grad(
+                &values[0],
+                &values[1],
+                &values[2],
+                member == "betainc_grad_b",
+            ),
             "gammaincc" | "log_gammainc" | "log_gammaincc" => self.regularized_gamma_tail(
                 &values[0],
                 &values[1],
@@ -261,14 +280,17 @@ impl Emitter<'_> {
                 self.compact_normal_log_cdf(id, &values[0], masks_nan)
                     .unwrap_or_else(|| self.normal_log_cdf(&values[0], masks_nan))
             }
-            "bessel_j" | "bessel_i" | "bessel_i_scaled" => {
+            "bessel_j" | "bessel_i" | "bessel_i_scaled" | "bessel_j_grad_v" | "bessel_i_grad_v" => {
                 return Err(EmitError::at(
                     id,
                     "complex Bessel J/I result requires real, imag, abs or abs2 projection",
                 ));
             }
             "bessel_y" | "bessel_k" => self.bessel_real(member, &values[0], &values[1]),
-            "airy" => self.airy_ai(&values[0]),
+            "bessel_y_grad_v" | "bessel_k_grad_v" => {
+                self.bessel_order_grad(member, &values[0], &values[1])
+            }
+            "airy" | "airy_grad_x" => self.airy_ai(&values[0], member == "airy_grad_x"),
             // Enzyme differentiates polygamma in `x` only. The order `n` is a §09
             // integer, so it reaches the op as an inactive constant or integer input.
             _ => self.chlo_binary("chlo.polygamma", &values[0], &values[1]),
@@ -775,6 +797,43 @@ impl Emitter<'_> {
         let source = self.axes_view(&source, axes.clone());
         let indices = self.fixed_lane_indices(indices)?;
         Some(self.gather_axis(&source, &indices, 0, 0))
+    }
+
+    /// With √π erfcx(x) = 1/(x+t), the Laplace continued fraction
+    /// (DLMF 7.9.3) gives erfcx'(x) = -2t / (√π (x+t)). This avoids
+    /// cancellation in 2x erfcx(x) - 2/√π at positive x.
+    fn erfcx_grad(&mut self, x: &Value) -> Value {
+        let x = &self.convert(x, ElemKind::Real);
+        let one = self.constant_like(1.0, x);
+        let small = self.compare("LT", x, &one);
+        let zero = self.constant_like(0.0, x);
+        let near = self.select(&small, x, &zero);
+        let value = self.erfcx(&near, false);
+        let two = self.scalar(2.0);
+        let twice = self.mul(&two, &near);
+        let product = self.mul(&twice, &value);
+        let source = self.scalar(2.0 * FRAC_1_SQRT_PI);
+        let product = self.sub(&product, &source);
+
+        // 160 terms reach working precision at x = 1; larger x converges sooner.
+        let far = self.select(&small, &one, x);
+        let terms = 160u64;
+        let count = self.scalar(terms as f64);
+        let half = self.scalar(0.5);
+        let state = self.special_loop(terms, &count, &[zero], |e, index, state| {
+            let i = e.convert(index, ElemKind::Real);
+            let top = e.scalar(terms as f64);
+            let n = e.sub(&top, &i);
+            let n = e.mul(&n, &half);
+            let denominator = e.add(&far, &state[0]);
+            vec![e.div(&n, &denominator)]
+        });
+        let t = &state[0];
+        let denominator = self.add(&far, t);
+        let ratio = self.div(t, &denominator);
+        let scale = self.scalar(-2.0 * FRAC_1_SQRT_PI);
+        let tail = self.mul(&scale, &ratio);
+        self.select(&small, &product, &tail)
     }
 
     /// Use the direct product near zero and Cody's rational tail beyond 4.

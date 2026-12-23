@@ -61,6 +61,34 @@
     (id: "get", flatppl: "get", module: None, args: ["container", "selectors"], kind: "construct", stan: "{container}[{selectors}]", functions: "", data_only: false, vectorized: false, broadcast: "",
      caveat: "1-based in both. Record fields become tuple slots (.1, .2) or separate variables.", status: "n/a"),
     (id: "get0", flatppl: "get0", module: None, args: ["container", "selectors"], kind: "construct", stan: "{container}[{selectors} + 1]", functions: "", data_only: false, vectorized: false, broadcast: "", caveat: "", status: "n/a"),
+    (id: "scatter", flatppl: "scatter", module: None, args: ["values", "size", "selectors"], kind: "helper", stan: "flatppl_scatter({values}, {size}, {selectors})",
+     functions: "vector flatppl_scatter(vector v, int n, array[] int i) {
+  // A position selected more than once holds the sum.
+  vector[n] s = rep_vector(0, n);
+  for (k in 1:size(i)) s[i[k]] += v[k];
+  return s;
+}
+vector flatppl_scatter(real v, int n, int i) {
+  vector[n] s = rep_vector(0, n);
+  s[i] = v;
+  return s;
+}",
+     data_only: false, vectorized: false, broadcast: "",
+     caveat: "A vector result, from an index or an index vector. A result with several axes is not yet emitted.", status: "verified"),
+    (id: "scatter0", flatppl: "scatter0", module: None, args: ["values", "size", "selectors"], kind: "helper", stan: "flatppl_scatter0({values}, {size}, {selectors})",
+     functions: "vector flatppl_scatter0(vector v, int n, array[] int i) {
+  // A position selected more than once holds the sum.
+  vector[n] s = rep_vector(0, n);
+  for (k in 1:size(i)) s[i[k] + 1] += v[k];
+  return s;
+}
+vector flatppl_scatter0(real v, int n, int i) {
+  vector[n] s = rep_vector(0, n);
+  s[i + 1] = v;
+  return s;
+}",
+     data_only: false, vectorized: false, broadcast: "",
+     caveat: "As `scatter`, with indices from 0.", status: "verified"),
     (id: "cat", flatppl: "cat", module: None, args: ["x", "y"], kind: "builtin", stan: "append_row({x}, {y})", functions: "", data_only: false, vectorized: false, broadcast: "",
      caveat: "Template is for vectors. Arrays: append_array. Records: no form.", status: "verified"),
     (id: "rowstack", flatppl: "rowstack", module: None, args: ["vs"], kind: "builtin", stan: "to_matrix({vs})", functions: "", data_only: false, vectorized: false, broadcast: "",
@@ -227,7 +255,7 @@ vector flatppl_round(vector x) {
   }
   return d;
 }",
-     data_only: false, vectorized: false, broadcast: "", caveat: "diag(A) with k = 0 may emit diagonal({A}).", status: "verified"),
+     data_only: false, vectorized: false, broadcast: "", caveat: "diag(A, 0) may emit diagonal({A}).", status: "verified"),
     (id: "quadform", flatppl: "quadform", module: None, args: ["A", "x"], kind: "builtin", stan: "quad_form({A}, {x})", functions: "", data_only: false, vectorized: false, broadcast: "",
      caveat: "Real only.", status: "verified"),
 
@@ -392,9 +420,9 @@ vector flatppl_round(vector x) {
      caveat: "Symmetric A only.", status: "verified"),
     (id: "matexp", flatppl: "matexp", module: Some("ext-linear-algebra 0.1"), args: ["A"], kind: "builtin", stan: "matrix_exp({A})", functions: "", data_only: false, vectorized: false, broadcast: "", caveat: "", status: "verified"),
     (id: "kron", flatppl: "kron", module: Some("ext-linear-algebra 0.1"), args: ["A", "B"], kind: "todo", stan: "", functions: "", data_only: false, vectorized: false, broadcast: "", caveat: "Helper: block assignments A[i, j] * B in a double loop.", status: "n/a"),
-    (id: "lstsq", flatppl: "lstsq", module: Some("ext-linear-algebra 0.1"), args: ["A", "b"], kind: "todo", stan: "", functions: "", data_only: false, vectorized: false, broadcast: "", caveat: "Thin-QR solve: mdivide_right_tri_low((qr_thin_Q(A)' * b)', qr_thin_R(A)')'.", status: "n/a"),
-    (id: "rank", flatppl: "rank", module: Some("ext-linear-algebra 0.1"), args: ["A"], kind: "todo", stan: "", functions: "", data_only: false, vectorized: false, broadcast: "",
-     caveat: "sum(singular_values(A) > tol) with an explicit tolerance; §09 does not define the tolerance.", status: "n/a"),
+    (id: "lstsq", flatppl: "lstsq", module: Some("ext-linear-algebra 0.1"), args: ["A", "b", "rtol", "atol"], kind: "todo", stan: "", functions: "", data_only: false, vectorized: false, broadcast: "", caveat: "Use the SVD with the singular value cutoff in §09.", status: "n/a"),
+    (id: "rank", flatppl: "rank", module: Some("ext-linear-algebra 0.1"), args: ["A", "rtol", "atol"], kind: "todo", stan: "", functions: "", data_only: false, vectorized: false, broadcast: "",
+     caveat: "Count singular values above the cutoff in §09.", status: "n/a"),
 
     // ------------------------------------------------------------ module distances 0.1
     (id: "euclidean", flatppl: "euclidean", module: Some("distances 0.1"), args: ["u", "v"], kind: "builtin", stan: "distance({u}, {v})", functions: "", data_only: false, vectorized: false, broadcast: "", caveat: "", status: "verified"),

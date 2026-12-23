@@ -80,6 +80,24 @@ fn native_hs3_integer_counts_emit_continued_poisson() {
 }
 
 #[test]
+fn native_hs3_batches_channels_in_observation_order() {
+    let mut doc: serde_json::Value = serde_json::from_str(&hs3_document("51, 48")).unwrap();
+    let mut other = doc["distributions"][0].clone();
+    other["name"] = "other".into();
+    doc["distributions"].as_array_mut().unwrap().push(other);
+    doc["data"].as_array_mut().unwrap().push(serde_json::json!({
+        "name": "other_data", "type": "binned", "contents": [4.5, 6.0]
+    }));
+    doc["likelihoods"][0]["distributions"] = serde_json::json!(["ch", "other"]);
+    doc["likelihoods"][0]["data"] = serde_json::json!(["obs_data", "other_data"]);
+    let m = flatppl_hs3::read_hs3(&doc.to_string()).unwrap();
+    let text = printed(&m);
+    assert!(text.contains("cat(ch_expected, other_expected)"), "{text}");
+    assert!(text.contains("cat(ch_observed, other_observed)"), "{text}");
+    assert!(text.contains("other_observed = [4.5, 6.0]"), "{text}");
+}
+
+#[test]
 fn pyhf_fractional_counts_emit_continued_poisson() {
     let m = flatppl_pyhf::read_pyhf(&pyhf_workspace("51.5, 48.0")).unwrap();
     let text = printed(&m);

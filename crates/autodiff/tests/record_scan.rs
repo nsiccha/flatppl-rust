@@ -1,4 +1,5 @@
 use flatppl_autodiff::{determinize_query, gradient, jvp, vjp};
+use flatppl_core::{BuiltinId, Idx, NodeId, Type, graph};
 use flatppl_infer::{ModuleBundle, Severity};
 
 #[test]
@@ -7,11 +8,12 @@ fn projected_record_scan_keeps_carry_and_parameter_dependencies() {
 rate = elementof(reals)
 initial = record(mean = 0, precision = 1)
 step(carry, observation, params) = record(
-    mean = carry.mean + carry.precision * observation * params.rate,
+    mean = carry.mean + carry.precision * observation.reading.value * params.rate,
     precision = carry.precision + params.rate
 )
 project(carry) = carry.mean
-trajectory = scan(step, initial, [1, 2, 3], record(rate = rate))
+observations = table(reading = table(value = [1, 2, 3]))
+trajectory = scan(step, initial, observations, record(rate = rate))
 inputs = rate
 outputs = sum(project.(trajectory))
 ";
@@ -32,6 +34,22 @@ outputs = sum(project.(trajectory))
             "{diagnostics:?}\n{text}"
         );
         flatppl_determinizer::is_flatpdl(&reparsed).unwrap();
+        for i in 0..reparsed.node_count() {
+            if let Some(record) =
+                graph::expect_call(&reparsed, NodeId::from_usize(i), BuiltinId::Record)
+            {
+                for field in &*record.named {
+                    assert!(
+                        !matches!(
+                            reparsed.type_of(field.value),
+                            Some(Type::Table { .. } | Type::Tuple(_))
+                        ),
+                        "invalid record field {} in the generated scan derivative",
+                        reparsed.resolve(field.name)
+                    );
+                }
+            }
+        }
     }
 }
 

@@ -2,7 +2,7 @@
 use super::axes::{self, Axes, Axis, Usage};
 use super::data::Dataset;
 use super::document::{Context, Workspace};
-use super::{factors, histfactory, invalid, kind, name, primitives, string, strings};
+use super::{factors, files, histfactory, invalid, kind, name, primitives, string, strings};
 use crate::{Error, Result};
 use flatppl_convert::Builder;
 use flatppl_core::node::{Call, CallHead, Inputs, Node, Ref, RefNs};
@@ -11,13 +11,14 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub(super) struct Lower<'a, 'm> {
-    pub(super) doc: &'a Workspace,
+    pub(super) doc: &'a Workspace<'a>,
     pub(super) ctx: &'a Context,
     pub(super) b: Builder<'m>,
     functions: BTreeMap<String, NodeId>,
+    pub(super) rate_inputs: &'a BTreeMap<String, Vec<String>>,
 }
 
-fn flat_name(n: &str) -> String {
+pub(super) fn flat_name(n: &str) -> String {
     if !n.starts_with("hs3_")
         && !matches!(n, "hepphys" | "poly" | "specfun" | "flatppl_compat")
         && flatppl_convert::check_binding_name(n, "HS3").is_ok()
@@ -61,12 +62,18 @@ fn domain_set(b: &mut Builder, axis: Option<&Axis>) -> NodeId {
 }
 
 impl<'a, 'm> Lower<'a, 'm> {
-    pub(super) fn new(doc: &'a Workspace, ctx: &'a Context, m: &'m mut Module) -> Self {
+    pub(super) fn new(
+        doc: &'a Workspace<'a>,
+        ctx: &'a Context,
+        m: &'m mut Module,
+        rate_inputs: &'a BTreeMap<String, Vec<String>>,
+    ) -> Self {
         Self {
             doc,
             ctx,
             b: Builder::new(m),
             functions: BTreeMap::new(),
+            rate_inputs,
         }
     }
     pub(super) fn field(&self, n: &str) -> String {
@@ -176,7 +183,7 @@ impl<'a, 'm> Lower<'a, 'm> {
         for v in variables {
             ctx.fixed.remove(v);
         }
-        Lower::new(self.doc, &ctx, self.b.m).function(n)
+        Lower::new(self.doc, &ctx, self.b.m, self.rate_inputs).function(n)
     }
 
     pub(super) fn function(&mut self, n: &str) -> Result<NodeId> {
@@ -187,9 +194,14 @@ impl<'a, 'm> Lower<'a, 'm> {
             .doc
             .functions
             .get(n)
+            .copied()
             .ok_or_else(|| Error::UnresolvedRef(n.to_owned()))?;
         let node = match kind(obj)? {
-            "histfactory" => self.histfactory(obj)?,
+            "histfactory" => self.template_yields(
+                obj,
+                self.doc.channel(obj)?,
+                &mut histfactory::Columns::new(0, false),
+            )?,
             "derivative" | "integral" => {
                 let derivative = kind(obj)? == "derivative";
                 let body_name = string(obj, if derivative { "function" } else { "integrand" })?;
@@ -234,15 +246,40 @@ impl<'a, 'm> Lower<'a, 'm> {
         Ok(node)
     }
 
-    pub(super) fn histfactory(&mut self, obj: &Value) -> Result<NodeId> {
-        let node = histfactory::yields(&mut self.b, obj)?;
-        let refs = histfactory::references(obj)?;
-        let node = self.expand(node, &refs.parameters.into_keys().collect::<Vec<_>>())?;
+    pub(super) fn channel_rates(&mut self, obj: &Value) -> Result<NodeId> {
+        let n = name(obj)?;
+        let rates = format!("hs3_rates_{}", flat_name(n));
+        let params = &self.rate_inputs[n];
+        if params.is_empty() {
+            return Ok(self.b.self_ref(&rates));
+        }
+        let args = params
+            .iter()
+            .map(|key| self.scalar(&Value::from(key.as_str())))
+            .collect::<Result<Vec<_>>>()?;
+        let callee = self.b.self_ref(&rates);
+        Ok(self.b.m.alloc(Node::Call(Call {
+            head: CallHead::User(callee),
+            args: args.into(),
+            named: Box::default(),
+            inputs: None,
+        })))
+    }
+
+    fn template_yields(
+        &mut self,
+        obj: &Value,
+        channel: &histfactory::Channel<'_>,
+        cols: &mut histfactory::Columns,
+    ) -> Result<NodeId> {
+        let refs = &channel.references;
+        let node = histfactory::yields(&mut self.b, channel, cols, self.doc.clip_shapes)?;
+        let node = self.expand(node, &refs.parameters.keys().cloned().collect::<Vec<_>>())?;
         let axes = axes::axes(obj, Usage::Bins)?;
         let mut custom = BTreeMap::new();
-        for n in refs.custom_functions {
-            let scalar = self.function(&n)?;
-            let deps = self.doc.variables_of(&n)?;
+        for n in &refs.custom_functions {
+            let scalar = self.function(n)?;
+            let deps = self.doc.variables_of(n)?;
             let depends = axes.iter().any(|(axis, _)| deps.contains(axis));
             let value = if depends {
                 let bins = axes::count(&axes)?;
@@ -267,7 +304,7 @@ impl<'a, 'm> Lower<'a, 'm> {
             } else {
                 scalar
             };
-            custom.insert(n, value);
+            custom.insert(n.clone(), value);
         }
         Ok(self.replace(node, &custom))
     }
@@ -292,6 +329,29 @@ impl<'a, 'm> Lower<'a, 'm> {
             args: Box::new([body]),
             named: Box::default(),
             inputs: Some(Inputs::Spec(inputs)),
+        }))
+    }
+
+    // Inside a likelihood, a helper's arguments must be local. Reifying the
+    // same input twice would make substitution across the boundaries ambiguous.
+    pub(super) fn local_function(&mut self, body: NodeId, params: &[String]) -> NodeId {
+        let mut values = BTreeMap::new();
+        let mut inputs = Vec::new();
+        for param in params {
+            let name = flat_name(param);
+            let local = Ref {
+                ns: RefNs::Local,
+                name: self.b.sym(&format!("_{name}_")),
+            };
+            values.insert(param.clone(), self.b.m.alloc(Node::Ref(local)));
+            inputs.push((self.b.sym(&name), local));
+        }
+        let body = self.replace(body, &values);
+        self.b.m.alloc(Node::Call(Call {
+            head: CallHead::Builtin(BuiltinId::Functionof),
+            args: Box::new([body]),
+            named: Box::default(),
+            inputs: Some(Inputs::Spec(inputs.into())),
         }))
     }
 
@@ -338,9 +398,16 @@ fn data_binding(lower: &mut Lower, data: &Dataset) -> Result<NodeId> {
     match data {
         Dataset::Point { value, .. } => lower.literal(value),
         Dataset::Bins { contents, .. } => {
+            let integer = files::integer_counts(contents);
             let ns = contents
                 .iter()
-                .map(|&n| lower.b.lit_real(n))
+                .map(|&n| {
+                    if integer {
+                        lower.b.lit_int(n as i64)
+                    } else {
+                        lower.b.lit_real(n)
+                    }
+                })
                 .collect::<Vec<_>>();
             Ok(lower.b.array(&ns))
         }
@@ -368,10 +435,7 @@ fn data_binding(lower: &mut Lower, data: &Dataset) -> Result<NodeId> {
                 fields.push((flat_name(axis), column));
             }
             if let Some(weights) = weights {
-                let mut n = "weight".to_string();
-                while fields.iter().any(|(k, _)| k == &n) {
-                    n.push('_');
-                }
+                let n = files::weight_name(axes);
                 let vals = weights
                     .iter()
                     .map(|&w| lower.b.lit_real(w))
@@ -440,6 +504,10 @@ fn uses(
     if depth >= flatppl_core::DEFAULT_MAX_DEPTH {
         return Err(invalid("cyclic distribution dependency"));
     }
+    // The public Gaussian retains its declared x, even if a reverse pairing sorts first.
+    if doc.reversed_gaussian(obj, observed)?.is_some() {
+        return Ok(());
+    }
     let axes = observed.map(Dataset::axes).unwrap_or_default();
     let n = name(obj)?;
     if let Some(i) = context {
@@ -459,7 +527,7 @@ fn uses(
             uses(doc, doc.dist(&d)?, data, out, context, owners, depth + 1)?;
         }
     } else {
-        for d in super::document::references(obj)? {
+        for d in doc.references(obj)? {
             if let Some(sub) = doc.distributions.get(&d) {
                 uses(doc, sub, observed, out, context, owners, depth + 1)?;
             }
@@ -468,7 +536,12 @@ fn uses(
     Ok(())
 }
 
-pub(super) fn module(doc: &Workspace, contexts: &[Context]) -> Result<Module> {
+pub(super) fn module(
+    doc: &Workspace,
+    contexts: &[Context],
+    mut observed: BTreeMap<String, Axes>,
+    mut files: Option<&mut files::Files>,
+) -> Result<Module> {
     let mut m = Module::new();
     let mut b = Builder::new(&mut m);
     b.stamp_compat();
@@ -505,7 +578,26 @@ pub(super) fn module(doc: &Workspace, contexts: &[Context]) -> Result<Module> {
         .chain(doc.points.keys())
         .map(|n| flat_name(n))
         .collect();
-    let mut lower = Lower::new(doc, &common_ctx, &mut m);
+    // Reify a channel only if analyses supply different constants. The
+    // boundary must cover every remaining free input of that prediction.
+    let varying: BTreeSet<_> = contexts
+        .iter()
+        .flat_map(|c| c.fixed.keys())
+        .filter(|key| !common_ctx.fixed.contains_key(*key))
+        .collect();
+    let mut rate_inputs = BTreeMap::new();
+    for (n, obj) in &doc.distributions {
+        if kind(obj)? == "histfactory_dist" {
+            let mut args = doc.variables_of(n)?;
+            if args.iter().any(|v| varying.contains(v)) {
+                args.retain(|v| !common_ctx.fixed.contains_key(v));
+            } else {
+                args.clear();
+            }
+            rate_inputs.insert(n.clone(), args);
+        }
+    }
+    let mut lower = Lower::new(doc, &common_ctx, &mut m, &rate_inputs);
     for n in leaves {
         if !occupied.insert(flat_name(&n)) {
             continue;
@@ -518,7 +610,6 @@ pub(super) fn module(doc: &Workspace, contexts: &[Context]) -> Result<Module> {
         };
         lower.b.bind(&flat_name(&n), val);
     }
-    let mut observed = BTreeMap::new();
     let mut owners = BTreeMap::new();
     for (n, l) in &doc.likelihoods {
         let context = doc
@@ -580,13 +671,30 @@ pub(super) fn module(doc: &Workspace, contexts: &[Context]) -> Result<Module> {
         };
         lower.b.bind(&flat_name(n), val);
     }
+    // One prediction serves the public distribution and every observation.
+    for (id, (n, inputs)) in rate_inputs.iter().enumerate() {
+        let obj = doc.dist(n)?;
+        let channel = doc.channel(obj)?;
+        let mut cols = histfactory::Columns::new(id, files.is_some());
+        let local = !inputs.is_empty();
+        let mut rates =
+            match histfactory::bind_rates(&mut lower, obj, channel, id, &mut cols, local)? {
+                Some(rates) => rates,
+                None => lower.template_yields(obj, channel, &mut cols)?,
+            };
+        cols.bind(&mut lower.b, files.as_deref_mut())?;
+        if local {
+            rates = lower.local_function(rates, inputs);
+        }
+        lower.b.bind(&format!("hs3_rates_{}", flat_name(n)), rates);
+    }
     for (n, obj) in &doc.distributions {
         let own = observed.get(n).cloned().unwrap_or_default();
         let chosen = owners
             .get(n)
             .and_then(|&i| contexts.get(i))
             .unwrap_or(&common_ctx);
-        let mut view = Lower::new(doc, chosen, lower.b.m);
+        let mut view = Lower::new(doc, chosen, lower.b.m, &rate_inputs);
         let val = if kind(obj)? == "combined_dist" {
             view.combined_public(obj, &observed)?
         } else {
@@ -595,13 +703,28 @@ pub(super) fn module(doc: &Workspace, contexts: &[Context]) -> Result<Module> {
         lower.b.bind(&flat_name(n), val);
     }
     for (n, d) in &doc.datasets {
-        let val = data_binding(&mut lower, d)?;
+        let val = if let Some(files) = files.as_deref_mut()
+            && let Some(data) = files::dataset(&mut lower.b, files, n, d)?
+        {
+            data
+        } else {
+            data_binding(&mut lower, d)?
+        };
         lower.b.bind(&flat_name(n), val);
     }
+    // ROOT typically emits the same parameter domain for every dataset.
+    // Compare the ordered axes, since field order belongs to the public set.
+    let mut domains: Vec<(&Axes, String)> = Vec::new();
     for (n, axes) in &doc.domains {
         if axes.is_empty() {
             continue;
         }
+        if let Some((_, name)) = domains.iter().find(|(other, _)| *other == axes) {
+            let alias = lower.b.self_ref(name);
+            lower.b.bind(&flat_name(n), alias);
+            continue;
+        }
+        domains.push((axes, flat_name(n)));
         let vals = axes
             .iter()
             .map(|(n, axis)| (flat_name(n), domain_set(&mut lower.b, Some(axis))))
@@ -645,12 +768,15 @@ pub(super) fn module(doc: &Workspace, contexts: &[Context]) -> Result<Module> {
                     )));
                 }
             }
-            let mut view = Lower::new(doc, ctx, &mut m);
-            let scored = view.likelihood(l)?;
-            if first {
-                view.b.bind(&flat_name(n), scored);
+            let mut view = Lower::new(doc, ctx, &mut m, &rate_inputs);
+            let scored = if first {
+                let score = view.likelihood(l)?;
+                view.b.bind(&flat_name(n), score);
                 first = false;
-            }
+                view.b.self_ref(&flat_name(n))
+            } else {
+                view.likelihood(l)?
+            };
             let analysis = if let Some(prior) = a["prior"].as_str() {
                 let free: Axes = doc
                     .parameters(l)?
@@ -688,7 +814,7 @@ pub(super) fn module(doc: &Workspace, contexts: &[Context]) -> Result<Module> {
         }
         if first {
             let empty = Context::default();
-            let mut bare = Lower::new(doc, &empty, &mut m);
+            let mut bare = Lower::new(doc, &empty, &mut m, &rate_inputs);
             let v = bare.likelihood(l)?;
             bare.b.bind(&flat_name(n), v);
         }

@@ -144,16 +144,48 @@ fn correct_arity_still_types() {
     assert!(errors("a = [1.0, 2.0]\nx = lengthof(a)").is_empty());
 }
 
-/// §07 "Linear algebra": "when called as `diag(A)`, `k` defaults to `0`" — both
-/// spellings pass, a third argument does not.
 #[test]
-fn optional_parameter_admits_both_spellings() {
+fn standard_functions_require_flags_tolerances_orders_and_extrapolation() {
+    let prelude = r#"
+e = standard_module("ext-linear-algebra", "0.1")
+s = standard_module("splines", "0.1")
+A = eye(2)
+b = [0., 1.]
+f = e.solve_triangular
+"#;
+    for call in [
+        "e.solve_triangular(A, b)",
+        "e.solve_triangular(A = A, b = b, lower = true)",
+        "f.([A], [b], true)",
+        "e.solve_triangular.(A = [A], b = [b], lower = true)",
+        "e.pinv(A, -1.)",
+        "e.rank((A = A, rtol = -1.))",
+        "e.lstsq(A, b)",
+        "s.bspline_derivative(0., b, 0)",
+        "s.bspline_penalty(b, 0)",
+        "s.interp_linear(0., b, b)",
+        "s.interp_cubic(0., b, b)",
+        "s.interp_pchip(0., b, b)",
+    ] {
+        let errs = errors(&format!("{prelude}result = {call}"));
+        assert!(
+            errs.iter().any(|e| e.contains("arguments (spec §09)")),
+            "{call}: {errs:?}"
+        );
+    }
+    assert!(errors(&format!("{prelude}result = f((A, b, true, false))")).is_empty());
+}
+
+#[test]
+fn diag_requires_an_explicit_offset() {
     let m = "M = rowstack([[1.0, 2.0], [3.0, 4.0]])\n";
-    assert!(errors(&format!("{m}x = diag(M)")).is_empty());
+    assert!(!errors(&format!("{m}x = diag(M)")).is_empty());
+    assert!(!errors(&format!("{m}x = diag.([M])")).is_empty());
+    assert!(errors(&format!("{m}x = diag(M, 0)")).is_empty());
     assert!(errors(&format!("{m}x = diag(M, 1)")).is_empty());
     assert_eq!(
         errors(&format!("{m}x = diag(M, 1, 2)")),
-        vec!["`diag` takes 1 or 2 arguments (spec §07), got 3".to_string()]
+        vec!["`diag` takes 2 arguments (spec §07), got 3".to_string()]
     );
 }
 

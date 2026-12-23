@@ -174,10 +174,20 @@ fn a_bernoulli_regression_on_a_repeated_fixed_design_counts_its_rows() {
         ir.lines()
             .any(|line| line.contains("stablehlo.log_plus_one") && line.ends_with(rows))
     };
-    let repeated = emit(&law(
-        "[[1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [1.0, 1.5], [1.0, 1.5], [1.0, 1.5]]",
-    ));
-    assert!(scored_rows(&repeated, "tensor<2xf32>"), "{repeated}");
+    let repeated = law("[[1.0, 0.5], [1.0, 0.5], [1.0, 0.5], [1.0, 1.5], [1.0, 1.5], [1.0, 1.5]]");
+    for target in [
+        flatppl_stablehlo::Target::Cpu,
+        flatppl_stablehlo::Target::Gpu,
+    ] {
+        let ir = emit_for(&repeated, false, target);
+        assert!(scored_rows(&ir, "tensor<2xf32>"), "{ir}");
+        assert!(
+            ir.lines().any(|line| line.contains("stablehlo.dot_general")
+                && line.contains("(tensor<2x2xf32>, tensor<2xf32>)")),
+            "{ir}"
+        );
+        assert!(!ir.contains("tensor<6x2xf32>"), "{ir}");
+    }
     let distinct = emit(&law(
         "[[1.0, 0.5], [1.0, 1.5], [1.0, 2.5], [1.0, 3.5], [1.0, 4.5], [1.0, 5.5]]",
     ));

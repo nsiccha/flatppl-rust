@@ -6,11 +6,13 @@ mod chain;
 mod conformance;
 mod crossmodule;
 mod density;
+pub use density::references_conflict;
 mod disintegrate;
 mod driver;
 mod extras;
 mod free_draw;
 mod graph_calls;
+mod inspection;
 mod invert;
 mod jointchain;
 mod kernel;
@@ -19,11 +21,13 @@ mod marginal;
 mod pathwise;
 mod preparation;
 mod primitives;
+pub use inspection::{InspectionTerm, inspection_query};
 mod query_analysis;
 mod refuse;
 mod sample;
 mod stdfn;
 mod surface_integrals;
+mod volume;
 pub use canon::{
     has_alias_chains, prepare_serialization, resolve_alias_chains, resolve_fixed_values,
 };
@@ -31,19 +35,21 @@ pub use conformance::{is_flatpdl, is_flatpdl_with_options};
 pub use crossmodule::{Grafted, Import, graft_imports};
 pub use disintegrate::{rewrite_restrict, split_disintegrate};
 pub use driver::{
-    SamplingObserver, desugar_restrict_and_disintegrate, determinize, determinize_with,
-    determinize_with_options, determinize_with_options_and_report,
+    SamplingObserver, desugar_restrict_and_disintegrate, determinize, determinize_before_ad,
+    determinize_with, determinize_with_options, determinize_with_options_and_report,
     determinize_with_options_and_rules, determinize_with_options_report_and_rules,
     determinize_with_roots, determinize_with_sampling_report,
     determinize_with_sampling_report_and_rules, lowered_stage, prepare_graph_requests,
 };
 pub use flatppl_model_analysis::{
-    AnalysisError, ConjugateMatch, ConjugateRowId, CoordinatePrecision, GroupPartition,
-    IncrementalScorePlan, IncrementalTerm, InputArray, InputCell, InputPath, ModelAnalysis,
-    NormalCoordinate, NormalCoordinateQueries, NormalCoordinatesQueries, OutputTerm,
+    AnalysisError, ConjugateMatch, ConjugateRowId, CoordinatePrecision, GaussianProjection,
+    GroupPartition, IncrementalScorePlan, IncrementalTerm, InputArray, InputCell, InputPath,
+    ModelAnalysis, NormalCoordinate, NormalCoordinateQueries, NormalCoordinatesQueries, OutputTerm,
     PreparationOptions, PreparedLikelihood, RealPrecision, ReductionDecision, ReductionOutcome,
-    ReductionReport, prepare_fixed_likelihood, prepare_fixed_likelihood_for_precision,
-    sufficient_statistics, sufficient_statistics_for_target, sufficient_statistics_with_report,
+    ReductionReport, browser_gaussian_regression, browser_poisson_rates, gaussian_blocks,
+    gaussian_projection, geometric_projection, likelihood_projection, prepare_fixed_likelihood,
+    prepare_fixed_likelihood_for_precision, sufficient_statistics,
+    sufficient_statistics_for_target, sufficient_statistics_with_report,
 };
 pub use graph_calls::specialize as specialize_graph_calls;
 pub use pathwise::pathwise_transport;

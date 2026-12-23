@@ -39,6 +39,7 @@ pub fn read(input: &str) -> Result<Module> {
     }
     let mut module = read_module(&forms[0])?;
     flatppl_core::graph::derive_members(&mut module);
+    module.seal_source();
     Ok(module)
 }
 

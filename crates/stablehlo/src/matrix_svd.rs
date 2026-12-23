@@ -194,17 +194,13 @@ impl Emitter<'_> {
         };
         let cutoff_index = values.len();
         if member != "cond" {
-            let rtol = if let Some(&arg) = args.get(option_start) {
-                self.lower_node(arg)?
-            } else {
-                self.scalar(-1.0)
+            let &[rtol, atol] = &args[option_start..] else {
+                return Err(EmitError::at(
+                    id,
+                    format!("{member} requires rtol and atol"),
+                ));
             };
-            let atol = if let Some(&arg) = args.get(option_start + 1) {
-                self.lower_node(arg)?
-            } else {
-                self.scalar(0.0)
-            };
-            values.extend([rtol, atol]);
+            values.extend([self.lower_node(rtol)?, self.lower_node(atol)?]);
         }
         let parent = if broadcast {
             Some(self.enter_broadcast(id, &mut values)?)

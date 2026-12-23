@@ -28,6 +28,37 @@ the rules stated here.
   prints as its FlatPPL text in monospace, with a diagnostic saying why (see
   "Fallback").
 
+## Reading modes
+
+The viewer requests a `presentation` in the JSON render and export calls.
+Omit it to keep the default notation described below.
+
+- **Compact** shortens long names and table columns. The key maps each symbol
+  to its source name. A model can suggest a symbol on a line of its own,
+  for example `# @math observations.group = g`. A name must start with an
+  ASCII letter and contain only letters, digits and underscores. The renderer
+  adds a subscript when a symbol would clash.
+- **Explicit** retains source names and lists the inputs of each kernel and
+  likelihood. Compact can give the same ordered list of three or more inputs
+  a single symbol throughout the kernel, likelihood and integral. Both forms
+  keep the unnormalised measure of `bayesupdate`.
+- **Expanded** also substitutes deterministic definitions when the indices
+  agree. It stops after three levels and limits the added expression width.
+  Draws remain random variables.
+
+A request such as
+`{"presentation":{"mode":"compact","rows":{"L":"explicit"},"follow":{"name":"y","index":5}}}`
+selects one-based indices along the references of the chosen row. Literal
+data can resolve an indirect index, so a group lookup can select a different
+row of the group effects. An unresolved index stays symbolic. Selecting a
+row does not evaluate the model or sample from it.
+
+Compact writes a one-dimensional iid draw with a marked distribution sign
+and an index range. It writes the log density of an iid vector as a sum.
+`Mix` denotes a normalised sum of weighted measures. Half-normal and
+half-Cauchy notation requires a centred law truncated to the positive half
+line and normalised. Block matrices retain their row or column orientation.
+
 ## Document structure
 
 - The doc-comment on `flatppl_compat` is the module documentation: its first

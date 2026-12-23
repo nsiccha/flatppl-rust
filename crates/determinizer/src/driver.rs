@@ -116,7 +116,12 @@ pub fn lowered_stage(
     if options.disable_optimizations || options.disable_lowered_stage {
         return None;
     }
-    let mut lowered = flatppl_optimise::optimise_lowered(module, None, rules)?;
+    let mut lowered = flatppl_optimise::optimise_lowered_with_statistics(
+        module,
+        None,
+        rules,
+        !options.disable_sufficient_statistics,
+    )?;
     let _ = flatppl_infer::infer(&mut lowered);
     Some(lowered)
 }
@@ -129,7 +134,26 @@ pub fn determinize_with_options_and_rules(
     options: &crate::LoweringOptions<'_>,
     rules: &RulePolicy,
 ) -> Result<Module, RefuseError> {
-    determinize_inner(m, bundle, roots, options, None, None, rules, false)
+    determinize_inner(m, bundle, roots, options, None, None, rules, Mode::Ordinary)
+}
+
+/// Lower a grafted numeric query for source AD. Run the portable source
+/// rewrites while preserving the lowered graph for differentiation.
+pub fn determinize_before_ad(m: &Module, roots: &[Symbol]) -> Result<Module, RefuseError> {
+    let options = crate::LoweringOptions {
+        disable_optimizations: true,
+        ..Default::default()
+    };
+    determinize_inner(
+        m,
+        &ModuleBundle::new(),
+        Some(roots),
+        &options,
+        None,
+        None,
+        &RulePolicy::default(),
+        Mode::BeforeAd,
+    )
 }
 
 /// Lower measure queries before expression differentiation, preserving graph
@@ -147,7 +171,16 @@ pub fn prepare_graph_requests(
         disable_sufficient_statistics: true,
         ..*options
     };
-    determinize_inner(module, bundle, roots, &options, None, None, rules, true)
+    determinize_inner(
+        module,
+        bundle,
+        roots,
+        &options,
+        None,
+        None,
+        rules,
+        Mode::GraphRequests,
+    )
 }
 
 /// Trace the actual lowering-time reductions without changing the result.
@@ -177,7 +210,16 @@ pub fn determinize_with_options_report_and_rules(
     report: &mut crate::ReductionReport,
     rules: &RulePolicy,
 ) -> Result<Module, RefuseError> {
-    determinize_inner(m, bundle, roots, options, Some(report), None, rules, false)
+    determinize_inner(
+        m,
+        bundle,
+        roots,
+        options,
+        Some(report),
+        None,
+        rules,
+        Mode::Ordinary,
+    )
 }
 
 /// Inspect source measures after dependency resolution and inference, before
@@ -219,7 +261,7 @@ pub fn determinize_with_sampling_report_and_rules(
         Some(reductions),
         Some(inspect),
         rules,
-        false,
+        Mode::Ordinary,
     )
 }
 
@@ -234,6 +276,13 @@ struct SamplingInspection<'a> {
     refresh: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Ordinary,
+    BeforeAd,
+    GraphRequests,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn determinize_inner(
     m: &Module,
@@ -243,8 +292,9 @@ fn determinize_inner(
     mut report: Option<&mut crate::ReductionReport>,
     mut observer: Option<&mut dyn SamplingObserver>,
     rules: &RulePolicy,
-    graph_requests: bool,
+    mode: Mode,
 ) -> Result<Module, RefuseError> {
+    let graph_requests = mode == Mode::GraphRequests;
     let mut work = m.clone();
     let mut imports = crate::crossmodule::GraftState::default();
 
@@ -293,7 +343,7 @@ fn determinize_inner(
     }
 
     let mut specialize_sequences = true;
-    let mut optimise_source = !options.disable_optimizations;
+    let mut optimise_source = !options.disable_optimizations || mode == Mode::BeforeAd;
     let mut has_mass_queries = false;
     let mut sampling = SamplingInspection {
         observer,
@@ -405,6 +455,12 @@ fn determinize_inner(
                     }
                 } else {
                     crate::canon::canonicalize(&mut work, roots);
+                }
+                if work.has_volume_subtractions() {
+                    let mut pass = crate::volume::Stabilize::new(&work);
+                    if rewrite_calls(&mut work, |m, id| Ok(pass.rewrite(m, id)))? {
+                        let _ = flatppl_infer::infer(&mut work);
+                    }
                 }
                 if has_mass_queries && crate::log_mass::lower(&mut work) {
                     if let Some(roots) = roots {
@@ -527,6 +583,15 @@ fn graft_application_callees(
     bundle: &ModuleBundle,
     imports: &mut crate::crossmodule::GraftState,
 ) -> Result<bool, RefuseError> {
+    rewrite_calls(m, |m, id| {
+        crate::density::graft_kernel_application_callee(m, id, bundle, imports)
+    })
+}
+
+fn rewrite_calls(
+    m: &mut Module,
+    mut rewrite: impl FnMut(&mut Module, NodeId) -> Result<Option<NodeId>, RefuseError>,
+) -> Result<bool, RefuseError> {
     let bindings: Vec<_> = m.bindings().map(|(bid, b)| (bid, b.rhs)).collect();
     let mut mapped: Vec<Option<NodeId>> = vec![None; m.node_count()];
     let mut stack = Vec::new();
@@ -554,10 +619,8 @@ fn graft_application_callees(
             };
             // References keep their identity; their binding roots are visited
             // separately, including bindings that occur later in source order.
-            if let Some(grafted) =
-                crate::density::graft_kernel_application_callee(m, rhs, bundle, imports)?
-            {
-                rhs = grafted;
+            if let Some(replacement) = rewrite(m, rhs)? {
+                rhs = replacement;
                 changed = true;
             }
             mapped[id.index()] = Some(rhs);
@@ -814,11 +877,10 @@ fn desugar_get_disintegrate(
     // Structural split; a non-explicit-DAG disintegrate (§06 permits refusing
     // intractable / non-`lawof(record)` disintegrations) yields None → refuse.
     let (kernel, marginal) =
-        crate::disintegrate::split_disintegrate(m, disint_node).ok_or_else(|| RefuseError {
+        crate::disintegrate::split_disintegrate(m, disint_node).map_err(|reason| RefuseError {
             node: disint_node,
             construct: "disintegrate".to_string(),
-            reason: "disintegrate is not an explicit `lawof(record(…))` structural split"
-                .to_string(),
+            reason,
         })?;
     let replacement = if index == 1 { kernel } else { marginal };
     let new_rhs = substitute_in_tree(m, m.binding(bid).rhs, target_node, replacement);
@@ -846,13 +908,10 @@ fn desugar_restrict(
     target_node: NodeId,
 ) -> Result<(), RefuseError> {
     let desugared =
-        crate::disintegrate::rewrite_restrict(m, target_node).ok_or_else(|| RefuseError {
+        crate::disintegrate::rewrite_restrict(m, target_node).map_err(|reason| RefuseError {
             node: target_node,
             construct: "restrict".to_string(),
-            reason: "restrict(M, x) is not the explicit structural case: x must be a \
-                     record of observed values whose fields are all variates of a \
-                     lawof(record(…)) M"
-                .to_string(),
+            reason,
         })?;
     let new_rhs = substitute_in_tree(m, m.binding(bid).rhs, target_node, desugared);
     m.set_binding_rhs(bid, new_rhs);
@@ -873,6 +932,92 @@ fn desugar_restrict(
 fn is_measure_layer(m: &Module, id: NodeId) -> bool {
     matches!(m.node(id), Node::Call(c)
         if matches!(c.head, CallHead::Builtin(op) if MEASURE_VOCAB.contains(&op)))
+}
+
+/// Constructor densities and interval masses only build expressions. Use one
+/// inference pass for consecutive peers in the driver's breadth-first order.
+/// Stop before any query that can pin draws. Never descend into a selected
+/// query, since its replacement can change which operands survive.
+fn sibling_queries(m: &Module, root: NodeId, first: NodeId) -> Vec<NodeId> {
+    use crate::density::builtin_op;
+    let interval = is_op(m, first, BuiltinId::LogIntervalMass);
+    if root == first || m.has_graph_ad() || (!interval && !constructor_density(m, first)) {
+        return vec![first];
+    }
+    let mut pending = std::collections::VecDeque::from([root]);
+    let mut seen = vec![false; m.node_count()];
+    let mut queries = Vec::new();
+    while let Some(id) = pending.pop_front() {
+        if std::mem::replace(&mut seen[id.index()], true) {
+            continue;
+        }
+        if matches!(m.node(id), Node::Call(call) if call.is_reification()) {
+            continue;
+        }
+        if interval && is_op(m, id, BuiltinId::LogIntervalMass) {
+            queries.push(id);
+        } else if !interval
+            && matches!(
+                builtin_op(m, id),
+                Some(BuiltinId::Logdensityof | BuiltinId::Densityof)
+            )
+        {
+            if !constructor_density(m, id) {
+                break;
+            }
+            queries.push(id);
+        } else if !interval
+            && (is_op(m, id, BuiltinId::Totalmass)
+                || crate::density::broadcast_query_head(m, id).is_some()
+                || crate::density::integral::log_stable_interval_query(m, id).is_some())
+        {
+            break;
+        } else {
+            m.for_each_child(id, |child| pending.push_back(child));
+        }
+    }
+    if queries.first() != Some(&first) {
+        return vec![first];
+    }
+    // A shared query may also occur inside another candidate. A replacement
+    // is opaque to map_tree, so substituting both would duplicate that score.
+    if queries.len() > 1 {
+        seen.fill(false);
+        pending.clear();
+        for &id in &queries {
+            m.for_each_child(id, |child| pending.push_back(child));
+        }
+        while let Some(id) = pending.pop_back() {
+            if !std::mem::replace(&mut seen[id.index()], true) {
+                m.for_each_child(id, |child| pending.push_back(child));
+            }
+        }
+        if queries.iter().any(|id| seen[id.index()]) {
+            return vec![first];
+        }
+    }
+    queries
+}
+
+fn constructor_density(m: &Module, query: NodeId) -> bool {
+    let Node::Call(call) = m.node(query) else {
+        return false;
+    };
+    let [mut base, _] = *call.args else {
+        return false;
+    };
+    while let Node::Call(call) = m.node(base) {
+        match call.head {
+            CallHead::Builtin(BuiltinId::Dist(_)) => return true,
+            CallHead::Builtin(BuiltinId::Normalize | BuiltinId::Truncate)
+                if !call.args.is_empty() =>
+            {
+                base = call.args[0]
+            }
+            _ => break,
+        }
+    }
+    false
 }
 
 /// Attempt to rewrite `target_node` (inside `bid`'s subtree) using the first
@@ -948,56 +1093,42 @@ fn apply_rule(
         return Ok(());
     }
 
-    // --- density disintegration: logdensityof(lawof(M), v) / densityof(lawof(M), v) → deterministic density ---
-    // `densityof` shares this whole arm with `logdensityof` (it lowers via the
-    // same [`crate::density::lower_density_core`] dispatch, wrapped in `exp` —
-    // §06: `densityof(M,x) = exp(logdensityof(M,x))`); only the final lowering
-    // call differs.
-    let is_logdensityof = is_op(m, target_node, BuiltinId::Logdensityof);
-    let is_densityof = is_op(m, target_node, BuiltinId::Densityof);
-    if is_logdensityof || is_densityof {
-        // Defer-and-reloop for a cross-module query TARGET (GAP D). When the
-        // query's measure target is (or resolves via a `(%ref self …)` alias chain to)
-        // a cross-module `(%ref <alias> member)`, graft the referenced submodule
-        // subtree into the host and rewrite the query to point at the LOCAL
-        // grafted node — WITHOUT lowering yet. Returning here lets the driver loop
-        // re-run inference at the top of the NEXT iteration, which types the
-        // freshly-grafted subtree (crucially an `iid`'s const-evaluated domain
-        // shape). The re-scan then finds this same query with a now-local, typed
-        // target, `graft_query_target` returns `None`, and it lowers fully with a
-        // resolvable `iid_static_size`; the post-lowering sweep likewise runs
-        // after the grafted (now-typed) dead kernel binding has been classified,
-        // so it is swept rather than surviving into the conformance check. Without
-        // this deferral the old inline graft-then-lower ran on still-untyped nodes
-        // in a single call (iid-size refuse / KernelNotBuiltinArg refuse).
-        // `graft_query_target` rebuilds the deferred query with the SAME op name
-        // (`logdensityof` or `densityof`) it was given, so this branch is shared.
-        if let Some(new_query) =
-            crate::density::graft_query_target(m, target_node, bundle, imports)?
-        {
-            let new_rhs = substitute_in_tree(m, m.binding(bid).rhs, target_node, new_query);
-            m.set_binding_rhs(bid, new_rhs);
-            sampling.refresh = true;
-            // The initial standard-function pass could not see this dependency.
-            crate::stdfn::lower_std_module_functions(m, options)?;
-            // The intermediate `x = m.L` self-ref binding (if any) and the
-            // `helpers = load_module(…)` binding may now be dead; sweep the
-            // measure-typed ones so the next scan is clean.
-            sweep_dead_measure_bindings(m);
-            return Ok(());
+    if matches!(
+        crate::density::builtin_op(m, target_node),
+        Some(BuiltinId::Logdensityof | BuiltinId::Densityof | BuiltinId::LogIntervalMass)
+    ) {
+        let mut replacements = std::collections::HashMap::new();
+        let mut grafted = false;
+        for id in sibling_queries(m, m.binding(bid).rhs, target_node) {
+            let root = if is_op(m, id, BuiltinId::LogIntervalMass) {
+                crate::density::integral::lower_interval_mass(m, id, options)
+            } else if let Some(query) = crate::density::graft_query_target(m, id, bundle, imports)?
+            {
+                // A new dependency needs standard-function lowering and fresh
+                // inference (e.g. to recover an iid domain) before scoring.
+                replacements.insert(id, query);
+                grafted = true;
+                break;
+            } else if is_op(m, id, BuiltinId::Logdensityof) {
+                crate::density::lower_logdensityof(m, id, bundle, imports)
+            } else {
+                crate::density::lower_densityof(m, id, bundle, imports)
+            };
+            // Retry a later failure as the driver target: it may need imported
+            // operands that the first query did not require.
+            if id != target_node && root.is_err() {
+                break;
+            }
+            replacements.insert(id, root?);
         }
-        let new_root = if is_logdensityof {
-            crate::density::lower_logdensityof(m, target_node, bundle, imports)?
-        } else {
-            crate::density::lower_densityof(m, target_node, bundle, imports)?
-        };
-        let new_rhs = substitute_in_tree(m, m.binding(bid).rhs, target_node, new_root);
-        m.set_binding_rhs(bid, new_rhs);
-        // After lowering a logdensityof/densityof query, some measure bindings
-        // (e.g. `m = weighted(...)`) may now be dead code — the draw was pinned
-        // and the combinator binding is no longer referenced.  Sweep them out now
-        // so the outer scan loop does not encounter them as unhandled
-        // measure-layer nodes on the next iteration.
+        let rhs = map_tree(m, m.binding(bid).rhs, &mut |_, id| {
+            replacements.get(&id).copied()
+        });
+        m.set_binding_rhs(bid, rhs);
+        if grafted {
+            sampling.refresh = true;
+            crate::stdfn::lower_std_module_functions(m, options)?;
+        }
         sweep_dead_measure_bindings(m);
         return Ok(());
     }
@@ -1022,14 +1153,6 @@ fn apply_rule(
         return Ok(());
     }
 
-    if is_op(m, target_node, BuiltinId::LogIntervalMass) {
-        let mass = crate::density::integral::lower_interval_mass(m, target_node, options)?;
-        let rhs = substitute_in_tree(m, m.binding(bid).rhs, target_node, mass);
-        m.set_binding_rhs(bid, rhs);
-        sweep_dead_measure_bindings(m);
-        return Ok(());
-    }
-
     // --- β-law: lawof(draw ?m) → ?m ---
     if let Some(measure_id) = try_beta_law(m, target_node) {
         // Replace every occurrence of `target_node` in the binding tree.
@@ -1043,7 +1166,13 @@ fn apply_rule(
 
     // --- No rule matched: refuse with the op name ---
     let construct = op_name(m, target_node);
-    let reason = format!("no determinization rule for the `{construct}` measure-layer construct");
+    let reason = if is_op(m, target_node, BuiltinId::Draw) {
+        "FlatPDL cannot hold a `draw` without an RNG state: sample it with `rand` from \
+         `rnginit` or `external(rngstates)`, or retain only bindings that do not read its value"
+            .to_string()
+    } else {
+        format!("no determinization rule for the `{construct}` measure-layer construct")
+    };
     Err(RefuseError {
         node: target_node,
         construct,

@@ -303,3 +303,48 @@ outputs = out
     .unwrap();
     assert!(unmasked.contains("tensor<6x3x"), "{unmasked}");
 }
+
+#[test]
+fn paired_reads_of_a_product_contract_only_the_requested_rows_and_columns() {
+    let source = "a=external(cartpow(reals,[24,3]))
+b=external(cartpow(reals,[3,32]))
+rows=[1,3,1,5]
+cols=[2,1,2,6]
+inputs=(a,b)
+outputs=get0.(fill(a*b,4),rows,cols)
+";
+    for get in ["get0.", "get."] {
+        let selected = emit(&source.replace("get0.", get)).unwrap();
+        assert!(selected.contains("tensor<4x3xf32>, tensor<4x3xf32>) -> tensor<4xf32>"));
+        assert!(selected.contains("precision = [HIGHEST, HIGHEST]"));
+    }
+    let live = emit(&source.replace("inputs=(a,b)", "inputs=(a,b,cols)")).unwrap();
+    assert!(!live.contains("\"stablehlo.case\""));
+    let checked = source
+        .replace("inputs=(a,b)", "i=external(integers)\ninputs=(a,b,i)")
+        .replace("a*b", "a*get0(fill(b,2),i)");
+    let checked = emit(&checked).unwrap();
+    assert!(checked.contains("flatppl.runtime_status"));
+    assert!(!checked.contains("\"stablehlo.case\""));
+    for outputs in ["(p,picks)", "(picks,p)"] {
+        let shared = source.replace(
+            "outputs=get0.(fill(a*b,4),rows,cols)",
+            &format!("p=a*b\npicks=get0.(fill(p,4),rows,cols)\noutputs={outputs}"),
+        );
+        let inline = if outputs == "(p,picks)" {
+            "(a*b,picks)"
+        } else {
+            "(picks,a*b)"
+        };
+        let written_twice = shared.replace(outputs, inline);
+        for query in [shared, written_twice] {
+            let ir = emit(&query).unwrap();
+            assert_eq!(ir.matches("stablehlo.dot_general").count(), 1, "{ir}");
+            assert!(!ir.contains("\"stablehlo.case\""));
+        }
+    }
+    let dense =
+        emit(&source.replace("get0.(fill(a*b,4),rows,cols)", "get0(a*b,rows,cols)")).unwrap();
+    assert!(dense.contains("-> tensor<4x4xf32>"), "{dense}");
+    assert!(!dense.contains("\"stablehlo.case\""));
+}

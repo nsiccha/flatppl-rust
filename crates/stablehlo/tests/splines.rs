@@ -43,7 +43,7 @@ fn serialized_default_flatpdl_keeps_spline_domain_status() {
             sp = standard_module("splines", "0.1")
             x = external(reals)
             inputs = x
-            outputs = sp.interp_linear(x, {grid}, [0, 1, 4])
+            outputs = sp.interp_linear(x, {grid}, [0, 1, 4], "constant")
         "#
         );
         let mut module = flatppl_syntax::parse(&source).unwrap();

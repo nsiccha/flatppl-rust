@@ -4,6 +4,9 @@
 
 use super::*;
 
+#[path = "order.rs"]
+mod order;
+
 impl Emitter<'_> {
     pub(super) fn bessel_principal_parts(
         &mut self,
@@ -11,7 +14,12 @@ impl Emitter<'_> {
         order: &Value,
         x: &Value,
     ) -> (Value, Value) {
-        let magnitude = self.bessel_real(member, order, x);
+        let derivative = member.strip_suffix("_grad_v");
+        let magnitude = if derivative.is_some() {
+            self.bessel_order_grad(member, order, x)
+        } else {
+            self.bessel_real(member, order, x)
+        };
         let (sine, cosine) = self.special_sincospi(order);
         let zero = self.scalar(0.0);
         let negative = self.compare("LT", x, &zero);
@@ -22,10 +30,23 @@ impl Emitter<'_> {
         let absolute = self.abs(&magnitude);
         let infinity = self.constant_like(f64::INFINITY, &magnitude);
         let infinite = self.compare("EQ", &absolute, &infinity);
-        let cosine_zero = self.and(&cosine_zero, &infinite);
-        let sine_zero = self.and(&sine_zero, &infinite);
-        let real_part = self.select(&cosine_zero, &zero, &real_part);
-        let imag_part = self.select(&sine_zero, &zero, &imag_part);
+        let zero_real = self.and(&cosine_zero, &infinite);
+        let zero_imag = self.and(&sine_zero, &infinite);
+        let real_part = self.select(&zero_real, &zero, &real_part);
+        let imag_part = self.select(&zero_imag, &zero, &imag_part);
+        // On the cut, differentiate the factor exp(iπv) even at integer v.
+        let (real_part, imag_part) = if let Some(base) = derivative {
+            let b = self.bessel_real(base, order, x);
+            let pi = self.scalar(std::f64::consts::PI);
+            let b = self.mul(&b, &pi);
+            let sin_b = self.mul(&sine, &b);
+            let cos_b = self.mul(&cosine, &b);
+            let sin_b = self.select(&sine_zero, &zero, &sin_b);
+            let cos_b = self.select(&cosine_zero, &zero, &cos_b);
+            (self.sub(&real_part, &sin_b), self.add(&imag_part, &cos_b))
+        } else {
+            (real_part, imag_part)
+        };
         (
             self.select(&negative, &real_part, &magnitude),
             self.select(&negative, &imag_part, &zero),
@@ -133,6 +154,7 @@ impl Emitter<'_> {
         x: &Value,
         modified: bool,
         logarithmic: bool,
+        order_grad: bool,
     ) -> Value {
         let one = self.constant_like(1.0, x);
         let zero = self.constant_like(0.0, x);
@@ -164,42 +186,55 @@ impl Emitter<'_> {
         let sixty_four = self.scalar(64.0);
         let budget = self.add(&peak, &spread);
         let budget = self.add(&budget, &sixty_four);
-        let state = self.special_loop(
-            4096,
-            &budget,
-            &[one.clone(), one.clone(), zero.clone(), zero.clone()],
-            |e, index, state| {
-                let k = e.convert(index, ElemKind::Real);
-                let k = e.add(&k, &one);
-                let denominator = e.add(order, &k);
-                let denominator = e.mul(&denominator, &k);
-                let factor = e.div(&square, &denominator);
-                let term = e.mul(&state[0], &factor);
-                let sum = e.add(&state[1], &term);
-                let mag_term = e.abs(&term);
-                let mag_sum = e.abs(&sum);
-                let bound = e.mul(&tolerance, &mag_sum);
-                let converged = e.compare("LE", &mag_term, &bound);
-                let done = e.compare("NE", &state[3], &zero);
-                let keep = e.or(&done, &converged);
-                let sum = e.select(&done, &state[1], &sum);
-                let large = e.compare("GT", &mag_sum, &scale);
-                let factor = e.select(&large, &inverse_scale, &one);
-                let sum = e.mul(&sum, &factor);
-                let term = e.mul(&term, &factor);
-                let term = e.select(&keep, &zero, &term);
-                let add_scale = e.select(&large, &log_scale, &zero);
-                let saved_scale = e.add(&state[2], &add_scale);
-                let flag = e.convert(&keep, ElemKind::Real);
-                vec![term, sum, saved_scale, flag]
-            },
-        );
         let logx = self.log(&half_x);
-        let power = self.mul(order, &logx);
         let op1 = self.add(order, &one);
+        let mut initial = vec![one.clone(), one.clone(), zero.clone(), zero.clone()];
+        if order_grad {
+            // The kth term's order derivative is the term times
+            // log(x/2) - ψ(v+k+1). Update the latter by recurrence.
+            let psi = self.chlo_unary("chlo.digamma", &op1);
+            let score = self.sub(&logx, &psi);
+            initial.extend([score.clone(), score]);
+        }
+        let state = self.special_loop(4096, &budget, &initial, |e, index, state| {
+            let k = e.convert(index, ElemKind::Real);
+            let k = e.add(&k, &one);
+            let vk = e.add(order, &k);
+            let denominator = e.mul(&vk, &k);
+            let factor = e.div(&square, &denominator);
+            let term = e.mul(&state[0], &factor);
+            let sum = e.add(&state[1], &term);
+            let mag_term = e.abs(&term);
+            let mag_sum = e.abs(&sum);
+            let bound = e.mul(&tolerance, &mag_sum);
+            let converged = e.compare("LE", &mag_term, &bound);
+            let done = e.compare("NE", &state[3], &zero);
+            let keep = e.or(&done, &converged);
+            let sum = e.select(&done, &state[1], &sum);
+            let large = e.compare("GT", &mag_sum, &scale);
+            let factor = e.select(&large, &inverse_scale, &one);
+            let sum = e.mul(&sum, &factor);
+            let scaled_term = e.mul(&term, &factor);
+            let term = e.select(&keep, &zero, &scaled_term);
+            let add_scale = e.select(&large, &log_scale, &zero);
+            let saved_scale = e.add(&state[2], &add_scale);
+            let flag = e.convert(&keep, ElemKind::Real);
+            let mut next = vec![term, sum, saved_scale, flag];
+            if order_grad {
+                let step = e.div(&one, &vk);
+                let score = e.sub(&state[4], &step);
+                let partial = e.mul(&scaled_term, &score);
+                let old = e.mul(&state[5], &factor);
+                let slope = e.add(&old, &partial);
+                next.extend([score, slope]);
+            }
+            next
+        });
+        let power = self.mul(order, &logx);
         let gamma = self.lgamma(&op1);
         let log_value = self.sub(&power, &gamma);
-        let magnitude = self.abs(&state[1]);
+        let total = &state[if order_grad { 5 } else { 1 }];
+        let magnitude = self.abs(total);
         let log_sum = self.log(&magnitude);
         let log_value = self.add(&log_value, &log_sum);
         let log_value = self.add(&log_value, &state[2]);
@@ -208,7 +243,7 @@ impl Emitter<'_> {
         } else {
             self.exp(&log_value)
         };
-        let negative = self.compare("LT", &state[1], &zero);
+        let negative = self.compare("LT", total, &zero);
         let minus = self.neg(&value);
         let value = self.select(&negative, &minus, &value);
         let converged = self.compare("GT", &state[3], &zero);
@@ -216,13 +251,16 @@ impl Emitter<'_> {
         self.select(&converged, &value, &nan)
     }
 
-    fn bessel_hankel(&mut self, order: &Value, x: &Value) -> (Value, Value) {
+    fn bessel_hankel(&mut self, order: &Value, x: &Value, order_grad: bool) -> (Value, Value) {
         let one = self.constant_like(1.0, x);
         let zero = self.constant_like(0.0, x);
         let four = self.scalar(4.0);
         let square = self.mul(order, order);
         let mu = self.mul(&square, &four);
-        let initial = [one.clone(), one, zero.clone()];
+        let mut initial = vec![one.clone(), one, zero.clone()];
+        if order_grad {
+            initial.extend([zero.clone(), zero.clone(), zero.clone()]);
+        }
         let axes = self.axes_of(&initial[0]);
         let state = self.matrix_loop(32, 0, &initial, |e, index, state| {
             let state: Vec<_> = state.iter().map(|v| e.axes_view(v, axes.clone())).collect();
@@ -256,7 +294,22 @@ impl Emitter<'_> {
             let q_term = e.select(&is_even, &zero, &signed);
             let p = e.add(&state[1], &p_term);
             let q = e.add(&state[2], &q_term);
-            vec![term, p, q]
+            let mut next = vec![term, p, q];
+            if order_grad {
+                // Use the product rule. A zero coefficient at a half-integer
+                // order need not have zero derivative.
+                let denom = e.mul(&k, x);
+                let dr = e.div(order, &denom);
+                let a = e.mul(&dr, &state[0]);
+                let b = e.mul(&factor, &state[3]);
+                let dt = e.add(&a, &b);
+                let minus = e.neg(&dt);
+                let signed = e.select(&positive, &dt, &minus);
+                let dp = e.select(&is_even, &signed, &zero);
+                let dq = e.select(&is_even, &zero, &signed);
+                next.extend([dt, e.add(&state[4], &dp), e.add(&state[5], &dq)]);
+            }
+            next
         });
         let state: Vec<_> = state
             .iter()
@@ -270,10 +323,17 @@ impl Emitter<'_> {
         let phase = self.sub(&phase, &quarter_pi);
         let cosine = self.cos(&phase);
         let sine = self.sin(&phase);
-        let pc = self.mul(&state[1], &cosine);
-        let qs = self.mul(&state[2], &sine);
-        let ps = self.mul(&state[1], &sine);
-        let qc = self.mul(&state[2], &cosine);
+        let (p, q) = if order_grad {
+            let dp = self.mul(&half_pi, &state[2]);
+            let dq = self.mul(&half_pi, &state[1]);
+            (self.add(&state[4], &dp), self.sub(&state[5], &dq))
+        } else {
+            (state[1].clone(), state[2].clone())
+        };
+        let pc = self.mul(&p, &cosine);
+        let qs = self.mul(&q, &sine);
+        let ps = self.mul(&p, &sine);
+        let qc = self.mul(&q, &cosine);
         let j = self.sub(&pc, &qs);
         let y = self.add(&ps, &qc);
         let two = self.scalar(2.0);
@@ -284,6 +344,17 @@ impl Emitter<'_> {
     }
 
     fn bessel_tail_log(&mut self, order: &Value, x: &Value, kind: u8, scaled: bool) -> Value {
+        self.bessel_tail_log_impl(order, x, kind, scaled, false)
+    }
+
+    fn bessel_tail_log_impl(
+        &mut self,
+        order: &Value,
+        x: &Value,
+        kind: u8,
+        scaled: bool,
+        order_grad: bool,
+    ) -> Value {
         let actual_order = order;
         let actual_x = x;
         let one = self.constant_like(1.0, x);
@@ -335,13 +406,22 @@ impl Emitter<'_> {
         let value = self.special_quad_with_roundoff(&upper, x, &frequency, &roundoff, |e, t| {
             let exponent = e.bessel_tail_exponent(order, x, t, kind);
             let exponent = e.sub(&exponent, &peak);
-            e.exp(&exponent)
+            let value = e.exp(&exponent);
+            if order_grad {
+                // d cosh(vt)/dv = t tanh(vt) cosh(vt).
+                let vt = e.mul(order, t);
+                let ratio = e.tanh(&vt);
+                let weight = e.mul(t, &ratio);
+                e.mul(&weight, &value)
+            } else {
+                value
+            }
         });
         let log_value = self.log(&value);
         let log_value = self.add(&peak, &log_value);
         let log_value = if kind == 0 {
             let safe_large = self.max(&safe_x, &cutoff);
-            let asymptotic = self.bessel_k_asymptotic_log(order, &safe_large);
+            let asymptotic = self.bessel_k_asymptotic_log(order, &safe_large, order_grad);
             let large = self.compare("GT", &safe_x, &cutoff);
             self.select(&large, &asymptotic, &log_value)
         } else {
@@ -350,7 +430,13 @@ impl Emitter<'_> {
         let log_value = if kind == 0 {
             let uniform_order = self.select(&use_uniform, actual_order, &uniform_threshold);
             let uniform_x = self.select(&use_uniform, actual_x, &one);
-            let uniform = self.bessel_uniform_modified_log(&uniform_order, &uniform_x, false, true);
+            let uniform = self.bessel_uniform_modified_log(
+                &uniform_order,
+                &uniform_x,
+                false,
+                true,
+                order_grad,
+            );
             self.select(&use_uniform, &uniform, &log_value)
         } else {
             log_value
@@ -362,14 +448,26 @@ impl Emitter<'_> {
         }
     }
 
-    /// DLMF 10.40.2 after exp(-x) is factored out, for x>max(40,2v²).
-    fn bessel_k_asymptotic_log(&mut self, order: &Value, x: &Value) -> Value {
+    /// DLMF 10.40.1–2. I alternates the signs of the K coefficients.
+    /// For an order derivative return the magnitude of the differentiated sum.
+    fn bessel_modified_sum(
+        &mut self,
+        order: &Value,
+        x: &Value,
+        modified_i: bool,
+        order_grad: bool,
+    ) -> Value {
         let one = self.constant_like(1.0, x);
         let four = self.scalar(4.0);
         let square = self.mul(order, order);
         let mu = self.mul(&four, &square);
         let axes = self.axes_of(&one);
-        let state = self.matrix_loop(32, 0, &[one.clone(), one.clone()], |e, index, state| {
+        let mut initial = vec![one.clone(), one.clone()];
+        if order_grad {
+            let zero = self.constant_like(0.0, x);
+            initial.extend([zero.clone(), zero]);
+        }
+        let state = self.matrix_loop(32, 0, &initial, |e, index, state| {
             let state: Vec<_> = state.iter().map(|v| e.axes_view(v, axes.clone())).collect();
             let k = e.convert(index, ElemKind::Real);
             let k = e.add(&k, &one);
@@ -381,12 +479,28 @@ impl Emitter<'_> {
             let numerator = e.sub(&mu, &odd);
             let denominator = e.mul(&eight, &k);
             let denominator = e.mul(&denominator, x);
-            let factor = e.div(&numerator, &denominator);
+            let ratio = e.div(&numerator, &denominator);
+            let factor = if modified_i { e.neg(&ratio) } else { ratio };
             let term = e.mul(&state[0], &factor);
             let sum = e.add(&state[1], &term);
-            vec![term, sum]
+            let mut next = vec![term, sum];
+            if order_grad {
+                // I decreases in v, so propagate the negative derivative for I.
+                let kx = e.mul(&k, x);
+                let dr = e.div(order, &kx);
+                let dt = e.mul(&state[0], &dr);
+                let carry = e.mul(&state[2], &factor);
+                let dt = e.add(&dt, &carry);
+                let ds = e.add(&state[3], &dt);
+                next.extend([dt, ds]);
+            }
+            next
         });
-        let sum = self.axes_view(&state[1], axes);
+        self.axes_view(&state[if order_grad { 3 } else { 1 }], axes)
+    }
+
+    fn bessel_k_asymptotic_log(&mut self, order: &Value, x: &Value, order_grad: bool) -> Value {
+        let sum = self.bessel_modified_sum(order, x, false, order_grad);
         let log_sum = self.log(&sum);
         let logx = self.log(x);
         let constant = self.scalar((std::f64::consts::PI / 2.0).ln());
@@ -449,10 +563,22 @@ impl Emitter<'_> {
         let limit = self.sqrt(&limit);
         let limit = self.max(&limit, &ten);
         let xs = self.min(x, &limit);
-        let series = self.bessel_series(order, &xs, false, false);
+        let series = self.bessel_series(order, &xs, false, false, false);
         let use_series = self.compare("LT", x, &limit);
         let pi = self.scalar(std::f64::consts::PI);
+        let two = self.scalar(2.0);
+        let forty = self.scalar(40.0);
+        let square = self.mul(order, order);
+        let cutoff = self.mul(&two, &square);
+        let cutoff = self.max(&cutoff, &forty);
+        let large = self.compare("GT", x, &cutoff);
+        let safe_large = self.max(x, &cutoff);
+        // Quadrature uses one panel count across the batch. A lane evaluated
+        // by another method must not inflate that count for its neighbours.
         let frequency = self.add(order, x);
+        let zero = self.scalar(0.0);
+        let skip = self.or(&large, &use_series);
+        let frequency = self.select(&skip, &zero, &frequency);
         let integral = self.special_quad(&pi, x, &frequency, |e, t| {
             let phase = e.mul(order, t);
             let sin = e.sin(t);
@@ -465,26 +591,51 @@ impl Emitter<'_> {
         let tail = self.mul(&sinpi, &tail);
         let integral = self.sub(&integral, &tail);
         let integral = self.div(&integral, &pi);
-        let two = self.scalar(2.0);
-        let forty = self.scalar(40.0);
-        let square = self.mul(order, order);
-        let cutoff = self.mul(&two, &square);
-        let cutoff = self.max(&cutoff, &forty);
-        let large = self.compare("GT", x, &cutoff);
-        let safe_large = self.max(x, &cutoff);
-        let (asymptotic, _) = self.bessel_hankel(order, &safe_large);
+        let (asymptotic, _) = self.bessel_hankel(order, &safe_large, false);
         let value = self.select(&large, &asymptotic, &integral);
         self.select(&use_series, &series, &value)
     }
 
     fn bessel_positive_j(&mut self, order: &Value, x: &Value) -> Value {
         let base = self.bessel_j_base(order, x);
+        let use_miller = self.use_miller(order, x, 10.0);
+        let miller = self.bessel_miller(order, x, &use_miller, false);
+        self.select(&use_miller, &miller, &base)
+    }
+
+    fn use_miller(&mut self, order: &Value, x: &Value, small: f64) -> Value {
+        let eight = self.scalar(8.0);
+        let one = self.scalar(1.0);
+        let large_order = self.compare("GT", order, &eight);
+        let half = self.scalar(0.5);
+        let half_x = self.mul(x, &half);
+        let order_above = self.compare("GT", order, &half_x);
+        let use_miller = self.and(&large_order, &order_above);
+        let square = self.mul(x, x);
+        let limit = self.add(order, &one);
+        let limit = self.mul(&limit, &eight);
+        let not_series = self.compare("GE", &square, &limit);
+        let small = self.scalar(small);
+        let not_small = self.compare("GE", x, &small);
+        let not_series = self.and(&not_series, &not_small);
+        self.and(&use_miller, &not_series)
+    }
+
+    // Differentiate the Miller recurrence before normalizing at the larger
+    // of two adjacent orders. Common scale factors cancel in the ratio.
+    fn bessel_miller(
+        &mut self,
+        order: &Value,
+        x: &Value,
+        active: &Value,
+        order_grad: bool,
+    ) -> Value {
+        let one = self.scalar(1.0);
+        let order = &self.select(active, order, &one);
+        let x = &self.select(active, x, &one);
         let integer = self.floor(order);
         let fraction = self.sub(order, &integer);
-        let one = self.scalar(1.0);
         let next_fraction = self.add(&fraction, &one);
-        let j0 = self.bessel_j_base(&fraction, x);
-        let j1 = self.bessel_j_base(&next_fraction, x);
         let top = self.max(order, x);
         let top = self.ceil(&top);
         let forty = self.scalar(40.0);
@@ -501,64 +652,81 @@ impl Emitter<'_> {
             Dtype::F64 => 1e150,
         });
         let inverse_scale = self.div(&one, &scale);
-        let state = self.special_loop(
-            4096,
-            &top,
-            &[initial_one, zero.clone(), zero.clone(), zero.clone()],
-            |e, index, state| {
-                let i = e.convert(index, ElemKind::Real);
-                let n = e.sub(&top, &i);
-                let active = e.compare("GT", &n, &zero);
-                let n = e.max(&n, &zero);
-                let selected = e.compare("EQ", &n, &integer);
-                let selected = e.select(&selected, &state[0], &state[2]);
-                let nf = e.add(&n, &fraction);
-                let two = e.scalar(2.0);
-                let coefficient = e.mul(&two, &nf);
-                let coefficient = e.div(&coefficient, x);
-                let current = e.mul(&coefficient, &state[0]);
-                let current = e.sub(&current, &state[1]);
-                let magnitude = e.abs(&current);
-                let large = e.compare("GT", &magnitude, &scale);
-                let factor = e.select(&large, &inverse_scale, &one);
-                let current = e.mul(&current, &factor);
-                let next = e.mul(&state[0], &factor);
-                let selected = e.mul(&selected, &factor);
-                let current = e.select(&active, &current, &state[0]);
-                let next = e.select(&active, &next, &state[1]);
-                let selected = e.select(&active, &selected, &state[2]);
-                let done = e.compare("LE", &n, &one);
-                let done = e.convert(&done, ElemKind::Real);
-                vec![current, next, selected, done]
-            },
-        );
+        let mut initial = vec![initial_one, zero.clone(), zero.clone()];
+        if order_grad {
+            initial.extend([zero.clone(), zero.clone(), zero.clone()]);
+        }
+        let state = self.special_loop(4096, &top, &initial, |e, index, state| {
+            let i = e.convert(index, ElemKind::Real);
+            let n = e.sub(&top, &i);
+            let active = e.compare("GT", &n, &zero);
+            let n = e.max(&n, &zero);
+            let target = e.compare("EQ", &n, &integer);
+            let selected = e.select(&target, &state[0], &state[2]);
+            let nf = e.add(&n, &fraction);
+            let two = e.scalar(2.0);
+            let coefficient = e.mul(&two, &nf);
+            let coefficient = e.div(&coefficient, x);
+            let current = e.mul(&coefficient, &state[0]);
+            let current = e.sub(&current, &state[1]);
+            let magnitude = e.abs(&current);
+            let large = e.compare("GT", &magnitude, &scale);
+            let factor = e.select(&large, &inverse_scale, &one);
+            let current = e.mul(&current, &factor);
+            let next = e.mul(&state[0], &factor);
+            let selected = e.mul(&selected, &factor);
+            let current = e.select(&active, &current, &state[0]);
+            let next = e.select(&active, &next, &state[1]);
+            let selected = e.select(&active, &selected, &state[2]);
+            let mut values = vec![current, next, selected];
+            if order_grad {
+                let ds = e.select(&target, &state[3], &state[5]);
+                let dc = e.mul(&coefficient, &state[3]);
+                let dc = e.sub(&dc, &state[4]);
+                let slope = e.div(&two, x);
+                let slope = e.mul(&slope, &state[0]);
+                let dc = e.add(&dc, &slope);
+                for (i, value) in [dc, state[3].clone(), ds].iter().enumerate() {
+                    let scaled = e.mul(value, &factor);
+                    values.push(e.select(&active, &scaled, &state[i + 3]));
+                }
+            }
+            values
+        });
         let a0 = self.abs(&state[0]);
         let a1 = self.abs(&state[1]);
         let normalize_zero = self.compare("GT", &a0, &a1);
         let denominator = self.select(&normalize_zero, &state[0], &state[1]);
-        let normalization = self.select(&normalize_zero, &j0, &j1);
+        let nu = self.select(&normalize_zero, &fraction, &next_fraction);
+        let normalization = self.bessel_j_base(&nu, x);
         let ratio = self.div(&state[2], &denominator);
-        let miller = self.mul(&ratio, &normalization);
-        let eight = self.scalar(8.0);
-        let large_order = self.compare("GT", order, &eight);
-        let half = self.scalar(0.5);
-        let half_x = self.mul(x, &half);
-        let order_above = self.compare("GT", order, &half_x);
-        let use_miller = self.and(&large_order, &order_above);
-        let square = self.mul(x, x);
-        let limit = self.add(order, &one);
-        let limit = self.mul(&limit, &eight);
-        let not_series = self.compare("GE", &square, &limit);
-        let ten = self.scalar(10.0);
-        let not_small = self.compare("GE", x, &ten);
-        let not_series = self.and(&not_series, &not_small);
-        let use_miller = self.and(&use_miller, &not_series);
-        self.select(&use_miller, &miller, &base)
+        if !order_grad {
+            return self.mul(&ratio, &normalization);
+        }
+        let dn = self.bessel_jy_order_base(&nu, x, false);
+        let dd = self.select(&normalize_zero, &state[3], &state[4]);
+        let product = self.mul(&ratio, &dd);
+        let dr = self.sub(&state[5], &product);
+        let dr = self.div(&dr, &denominator);
+        let left = self.mul(&dr, &normalization);
+        let right = self.mul(&ratio, &dn);
+        self.add(&left, &right)
     }
 
     fn bessel_positive_y(&mut self, order: &Value, x: &Value) -> Value {
         let pi = self.scalar(std::f64::consts::PI);
+        let two = self.scalar(2.0);
+        let forty = self.scalar(40.0);
+        let square = self.mul(order, order);
+        let cutoff = self.mul(&two, &square);
+        let cutoff = self.max(&cutoff, &forty);
+        let large = self.compare("GT", x, &cutoff);
+        let safe_large = self.max(x, &cutoff);
+        // Quadrature uses one panel count across the batch. A lane evaluated
+        // by another method must not inflate that count for its neighbours.
         let frequency = self.add(order, x);
+        let zero = self.scalar(0.0);
+        let frequency = self.select(&large, &zero, &frequency);
         let integral = self.special_quad(&pi, x, &frequency, |e, t| {
             let sine = e.sin(t);
             let left = e.mul(x, &sine);
@@ -573,14 +741,7 @@ impl Emitter<'_> {
         let integral = self.sub(&integral, &positive);
         let integral = self.sub(&integral, &correction);
         let value = self.div(&integral, &pi);
-        let two = self.scalar(2.0);
-        let forty = self.scalar(40.0);
-        let square = self.mul(order, order);
-        let cutoff = self.mul(&two, &square);
-        let cutoff = self.max(&cutoff, &forty);
-        let large = self.compare("GT", x, &cutoff);
-        let safe_large = self.max(x, &cutoff);
-        let (_, asymptotic) = self.bessel_hankel(order, &safe_large);
+        let (_, asymptotic) = self.bessel_hankel(order, &safe_large, false);
         self.select(&large, &asymptotic, &value)
     }
 
@@ -591,6 +752,7 @@ impl Emitter<'_> {
         x: &Value,
         modified_i: bool,
         scaled: bool,
+        order_grad: bool,
     ) -> Value {
         let one = self.constant_like(1.0, x);
         let largest = self.max(order, x);
@@ -628,7 +790,15 @@ impl Emitter<'_> {
         };
         let mut inverse_power = one.clone();
         let mut sum = one;
-        for _ in 0..10 {
+        let mut slope = self.constant_like(0.0, x);
+        let dt = if order_grad {
+            let xr = self.div(x, &radius);
+            let square = self.mul(&xr, &xr);
+            self.div(&square, &radius)
+        } else {
+            slope.clone()
+        };
+        for k in 1..=10 {
             let mut next = vec![0.0; coefficients.len() + 3];
             for (p, &c) in coefficients.iter().enumerate() {
                 next[p + 1] += c * (p as f64 / 2.0 + 1.0 / (8.0 * (p + 1) as f64));
@@ -639,6 +809,22 @@ impl Emitter<'_> {
             let polynomial = crate::registry::horner(self, &t, &coefficients);
             let term = self.mul(&polynomial, &inverse_power);
             sum = self.add(&sum, &term);
+            if order_grad {
+                let dc: Vec<_> = coefficients
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .map(|(i, c)| i as f64 * c)
+                    .collect();
+                let du = crate::registry::horner(self, &t, &dc);
+                let du = self.mul(&du, &dt);
+                let k = self.scalar(k as f64);
+                let k = self.div(&k, order);
+                let change = self.mul(&polynomial, &k);
+                let change = self.sub(&du, &change);
+                let change = self.mul(&change, &inverse_power);
+                slope = self.add(&slope, &change);
+            }
         }
         let log_sum = self.log(&sum);
         let log_radius = self.log(&radius);
@@ -647,7 +833,22 @@ impl Emitter<'_> {
         let half = self.scalar(0.5);
         let normalization = self.mul(&half, &normalization);
         let value = self.sub(&exponent, &normalization);
-        let value = self.add(&value, &log_sum);
+        let mut value = self.add(&value, &log_sum);
+        if order_grad {
+            // d(r - v asinh(v/x))/dv = -asinh(v/x). Keep the
+            // magnitude in log space even when the primal overflows.
+            let norm = self.mul(&half, &t);
+            let norm = self.div(&norm, &radius);
+            let slope = self.div(&slope, &sum);
+            let slope = self.sub(&slope, &norm);
+            let slope = if modified_i {
+                self.sub(&saddle, &slope)
+            } else {
+                self.add(&saddle, &slope)
+            };
+            let log_slope = self.log(&slope);
+            value = self.add(&value, &log_slope);
+        }
         if modified_i {
             value
         } else {
@@ -708,7 +909,7 @@ impl Emitter<'_> {
             let uniform_order = self.select(&use_uniform, order, &threshold);
             let uniform_x = self.select(&use_uniform, x, &one);
             let uniform =
-                self.bessel_uniform_modified_log(&uniform_order, &uniform_x, true, scaled);
+                self.bessel_uniform_modified_log(&uniform_order, &uniform_x, true, scaled, false);
             let safe_small = self.min(x, &one);
             let small = self.bessel_small_i_log(order, &safe_small, scaled);
             let special = self.or(&small_x, &use_uniform);
@@ -734,45 +935,20 @@ impl Emitter<'_> {
         let cutoff = self.mul(&two, &square);
         let cutoff = self.max(&cutoff, &forty);
         let safe_series = self.min(x, &cutoff);
-        let series = self.bessel_series(order, &safe_series, true, logarithmic);
+        let series = self.bessel_series(order, &safe_series, true, logarithmic, false);
         let series = if scaled {
             self.sub(&series, &safe_series)
         } else {
             series
         };
         let safe_large = self.max(x, &cutoff);
-        let one = self.constant_like(1.0, x);
-        let four = self.scalar(4.0);
-        let mu = self.mul(&square, &four);
-        let axes = self.axes_of(&one);
-        let state = self.matrix_loop(32, 0, &[one.clone(), one], |e, index, state| {
-            let state: Vec<_> = state.iter().map(|v| e.axes_view(v, axes.clone())).collect();
-            let one = e.scalar(1.0);
-            let two = e.scalar(2.0);
-            let eight = e.scalar(8.0);
-            let k = e.convert(index, ElemKind::Real);
-            let k = e.add(&k, &one);
-            let odd = e.mul(&k, &two);
-            let odd = e.sub(&odd, &one);
-            let odd = e.mul(&odd, &odd);
-            let numerator = e.sub(&odd, &mu);
-            let denominator = e.mul(&eight, &k);
-            let denominator = e.mul(&denominator, &safe_large);
-            let factor = e.div(&numerator, &denominator);
-            let term = e.mul(&state[0], &factor);
-            let sum = e.add(&state[1], &term);
-            vec![term, sum]
-        });
-        let state: Vec<_> = state
-            .iter()
-            .map(|v| self.axes_view(v, axes.clone()))
-            .collect();
+        let sum = self.bessel_modified_sum(order, &safe_large, true, false);
         let two_pi = self.scalar(2.0 * std::f64::consts::PI);
         let denominator = self.mul(&two_pi, &safe_large);
         let log_denominator = self.log(&denominator);
         let half = self.scalar(0.5);
         let log_denominator = self.mul(&half, &log_denominator);
-        let log_sum = self.log(&state[1]);
+        let log_sum = self.log(&sum);
         let log_value = if scaled {
             self.neg(&log_denominator)
         } else {
@@ -943,33 +1119,46 @@ impl Emitter<'_> {
         }
     }
 
-    pub(super) fn airy_ai(&mut self, x: &Value) -> Value {
+    pub(super) fn airy_ai(&mut self, x: &Value, derivative: bool) -> Value {
         let x = self.convert(x, ElemKind::Real);
         let magnitude = self.abs(&x);
         let one = self.scalar(1.0);
         let near_origin = self.compare("LT", &magnitude, &one);
         let magnitude = self.select(&near_origin, &one, &magnitude);
-        let one_third = self.scalar(1.0 / 3.0);
-        let minus_third = self.scalar(-1.0 / 3.0);
+        // DLMF 9.6. For Ai' the orders change from ±1/3 to ±2/3.
+        let order = if derivative { 2.0 / 3.0 } else { 1.0 / 3.0 };
+        let nu = self.scalar(order);
         let root = self.sqrt(&magnitude);
         let z = self.mul(&magnitude, &root);
         let coefficient = self.scalar(2.0 / 3.0);
         let z = self.mul(&z, &coefficient);
         let zero = self.scalar(0.0);
-        let nonzero = self.compare("GT", &magnitude, &zero);
-        let safe_z = self.select(&nonzero, &z, &one);
-        let k = self.bessel_real("bessel_k", &one_third, &safe_z);
-        let jplus = self.bessel_real("bessel_j", &one_third, &safe_z);
-        let jminus = self.bessel_real("bessel_j", &minus_third, &safe_z);
-        let three = self.scalar(3.0);
-        let positive_scale = self.div(&magnitude, &three);
-        let positive_scale = self.sqrt(&positive_scale);
-        let pi = self.scalar(std::f64::consts::PI);
-        let positive_scale = self.div(&positive_scale, &pi);
-        let positive = self.mul(&positive_scale, &k);
-        let negative = self.add(&jplus, &jminus);
-        let negative = self.mul(&negative, &root);
-        let negative = self.div(&negative, &three);
+        let (nu, z) = self.broadcast_pair(&nu, &z);
+        let log_k = self.bessel_tail_log(&nu, &z, 0, false);
+        let scale = if derivative { &magnitude } else { &root };
+        let constant = self.scalar((std::f64::consts::PI * 3.0_f64.sqrt()).ln());
+        let log_scale = self.log(scale);
+        let log_scale = self.sub(&log_scale, &constant);
+        let log_positive = self.add(&log_k, &log_scale);
+        let positive = self.exp(&log_positive);
+        let positive = if derivative {
+            self.neg(&positive)
+        } else {
+            positive
+        };
+        // Reflect J_{-ν} once. Neither fractional order needs Miller recursion.
+        let j = self.bessel_j_base(&nu, &z);
+        let y = self.bessel_positive_y(&nu, &z);
+        let half = self.scalar(0.5);
+        let factor = self.scalar(if derivative {
+            3.0_f64.sqrt() / 6.0
+        } else {
+            -3.0_f64.sqrt() / 6.0
+        });
+        let j = self.mul(&half, &j);
+        let y = self.mul(&factor, &y);
+        let negative = self.add(&j, &y);
+        let negative = self.mul(scale, &negative);
         let is_positive = self.compare("GT", &x, &zero);
         let value = self.select(&is_positive, &positive, &negative);
         // Ai''(x) = x Ai(x). This entire series retains Ai'(0) and avoids
@@ -979,6 +1168,12 @@ impl Emitter<'_> {
         coefficients[1] = -0.258_819_403_792_806_8;
         for n in 3..coefficients.len() {
             coefficients[n] = coefficients[n - 3] / (n * (n - 1)) as f64;
+        }
+        if derivative {
+            for n in 1..coefficients.len() {
+                coefficients[n - 1] = n as f64 * coefficients[n];
+            }
+            coefficients[32] = 0.0;
         }
         let mut series = self.scalar(coefficients[32]);
         for &coefficient in coefficients[..32].iter().rev() {

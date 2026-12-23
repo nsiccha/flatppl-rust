@@ -1097,9 +1097,7 @@ fn a_bare_name_over_a_vector_law_is_an_inference_error_and_its_written_form_not_
 }
 
 #[test]
-fn a_map_of_a_lower_dimensional_law_has_no_stan_form_but_a_uniform_scale() {
-    // §03/§06 fix the image's reference measure only for a uniform scale and
-    // shift of a stdsimplex or zerosum support; the rest has no density.
+fn a_map_of_a_lower_dimensional_law_needs_a_chart_volume() {
     let source = |map: &str, base: &str, v: &str| {
         posterior(
             &format!("mu ~ Normal(0, 1)\nv ~ pushfwd({map}, {base})\ny ~ Normal(mu, 1)"),
@@ -1118,12 +1116,7 @@ fn a_map_of_a_lower_dimensional_law_has_no_stan_form_but_a_uniform_scale() {
         ("fn(2.0 * _)", "LKJCholesky(2, 2.0)", lkj),
     ] {
         let r = refuse(&source(map, base, v));
-        assert_eq!(
-            r.kind,
-            RefusalKind::NonBijectivePushfwd,
-            "{map} {base}: {r}"
-        );
-        assert!(r.reason.contains("lower-dimensional support"), "{r}");
+        assert_eq!(r.kind, RefusalKind::NotYetSupported, "{map} {base}: {r}");
     }
     for map in [
         "fn(2.0 .* _ .+ 1.0)",
@@ -1148,8 +1141,7 @@ fn a_map_of_a_lower_dimensional_law_has_no_stan_form_but_a_uniform_scale() {
         "pushfwd(fn(exp.(_)), logweighted(fn(-0.5 * sum(_ .^ 2)), Lebesgue(zerosum(3))))",
     ] {
         let r = refuse_with(&target(m), Some("lp"));
-        assert_eq!(r.kind, RefusalKind::NonBijectivePushfwd, "{m}: {r}");
-        assert!(r.reason.contains("lower-dimensional support"), "{r}");
+        assert_eq!(r.kind, RefusalKind::NotYetSupported, "{m}: {r}");
     }
     let r = refuse_with(
         &target("pushfwd(fn(2.0 .* _), Lebesgue(zerosum(3)))"),
@@ -1163,33 +1155,22 @@ fn a_map_of_a_lower_dimensional_law_has_no_stan_form_but_a_uniform_scale() {
              lp = logdensityof(M, y)\ninputs = (y)\noutputs = (lp)\n"
         )
     };
-    for (source, never) in [
-        (
-            nested("pushfwd(fn(broadcast(fn(exp.(_)), _)), iid(Dirichlet([2.0, 3.0, 4.0]), 2))"),
-            true,
-        ),
-        (
-            nested("pushfwd(fn(2.0 .* _), iid(Dirichlet([2.0, 3.0, 4.0]), 2))"),
-            false,
-        ),
-        (
-            target("pushfwd(fn(exp.(_)), D)").replace("y =", "D = Dirichlet([2.0, 3.0, 4.0])\ny ="),
-            true,
+    for source in [
+        nested("pushfwd(fn(broadcast(fn(exp.(_)), _)), iid(Dirichlet([2.0, 3.0, 4.0]), 2))"),
+        nested("pushfwd(fn(2.0 .* _), iid(Dirichlet([2.0, 3.0, 4.0]), 2))"),
+        target("pushfwd(fn(exp.(_)), D)").replace(
+            "y =",
+            "D = Dirichlet([2.0, 3.0, 4.0])
+y =",
         ),
     ] {
         let r = refuse_with(&source, Some("lp"));
-        if never {
-            assert_eq!(r.kind, RefusalKind::NonBijectivePushfwd, "{source}: {r}");
-        } else {
-            assert_eq!(r.kind, RefusalKind::NotYetSupported, "{source}: {r}");
-        }
+        assert_eq!(r.kind, RefusalKind::NotYetSupported, "{source}: {r}");
     }
 }
 
 #[test]
-fn a_map_of_a_mapped_simplex_law_keeps_the_determinizer_class() {
-    // A bijection keeps the dimension of its support, and the uniform affine set
-    // is the determinizer's (`flatppl_infer::uniform_affine_steps`).
+fn a_mapped_simplex_still_needs_a_chart_volume() {
     let target = |y: &str, m: &str| {
         format!(
             "D = Dirichlet([2.0, 3.0, 4.0])\ny = elementof({y})\nM = {m}\n\
@@ -1197,29 +1178,30 @@ fn a_map_of_a_mapped_simplex_law_keeps_the_determinizer_class() {
         )
     };
     let v3 = "cartpow(reals, 3)";
-    for (m, kind) in [
-        (
-            "pushfwd(fn(3.0 .* _), pushfwd(fn(2.0 .* _), D))",
-            RefusalKind::NotYetSupported,
-        ),
-        ("pushfwd(fn(_ ./ 2.0), D)", RefusalKind::NotYetSupported),
-        (
-            "pushfwd(fn(exp.(_)), pushfwd(fn(2.0 .* _), D))",
-            RefusalKind::NonBijectivePushfwd,
-        ),
-        (
-            "pushfwd(fn(exp.(_)), pushfwd(neg, D))",
-            RefusalKind::NonBijectivePushfwd,
-        ),
+    for m in [
+        "pushfwd(fn(3.0 .* _), pushfwd(fn(2.0 .* _), D))",
+        "pushfwd(fn(_ ./ 2.0), D)",
+        "pushfwd(fn(exp.(_)), pushfwd(fn(2.0 .* _), D))",
+        "pushfwd(fn(exp.(_)), pushfwd(neg, D))",
     ] {
         let r = refuse_with(&target(v3, m), Some("lp"));
-        assert_eq!(r.kind, kind, "{m}: {r}");
+        assert_eq!(r.kind, RefusalKind::NotYetSupported, "{m}: {r}");
     }
     let dims =
         "superpose(weighted(0.5, iid(Normal(0.0, 1.0), 2)), weighted(0.5, Dirichlet([1.0, 1.0])))";
     let r = refuse_with(&target("cartpow(reals, 2)", dims), Some("lp"));
     assert_eq!(r.kind, RefusalKind::MixedReference, "{r}");
-    assert!(r.reason.contains("different dimension"), "{r}");
+    assert!(
+        r.reason.contains("no common reference")
+            && r.reason
+                .contains("different dimensions and disagree on the overlap"),
+        "{r}"
+    );
+    let disjoint =
+        "normalize(superpose(Uniform(stdsimplex(2)),Uniform(cartpow(interval(2.0,4.0),2))))";
+    let r = refuse_with(&target("cartpow(reals, 2)", disjoint), Some("lp"));
+    assert_eq!(r.kind, RefusalKind::NotYetSupported, "{r}");
+    assert!(r.reason.contains("different dimensions"), "{r}");
 }
 
 #[test]
@@ -1687,9 +1669,9 @@ fn normalize_weighted_unbounded_parameter_is_not_yet() {
 
 #[test]
 fn keyword_call_of_a_valued_input_is_not_yet() {
-    // `b = 3.0` has its own value: the body would read it, not `point.b`.
+    // `b` has its own draw: the body would read it, not `point.b`.
     let r = refuse_with(
-        "x = [0.5, -1.0, 2.0]\ny_data = [1.1, -0.4, 2.7]\nw_data = [1.0, 0.5, 2.0]\nb = 3.0\n\
+        "x = [0.5, -1.0, 2.0]\ny_data = [1.1, -0.4, 2.7]\nw_data = [1.0, 0.5, 2.0]\nb ~ Normal(3.0, 1.0)\n\
          prior = joint(b = Normal(0, 1))\n\
          log_lik = functionof(((m, v) -> logdensityof(Normal(m, 1), v)).(b .+ x, y_data), b = b)\n\
          post = logweighted(point -> sum(w_data .* log_lik(b = point.b)), prior)\n",
@@ -3130,11 +3112,8 @@ fn a_fill_of_a_row_vector_is_not_yet() {
 }
 
 #[test]
-fn a_dirac_row_atom_of_vectors_is_not_yet() {
-    // `row_fill` reads the size form `[1, T]`; the row test compares each
-    // element with the atom value, so the value must be a scalar.
-    let r = refuse_with(
-        "M = 4\nT = 3\ny_obs = rowstack([[0, 1, 1], [0, 0, 0], [1, 1, 0], [0, 0, 0]])\n\
+fn a_dirac_row_atom_of_vectors_has_a_different_variate_space() {
+    let source = "M = 4\nT = 3\ny_obs = rowstack([[0, 1, 1], [0, 0, 0], [1, 1, 0], [0, 0, 0]])\n\
          omega ~ Uniform(unitinterval)\nmean_p ~ iid(Uniform(unitinterval), T)\n\
          sigma ~ Uniform(interval(0, 5))\neps_raw ~ iid(Normal(0, 1), M)\n\
          lp = addaxes(sigma .* eps_raw, 0, 1) .+ addaxes(logit.(mean_p), 1, 0)\n\
@@ -3143,15 +3122,33 @@ fn a_dirac_row_atom_of_vectors_is_not_yet() {
          y ~ capture.(splitblocks(lp, [1, T]), omega)\n\
          prior = lawof(record(omega = omega, mean_p = mean_p, sigma = sigma, eps_raw = eps_raw))\n\
          L = likelihoodof(kernelof(record(y = y), omega = omega, mean_p = mean_p, sigma = sigma, \
-         eps_raw = eps_raw), record(y = splitblocks(y_obs, [1, T])))\npost = bayesupdate(L, prior)\n",
-        Some("post"),
-    );
-    assert_eq!(r.kind, RefusalKind::NotYetSupported, "{r}");
+         eps_raw = eps_raw), record(y = splitblocks(y_obs, [1, T])))\npost = bayesupdate(L, prior)\n";
+    let mut module = flatppl_syntax::parse(source).unwrap();
+    let errors = flatppl_infer::infer(&mut module);
     assert!(
-        r.reason
-            .contains("a `Dirac` row atom whose value is not a scalar"),
-        "{r}"
+        errors
+            .iter()
+            .any(|d| d.severity == flatppl_infer::Severity::Error
+                && d.message.contains("common variate space")
+                && d.message.contains("array of array of boolean")),
+        "{errors:?}"
     );
+
+    // Importing the row length exposes the mismatch during emission.
+    let imported = source
+        .replace("T = 3", "m = load_module(\"mod.flatppl\")\nT = m.len")
+        .replace("fill([false, false, false], [1, T])", "fill(false, [1, 4])");
+    let (r, _) = refuse_with_module(&imported, MODULE_LEN, Some("post"));
+    assert_eq!(r.kind, RefusalKind::IllFormedModule, "{r}");
+    assert!(r.reason.contains("common variate space"), "{r}");
+
+    // A shared matrix is not a row selected by the broadcast.
+    let shared = source
+        .replace("[false, false, false]", "false")
+        .replace("invlogit.(row)", "fill(0.5, [1, T])");
+    let r = refuse_with(&shared, Some("post"));
+    assert_eq!(r.kind, RefusalKind::NotYetSupported, "{r}");
+    assert!(r.reason.contains("matrix row argument"), "{r}");
 }
 
 #[test]
@@ -3321,4 +3318,14 @@ fn a_refusal_in_an_optimised_value_is_located_in_the_written_binding() {
     let (r, located) = refuse_located(model, Some("lp"));
     assert_eq!(r.kind, RefusalKind::NotYetSupported, "{r}");
     assert_eq!(located.as_deref(), Some("z"), "{r}");
+}
+
+#[test]
+fn a_zero_broadcast_scale_is_not_an_invertible_map() {
+    let r = refuse_with(
+        "mu ~ Normal(0,1)\nv ~ pushfwd(fn(0.0 .* _),Dirichlet([2.0,3.0,4.0]))\ny ~ Normal(mu,1)\nprior=lawof(record(mu=mu))\nL=likelihoodof(kernelof(record(v=v,y=y),mu=mu),record(v=[0.0,0.0,0.0],y=0.5))\npost=bayesupdate(L,prior)",
+        None,
+    );
+    assert_eq!(r.kind, RefusalKind::NonBijectivePushfwd, "{r}");
+    assert!(r.reason.contains("zero scale"), "{r}");
 }

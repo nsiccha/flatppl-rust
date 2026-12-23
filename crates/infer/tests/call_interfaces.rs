@@ -41,7 +41,7 @@ fn whole_records_and_named_spreads_follow_interfaces() {
 #[test]
 fn one_argument_admission_precedes_domain_checks_and_inferred_inputs_are_named() {
     check(
-        "x=elementof(reals)\nf=functionof(x+1)\nchoose(f)=f\ng=choose(f)\na=g((x=2))\noptional=diag\ny=optional(rowstack([[1.0,2.0],[3.0,4.0]]))",
+        "x=elementof(reals)\nf=functionof(x+1)\nchoose(f)=f\ng=choose(f)\na=g((x=2))\nextract=diag\ny=extract((A=rowstack([[1.0,2.0],[3.0,4.0]]),k=0))",
     );
     for source in [
         "x=elementof(reals)\nf=functionof(x+1)\ny=f(2)",
@@ -61,12 +61,12 @@ fn one_argument_admission_precedes_domain_checks_and_inferred_inputs_are_named()
 #[test]
 fn imports_preserve_ordered_and_keyword_only_interfaces() {
     let dep = flatppl_syntax::parse(
-        "whole(r)=r.x\ntheta=elementof(reals)\nnamed=functionof(theta+1)\noptional=diag",
+        "whole(r)=r.x\ntheta=elementof(reals)\nnamed=functionof(theta+1)\nextract=diag",
     )
     .unwrap();
     let mut bundle = ModuleBundle::new();
     bundle.insert("dep.flatppl", Arc::new(dep));
-    let mut m = flatppl_syntax::parse("d=load_module(\"dep.flatppl\")\nalias=d.whole\nx=alias((x=2))\ny=d.named((theta=3))\nbad=d.named(3)\noptional=d.optional\nv=optional(rowstack([[1.0,2.0],[3.0,4.0]]))").unwrap();
+    let mut m = flatppl_syntax::parse("d=load_module(\"dep.flatppl\")\nalias=d.whole\nx=alias((x=2))\ny=d.named((theta=3))\nbad=d.named(3)\nextract=d.extract\nv=extract((A=rowstack([[1.0,2.0],[3.0,4.0]]),k=0))").unwrap();
     let diagnostics = infer_module(&mut m, &bundle, Level::Shape);
     let errors: Vec<_> = diagnostics
         .iter()

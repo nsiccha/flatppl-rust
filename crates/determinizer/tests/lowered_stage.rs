@@ -95,6 +95,56 @@ fn lowered_laws_and_their_links_rebuild_unchanged() {
 }
 
 #[test]
+fn fixed_counts_use_one_probability_and_omit_empty_terms() {
+    let score = |trials: &str, counts: &str| {
+        let module = lower_before_stage(&format!(
+            "p=elementof(unitinterval)\ninputs=p\noutputs=logdensityof(Binomial.({trials},p),{counts})"
+        ));
+        let reduced = flatppl_optimise::optimise_lowered(&module, None, &RulePolicy::default())
+            .unwrap_or_else(|| panic!("{}", flatppl_syntax::print(&module)));
+        flatppl_syntax::print(&reduced)
+    };
+    let mixed = score("[10,20,30,40,50,60]", "[1,2,3,4,5,6]");
+    assert_eq!(mixed.matches("Bernoulli").count(), 2, "{mixed}");
+    for data in ["[0,0,0]", "[10,20,30]"] {
+        let single = score("[10,20,30]", data);
+        assert_eq!(single.matches("Bernoulli").count(), 1, "{single}");
+    }
+}
+
+#[test]
+fn fixed_counts_honor_the_rule_and_reduction_switches() {
+    let source =
+        "p=elementof(unitinterval)\ninputs=p\noutputs=logdensityof(iid(Binomial(100,p),3),[1,2,3])";
+    let module = lower_before_stage(source);
+    let rules = RulePolicy::new(&[], &["fixed-counts"]).unwrap();
+    assert!(flatppl_optimise::optimise_lowered(&module, None, &rules).is_none());
+    let options = LoweringOptions {
+        disable_sufficient_statistics: true,
+        ..Default::default()
+    };
+    assert!(flatppl_syntax::print(&lower_with(source, &options)).contains("Binomial"));
+}
+
+#[test]
+fn fixed_counts_respect_input_boundaries_and_support() {
+    for source in [
+        "inputs = (p,k)\noutputs = logdensityof(iid(Binomial(100,p),3),k)",
+        "inputs = (p,n)\noutputs = logdensityof(Binomial.(n,p),k)",
+        "inputs = p\noutputs = logdensityof(Binomial.(n,[p,0.2,p]),k)",
+        "inputs = p\noutputs = logdensityof(Binomial.(n,p),[11,0,0])",
+    ] {
+        let lowered = lower_before_stage(&format!(
+            "p=elementof(unitinterval)\nk=[1,2,3]\nn=[10,20,30]\n{source}"
+        ));
+        assert!(
+            flatppl_optimise::optimise_lowered(&lowered, None, &RulePolicy::default()).is_none(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn the_lowered_stage_does_not_run_without_a_ruleset_to_match() {
     let lowered = lower_before_stage(&format!(
         "{DESIGN}b = elementof(cartpow(reals, 2))\ninputs = b\n\

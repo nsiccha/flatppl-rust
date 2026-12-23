@@ -83,3 +83,27 @@ fn native_factorizations_batch_every_lane() -> Result<(), Box<dyn std::error::Er
     }
     Ok(())
 }
+
+#[test]
+fn sparse_categorical_batches_keep_the_gpu_tensorized_forward()
+-> Result<(), Box<dyn std::error::Error>> {
+    let source = "a=external(cartpow(stdsimplex(3),24))
+b=external(cartpow(stdsimplex(32),3))
+mix(t,P)=transpose(P)*t
+inputs=(a,b)
+rows=get(mix.(a,fill(rowstack(b),24)),[3,3,7,2])
+outputs=sum(builtin_logdensityof.(Categorical0,broadcast(record,p=rows),[2,2,4,0]))
+";
+    let cpu = batched(source, &EmitOptions::default())?;
+    assert!(cpu.contains("tensor<4x3xf32>, tensor<4x3xf32>) -> tensor<4xf32>"));
+    let gpu = batched(
+        source,
+        &EmitOptions {
+            target: Target::Gpu,
+            ..Default::default()
+        },
+    )?;
+    assert_tensorized(&gpu, "stablehlo.dot_general");
+    assert!(!gpu.contains("\"stablehlo.case\""));
+    Ok(())
+}

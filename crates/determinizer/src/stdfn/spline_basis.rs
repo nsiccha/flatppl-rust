@@ -8,22 +8,16 @@ use flatppl_core::graph;
 pub(super) fn lower(m: &mut Module, args: &[NodeId], member: &str) -> Option<(NodeId, NodeId)> {
     let (knots, degree_arg, order_arg) = match (member, args) {
         ("bspline_basis", [_, knots, degree]) => (*knots, *degree, None),
-        ("bspline_derivative", [_, knots, degree]) => (*knots, *degree, None),
         ("bspline_derivative", [_, knots, degree, order]) => (*knots, *degree, Some(*order)),
         ("bspline_integral", [_, _, knots, degree]) => (*knots, *degree, None),
-        ("bspline_penalty", [knots, degree]) => (*knots, *degree, None),
         ("bspline_penalty", [knots, degree, order]) => (*knots, *degree, Some(*order)),
         _ => return None,
     };
     let degree = usize::try_from(literal_int(m, degree_arg)?).ok()?;
-    let default_order = match member {
-        "bspline_derivative" => 1,
-        "bspline_penalty" => 2,
-        _ => 0,
+    let order = match order_arg {
+        Some(arg) => literal_int(m, arg)?,
+        None => 0,
     };
-    let order = order_arg
-        .map(|arg| literal_int(m, arg))
-        .unwrap_or(Some(default_order))?;
     let order = usize::try_from(order).ok()?;
     let knots = entries(m, knots)?;
     if degree.checked_add(1)?.checked_mul(2)? > knots.len() {

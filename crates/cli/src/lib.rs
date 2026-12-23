@@ -57,7 +57,7 @@ pub use provenance::banner;
 
 /// Source resolution (local paths + `http`/`https` URLs) through the
 /// `flatppl-fileaccess` layer, and `load_module` dependency-graph assembly.
-#[cfg(any(feature = "infer", feature = "prepare"))]
+#[cfg(any(feature = "infer", feature = "prepare", feature = "fmtlint"))]
 pub mod resolve;
 
 #[cfg(any(feature = "infer", feature = "prepare"))]
@@ -168,7 +168,7 @@ impl Format {
     /// Infer the format of a resolved dependency [`Location`] from its final
     /// filename — so a URL dep (`https://…/helper.flatppl`) detects the same way
     /// as a local one.
-    #[cfg(any(feature = "infer", feature = "prepare"))]
+    #[cfg(any(feature = "infer", feature = "prepare", feature = "fmtlint"))]
     pub fn from_location(loc: &flatppl_fileaccess::Location) -> Result<Format, String> {
         Format::from_path(Path::new(&loc.name()))
     }
@@ -321,44 +321,6 @@ pub fn report(result: Result<(), Failure>) -> ExitCode {
 /// format-agnostic shape for [`render_diagnostic`].
 pub type ReadError = (String, usize, Option<(usize, usize)>);
 
-#[cfg(any(feature = "convert", feature = "infer", feature = "hs3"))]
-const MAX_JSON_STRUCTURAL_TOKENS: usize = 262_144;
-
-/// Bound JSON value breadth before `serde_json::Value` allocates the full tree.
-#[cfg(any(feature = "convert", feature = "infer", feature = "hs3"))]
-fn guard_json_structure(source: &str) -> Result<(), ReadError> {
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut count = 0usize;
-    for byte in source.bytes() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        if byte == b'"' {
-            in_string = true;
-        } else if matches!(byte, b'[' | b'{' | b',') {
-            count += 1;
-            if count > MAX_JSON_STRUCTURAL_TOKENS {
-                return Err((
-                    format!(
-                        "`.flatpir.json` structure exceeds the limit of {MAX_JSON_STRUCTURAL_TOKENS} tokens; this is a resource guard, not a language rule"
-                    ),
-                    0,
-                    None,
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 pub fn read_module(format: Format, source: &str) -> Result<Module, ReadError> {
     fn widen(span: Option<(u32, u32)>) -> Option<(usize, usize)> {
         span.map(|(s, e)| (s as usize, e as usize))
@@ -375,10 +337,7 @@ pub fn read_module(format: Format, source: &str) -> Result<Module, ReadError> {
         // errors are not source-positioned: report unlocalized (line 0).
         #[cfg(any(feature = "convert", feature = "infer", feature = "hs3"))]
         Format::FlatPirJson => {
-            guard_json_structure(source)?;
-            let value: serde_json::Value = serde_json::from_str(source)
-                .map_err(|e| (format!("invalid `.flatpir.json`: {e}"), 0usize, None))?;
-            flatppl_flatpir::from_json(&value).map_err(|e| (e.message, 0usize, None))
+            flatppl_flatpir::read_json(source).map_err(|e| (e.message, 0usize, None))
         }
         #[cfg(not(any(feature = "convert", feature = "infer", feature = "hs3")))]
         Format::FlatPir | Format::FlatPirJson => Err((
@@ -410,7 +369,8 @@ pub fn write_module(
         Format::FlatPirJson => {
             let value = flatppl_flatpir::try_to_json(module)
                 .map_err(|e| Failure::Plain(format!("encoding `.flatpir.json`: {}", e.message)))?;
-            serde_json::to_string_pretty(&value)
+            // Compact: indentation made most of the bytes of a large module.
+            serde_json::to_string(&value)
                 .map_err(|e| Failure::Plain(format!("serializing JSON: {e}")))?
         }
         #[cfg(not(any(feature = "convert", feature = "infer", feature = "hs3")))]
@@ -705,10 +665,14 @@ pub fn run_lint(
 
     let mut any_deny = false;
     for file in files {
-        let input = read_source_input(file)?;
-        let file = &input.path;
-        let from = input.format;
-        let source = input.source;
+        let resolver = resolve::CliResolver::cache_only();
+        let loc = resolver.model_location(&flatppl_fileaccess::Location::Local(file.clone()))?;
+        let from = resolver.model_format(&loc)?;
+        let source = match &loc {
+            flatppl_fileaccess::Location::Local(path) => read_regular_utf8(path)
+                .map_err(|e| format!("reading `{}`: {e}", terminal_path(path)))?,
+            _ => resolver.read_string(&loc)?,
+        };
 
         let mut cfg = base.clone();
         match inline_allows(&source) {
@@ -748,7 +712,29 @@ pub fn run_lint(
             }
         };
 
-        let mut diags = flatppl_lint::lint(&mut module, &cfg);
+        let mut diags = if cfg.needs_inference() {
+            match resolve::build_bundle(&module, &loc, &resolver) {
+                Ok((bundle, _)) => flatppl_lint::lint_with_bundle(&mut module, &cfg, &bundle),
+                Err(Failure::Plain(message)) => {
+                    // Report the failed import once. Inferring against an empty
+                    // bundle would also blame every successfully resolved import.
+                    let rule = RuleId::UnresolvedName;
+                    let severity = cfg.level(rule);
+                    cfg.set(rule, Severity::Allow);
+                    let mut findings = flatppl_lint::lint(&mut module, &cfg);
+                    findings.push(flatppl_lint::Diagnostic {
+                        rule,
+                        severity,
+                        message,
+                        span: None,
+                    });
+                    findings
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            flatppl_lint::lint(&mut module, &cfg)
+        };
 
         // `not-canonical` only applies to FlatPPL, and re-printing the whole
         // module is not free — skip it when the rule is silenced.
@@ -902,14 +888,15 @@ mod tests {
 
     #[cfg(any(feature = "convert", feature = "infer", feature = "hs3"))]
     #[test]
-    fn flatpir_json_breadth_is_guarded_before_deserialization() {
-        let source = format!("[{}]", "[],".repeat(300_000));
-        let err = read_module(Format::FlatPirJson, &source)
-            .expect_err("shallow JSON breadth must be bounded");
-        assert!(err.0.contains("structure exceeds"), "{err:?}");
-        assert!(
-            guard_json_structure(r#"{"text":"[,{\\\""}"#).is_ok(),
-            "structural punctuation inside strings does not spend the budget"
-        );
+    fn wide_flatpir_json_reads() {
+        // Breadth past the former 262144-token cap. Nesting stays bounded by
+        // the JSON parser and the reader.
+        let binds: String = (0..100_000)
+            .map(|i| format!("(%bind x{i} {i}.0)"))
+            .collect();
+        let module = flatppl_flatpir::read(&format!("(%module {binds})")).unwrap();
+        let source = flatppl_flatpir::to_json(&module).to_string();
+        let read = read_module(Format::FlatPirJson, &source).expect("wide JSON must read");
+        assert_eq!(read.bindings().count(), 100_000);
     }
 }

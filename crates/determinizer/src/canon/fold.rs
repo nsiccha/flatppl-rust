@@ -18,14 +18,45 @@ use crate::driver::{map_tree, rebuild_with_children, referenced_binding_names};
 /// may have exposed further literal operands.
 pub(crate) fn const_fold(m: &mut Module) -> bool {
     let mut replacements: HashMap<NodeId, NodeId> = HashMap::new();
+    let roots = m.bindings().map(|(_, b)| (b.rhs, false)).collect();
+    fold_roots(m, roots, &mut replacements, false);
+    if replacements.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    let pairs: Vec<(flatppl_core::BindingId, NodeId)> =
+        m.bindings().map(|(bid, b)| (bid, b.rhs)).collect();
+    for (bid, root) in pairs {
+        if super::is_reserved_abi_binding(m, bid) {
+            continue;
+        }
+        let new = map_tree(m, root, &mut |_m, id| replacements.get(&id).copied());
+        if new != root {
+            m.set_binding_rhs(bid, new);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Read a constant expression without rewriting the surrounding bindings.
+pub(crate) fn folded_scalar(m: &mut Module, root: NodeId) -> Option<Scalar> {
+    fold_roots(m, vec![(root, false)], &mut HashMap::new(), true).remove(&root)?
+}
+
+fn fold_roots(
+    m: &mut Module,
+    mut pending: Vec<(NodeId, bool)>,
+    replacements: &mut HashMap<NodeId, NodeId>,
+    read_constants: bool,
+) -> HashMap<NodeId, Option<Scalar>> {
     // This phase only allocates new nodes, so cached values stay valid until
     // replacements are applied below. Rewrites get a fresh cache next sweep.
     let mut scalars = HashMap::new();
+    // A weight proof may know a factor is finite without knowing its
+    // correctly rounded value. Keep that fact out of the rewrite pass.
+    let mut finite = HashSet::new();
     let promoted = super::promoted_input_names(m);
-    let mut pending = m
-        .bindings()
-        .map(|(_, b)| (b.rhs, false))
-        .collect::<Vec<_>>();
     pending.reverse();
     // Nodes pushed as `ready = true` and not yet finished. A node reached again
     // while still in this set is on a reference cycle.
@@ -42,7 +73,27 @@ pub(crate) fn const_fold(m: &mut Module) -> bool {
                 // fixpoint round. The reference itself stays for alias
                 // resolution.
                 Some(rhs) => scalars.get(&rhs).cloned().flatten(),
-                None => fold_scalar(m, id, &scalars, &mut replacements),
+                // A proof may read infinity. Do not rewrite it as a numeric literal.
+                None if read_constants
+                    && matches!(
+                        m.const_ref(id),
+                        Some(flatppl_core::ConstRef::Builtin(BuiltinId::Inf))
+                    ) =>
+                {
+                    Some(Scalar::Real(f64::INFINITY))
+                }
+                None => fold_scalar(m, id, &scalars, replacements),
+            };
+            let value = if read_constants && value.is_none() {
+                match self_ref_target(m, id, &promoted) {
+                    Some(rhs) if finite.contains(&rhs) => {
+                        finite.insert(id);
+                        None
+                    }
+                    _ => scalar_limit(m, id, &scalars, &mut finite),
+                }
+            } else {
+                value
             };
             scalars.insert(id, value);
         } else if open.contains(&id) {
@@ -62,23 +113,57 @@ pub(crate) fn const_fold(m: &mut Module) -> bool {
             }
         }
     }
-    if replacements.is_empty() {
-        return false;
-    }
-    let mut changed = false;
-    let pairs: Vec<(flatppl_core::BindingId, NodeId)> =
-        m.bindings().map(|(bid, b)| (bid, b.rhs)).collect();
-    for (bid, root) in pairs {
-        if super::is_reserved_abi_binding(m, bid) {
-            continue;
+    scalars
+}
+
+// Only exact limits enter arithmetic. In particular, do not propagate a
+// rounded exponential into a subtraction that could appear to cancel.
+fn scalar_limit(
+    m: &Module,
+    id: NodeId,
+    scalars: &HashMap<NodeId, Option<Scalar>>,
+    finite: &mut HashSet<NodeId>,
+) -> Option<Scalar> {
+    let Node::Call(c) = m.node(id) else {
+        return None;
+    };
+    let number = |x: &NodeId| match scalars.get(x)?.as_ref()? {
+        Scalar::Real(v) => Some(*v),
+        Scalar::Int(v) => Some(*v as f64),
+        _ => None,
+    };
+    match (c.head.builtin(), c.args.as_ref()) {
+        (Some(BuiltinId::Log), [x]) => match number(x)? {
+            0. => Some(Scalar::Real(f64::NEG_INFINITY)),
+            1. => Some(Scalar::Real(0.)),
+            v => {
+                if v.is_finite() && v > 0. {
+                    finite.insert(id);
+                }
+                None
+            }
+        },
+        (Some(BuiltinId::Sub), [x, y]) if finite.contains(x) && m.structural_eq(*x, *y) => {
+            Some(Scalar::Real(0.))
         }
-        let new = map_tree(m, root, &mut |_m, id| replacements.get(&id).copied());
-        if new != root {
-            m.set_binding_rhs(bid, new);
-            changed = true;
+        (Some(BuiltinId::Exp), [x]) => {
+            let v = number(x)?;
+            if v == f64::NEG_INFINITY || v == 0. {
+                return Some(Scalar::Real(v.exp()));
+            }
+            if v.exp().is_finite() {
+                finite.insert(id);
+            }
+            None
         }
+        (Some(BuiltinId::Mul), [x, y])
+            if (number(x) == Some(0.) && finite.contains(y))
+                || (number(y) == Some(0.) && finite.contains(x)) =>
+        {
+            Some(Scalar::Real(0.))
+        }
+        _ => None,
     }
-    changed
 }
 
 /// The right-hand side a `(%ref self x)` node reads its value from, unless `x`

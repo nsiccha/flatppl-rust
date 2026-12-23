@@ -1,14 +1,9 @@
 //! Factor identity, observation matching, and explicit constraint terms.
 use crate::Result;
-use crate::v03::{
-    Diagnostic,
-    axes::Usage,
-    data::Dataset,
-    document::{Workspace, references},
-    factors, histfactory,
-};
+use crate::v03::{Diagnostic, axes::Usage, data::Dataset, document::Workspace, factors};
 use crate::v03::{axes, invalid, kind, primitives, strings};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Check union identities and the terms required by each listed prediction.
@@ -42,16 +37,28 @@ pub(in crate::v03) fn factor_semantics(
                     None
                 };
                 let result = check_term(doc, dist, datum, audit.as_mut());
-                if let Err(e) = result {
-                    let field = if datum.is_some() { "data" } else { group };
-                    diagnostics.push(Diagnostic::error(
-                        format!("/likelihoods/{i}/{field}/{j}"),
-                        e.to_string(),
-                    ));
+                if group == "aux_distributions"
+                    && doc.root
+                    && let Some(name) = dist.as_str()
+                    && let Ok(vars) = doc.variables_of(name)
+                {
+                    for v in vars.iter().filter(|v| doc.functions.contains_key(*v)) {
+                        diagnostics.push(Diagnostic::fallback(
+                            format!("/likelihoods/{i}/{group}/{j}"),
+                            format!("auxiliary variate `{v}` names a function. ROOT compatibility evaluates the function at its inputs"),
+                        ));
+                    }
+                }
+                let field = if datum.is_some() { "data" } else { group };
+                let path = || format!("/likelihoods/{i}/{field}/{j}");
+                match result {
+                    Ok(Some(message)) => diagnostics.push(Diagnostic::fallback(path(), message)),
+                    Err(e) => diagnostics.push(Diagnostic::error(path(), e.to_string())),
+                    Ok(None) => {}
                 }
             }
         }
-        if diagnostics.len() == before
+        if diagnostics[before..].iter().all(|d| d.root_compatible)
             && let Some(audit) = audit
             && let Err(e) = audit.verify(doc)
         {
@@ -70,10 +77,10 @@ fn model_constraints(
 ) -> Result<()> {
     match kind(obj)? {
         "histfactory" | "histfactory_dist" => {
-            for (p, c) in histfactory::references(obj)?.parameters {
+            for (p, c) in &doc.channel(obj)?.references.parameters {
                 if shared
                     .insert(p.clone(), c.clone())
-                    .is_some_and(|prev| prev != c)
+                    .is_some_and(|prev| &prev != c)
                 {
                     return Err(invalid(format!(
                         "inconsistent constraints for shared parameter `{p}`"
@@ -102,7 +109,7 @@ fn model_constraints(
             let vars = doc.variates(obj, &[])?;
             for f in &leaves {
                 let own = doc.variates(f, &[])?;
-                for n in references(f)? {
+                for n in doc.references(f)? {
                     if doc
                         .variables_of(&n)?
                         .iter()
@@ -136,7 +143,7 @@ fn model_constraints(
 #[derive(Default)]
 struct ConstraintCounts {
     required: BTreeSet<String>,
-    counted: HashMap<Value, u8>,
+    counted: HashMap<factors::Identity, u8>,
     visited: BTreeSet<String>,
 }
 impl ConstraintCounts {
@@ -144,7 +151,7 @@ impl ConstraintCounts {
         count_factor(doc, leaf, &mut self.counted, 0)?;
         let mut stack = match leaf["name"].as_str() {
             Some(n) => vec![n.to_owned()],
-            None => references(leaf)?,
+            None => doc.references(leaf)?,
         };
         while let Some(n) = stack.pop() {
             if !self.visited.insert(n.clone()) {
@@ -153,13 +160,15 @@ impl ConstraintCounts {
             if let Some(obj) = doc.functions.get(&n).or_else(|| doc.distributions.get(&n)) {
                 if matches!(kind(obj)?, "histfactory" | "histfactory_dist") {
                     self.required.extend(
-                        histfactory::references(obj)?
+                        doc.channel(obj)?
+                            .references
                             .parameters
-                            .into_values()
-                            .flatten(),
+                            .values()
+                            .flatten()
+                            .cloned(),
                     );
                 }
-                stack.extend(references(obj)?);
+                stack.extend(doc.references(obj)?);
             }
         }
         Ok(())
@@ -167,7 +176,7 @@ impl ConstraintCounts {
     fn verify(self, doc: &Workspace) -> Result<()> {
         for n in self.required {
             for f in selected_leaves(doc, doc.dist(&n)?, None, 0)? {
-                if self.counted.get(&factors::identity(&f)?) != Some(&1) {
+                if self.counted.get(&doc.identity(&f)?) != Some(&1) {
                     return Err(invalid(format!(
                         "required constraint `{n}` must contribute exactly once"
                     )));
@@ -183,7 +192,7 @@ fn check_term(
     dist: &Value,
     datum: Option<&Value>,
     mut audit: Option<&mut ConstraintCounts>,
-) -> Result<()> {
+) -> Result<Option<&'static str>> {
     let n = dist
         .as_str()
         .ok_or_else(|| invalid("expected distribution name"))?;
@@ -203,24 +212,26 @@ fn check_term(
         ),
         _ => None,
     };
-    for leaf in selected_leaves(doc, doc.dist(n)?, data, 0)? {
+    let obj = doc.dist(n)?;
+    let reversed = doc.reversed_gaussian(obj, data)?;
+    for leaf in selected_leaves(doc, reversed.as_ref().unwrap_or(obj), data, 0)? {
         if let Some(a) = audit.as_deref_mut() {
             a.record(doc, &leaf)?;
         }
     }
-    Ok(())
+    Ok(reversed.map(|_| "the data observe the Gaussian mean. ROOT compatibility exchanges x and mean for this term"))
 }
 
 fn count_factor(
     doc: &Workspace,
     obj: &Value,
-    counts: &mut std::collections::HashMap<Value, u8>,
+    counts: &mut std::collections::HashMap<factors::Identity, u8>,
     depth: usize,
 ) -> Result<()> {
     if depth >= flatppl_core::DEFAULT_MAX_DEPTH {
         return Err(invalid("excessively deep product"));
     }
-    let entry = counts.entry(factors::identity(obj)?).or_default();
+    let entry = counts.entry(doc.identity(obj)?).or_default();
     if *entry >= 2 {
         return Ok(());
     }
@@ -237,12 +248,12 @@ fn count_factor(
     Ok(())
 }
 
-fn selected_leaves(
-    doc: &Workspace,
-    obj: &Value,
+fn selected_leaves<'a>(
+    doc: &Workspace<'a>,
+    obj: &'a Value,
     data: Option<&Dataset>,
     depth: usize,
-) -> Result<Vec<Value>> {
+) -> Result<Vec<Cow<'a, Value>>> {
     if depth >= flatppl_core::DEFAULT_MAX_DEPTH {
         return Err(invalid("excessively deep union"));
     }
@@ -250,21 +261,22 @@ fn selected_leaves(
         && !matches!(data, Some(Dataset::Combined { .. }))
     {
         validate_pair(doc, obj, data)?;
-        return Ok(vec![obj.clone()]);
+        return Ok(vec![Cow::Borrowed(obj)]);
     }
     let mut out = Vec::new();
     let mut shared = factors::FactorSet::default();
-    fn visit(
-        doc: &Workspace,
-        obj: &Value,
+    fn visit<'a>(
+        doc: &Workspace<'a>,
+        leaf: Cow<'a, Value>,
         data: Option<&Dataset>,
         depth: usize,
         shared: &mut factors::FactorSet,
-        out: &mut Vec<Value>,
+        out: &mut Vec<Cow<'a, Value>>,
     ) -> Result<()> {
         if depth >= flatppl_core::DEFAULT_MAX_DEPTH {
             return Err(invalid("excessively deep union"));
         }
+        let obj = &*leaf;
         match (kind(obj)?, data) {
             (
                 "combined_dist",
@@ -287,12 +299,26 @@ fn selected_leaves(
                         .datasets
                         .get(data)
                         .ok_or_else(|| crate::Error::UnresolvedRef(data.clone()))?;
-                    visit(doc, doc.dist(n)?, Some(d), depth + 1, shared, out)?;
+                    visit(
+                        doc,
+                        Cow::Borrowed(doc.dist(n)?),
+                        Some(d),
+                        depth + 1,
+                        shared,
+                        out,
+                    )?;
                 }
             }
             ("combined_dist", None) => {
                 for n in factors::components(obj)?.into_values() {
-                    visit(doc, doc.dist(&n)?, None, depth + 1, shared, out)?;
+                    visit(
+                        doc,
+                        Cow::Borrowed(doc.dist(&n)?),
+                        None,
+                        depth + 1,
+                        shared,
+                        out,
+                    )?;
                 }
             }
             ("combined_dist", _) | (_, Some(Dataset::Combined { .. })) => {
@@ -311,7 +337,7 @@ fn selected_leaves(
                     }
                 }
                 for c in parts {
-                    visit(doc, &c, data, depth + 1, shared, out)?;
+                    visit(doc, Cow::Owned(c), data, depth + 1, shared, out)?;
                 }
             }
 
@@ -323,23 +349,17 @@ fn selected_leaves(
                     .map(|(n, _)| n.clone())
                     .collect();
                 let vars = doc.variates(obj, &axes)?;
-                let key = if let Some(d) = data {
-                    let mut used: BTreeSet<_> = vars.iter().cloned().collect();
-                    for n in references(obj)? {
-                        used.extend(doc.variables_of(&n)?);
-                    }
-                    Some(d.observation_key(&vars, &used))
-                } else {
-                    None
-                };
-                if shared.insert(obj, &vars, key)? {
-                    out.push(obj.clone());
+                let key = data
+                    .map(|d| doc.observation_key(obj, &vars, d))
+                    .transpose()?;
+                if shared.insert(doc.identity(obj)?, &vars, key)? {
+                    out.push(leaf);
                 }
             }
         }
         Ok(())
     }
-    visit(doc, obj, data, depth, &mut shared, &mut out)?;
+    visit(doc, Cow::Borrowed(obj), data, depth, &mut shared, &mut out)?;
     Ok(out)
 }
 

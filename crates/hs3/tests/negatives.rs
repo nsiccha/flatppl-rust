@@ -298,6 +298,23 @@ fn native_histfactory_lumi_modifier_errs() {
     assert_err_read("native_lumi", json, &["lumi", "lumi-config"]);
 }
 
+// HS3 0.2 uses a named function for the EFT response in ATLAS H → WW.
+// Dropping the modifier or treating its name as a rate loses that response.
+#[test]
+fn native_histfactory_custom_function_errs() {
+    assert_err_hs3(
+        "native_custom",
+        r#"{"metadata":{"hs3_version":"0.2"},
+            "functions":[{"name":"response","type":"generic_function","expression":"1 + 0.2 * c"}],
+            "distributions":[{"name":"ch","type":"histfactory_dist",
+                "samples":[{"name":"sig","data":{"contents":[5.0]},
+                    "modifiers":[{"type":"custom","name":"response"}]}]}],
+            "likelihoods":[{"name":"L","distributions":["ch"],"data":["obs"]}],
+            "data":[{"name":"obs","type":"binned","contents":[4.0]}]}"#,
+        "unsupported histfactory modifier: custom",
+    );
+}
+
 #[test]
 fn native_histfactory_counts_must_match_poisson_support() {
     let document = |sample: &str, observed: &str| {

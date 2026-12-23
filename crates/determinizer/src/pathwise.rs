@@ -55,7 +55,21 @@ pub fn pathwise_transport(
     };
     let normal = match distribution {
         DistId::Normal | DistId::LogNormal => true,
-        DistId::Cauchy | DistId::Logistic | DistId::Exponential => false,
+        // Univariate continuous laws transport through their quantile.
+        DistId::Cauchy
+        | DistId::Logistic
+        | DistId::Exponential
+        | DistId::Uniform
+        | DistId::Laplace
+        | DistId::Weibull
+        | DistId::Rayleigh
+        | DistId::Pareto
+        | DistId::Gamma
+        | DistId::ChiSquared
+        | DistId::InverseGamma
+        | DistId::Beta
+        | DistId::StudentT
+        | DistId::GeneralizedNormal => false,
         _ => {
             return Err(refuse(
                 node,

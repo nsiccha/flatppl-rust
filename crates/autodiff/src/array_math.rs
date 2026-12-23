@@ -241,17 +241,21 @@ pub(super) fn diagonal_scatter(
     else {
         return None;
     };
-    if rows == cols && step.args.len() == 1 {
+    let offset = emitter.primal(step.args[1]);
+    if rows == cols
+        && matches!(
+            emitter.module.node(offset),
+            Node::Lit(flatppl_core::Scalar::Int(0))
+        )
+    {
         return Some(graph::call(&mut emitter.module, BuiltinId::Diagmat, &[bar]));
     }
     let length = vector_length(&emitter.module, step.node)?;
     if length == 0 {
         return emitter.zero_like(matrix).ok();
     }
-    let offset = step.args.get(1).map(|&k| emitter.primal(k));
     let m = &mut emitter.module;
     let zero = tensor::int(m, 0);
-    let offset = offset.unwrap_or(zero);
     let negative = graph::call(m, BuiltinId::Neg, &[offset]);
     let start = graph::call(m, BuiltinId::Max, &[zero, negative]);
     let axis_i = contract::axis(m, "adrow");

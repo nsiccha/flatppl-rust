@@ -136,10 +136,13 @@ fn differentiates_a_long_projected_probability_scan() {
 }
 
 #[test]
-fn a_two_lag_scan_does_not_match_the_one_carry_rule() {
+fn a_two_lag_scan_differentiates_through_the_general_scan() {
+    // The one-carry probability rule does not match; the general scan rule does.
     let source = PROBABILITY_SCAN.replace("logit(state.next)", "logit(state.previous)");
     let module = lower(&source);
-    assert!(gradient(&module, SCAN_INPUTS).is_err());
+    let text = flatppl_syntax::print(&gradient(&module, SCAN_INPUTS).unwrap());
+    assert!(text.matches("scan(").count() >= 2, "{text}");
+    assert!(!text.contains("_ad_state"), "{text}");
 }
 
 #[test]

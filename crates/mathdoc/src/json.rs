@@ -73,6 +73,8 @@ struct Request {
     formats: Vec<String>,
     #[serde(default)]
     document: bool,
+    #[serde(default)]
+    presentation: Option<crate::presentation::Presentation>,
 }
 
 #[derive(Deserialize)]
@@ -105,6 +107,8 @@ struct ExportRequest {
     #[serde(default)]
     resolutions: HashMap<String, Resolutions>,
     document: String,
+    #[serde(default)]
+    presentation: Option<crate::presentation::Presentation>,
 }
 
 /// The fallback document title: the file stem of the module path.
@@ -177,6 +181,8 @@ struct BindingJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     annotation: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    range: Option<crate::render::IndexRange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     doc: Option<DocJson>,
 }
 
@@ -196,11 +202,14 @@ struct DiagnosticJson {
 /// request or an unparsable primary module is an `Err` with the message.
 pub fn render_math(input: &str) -> Result<String, String> {
     let req: Request = serde_json::from_str(input).map_err(|e| format!("request: {e}"))?;
-    let (module, rendering) = render::render_source_with_module(
+    let (module, rendering) = render::render_presented(
         &req.source,
         &req.path,
         &req.bundle,
         &module_edges(req.resolutions),
+        req.presentation
+            .map(|p| p.with_comments(&req.source))
+            .as_ref(),
     )?;
     let document = req.document.then(|| DocumentJson {
         html: document::fragment(&module, &rendering, title_of(&req.path)).html,
@@ -227,11 +236,14 @@ pub fn export_math(input: &str) -> Result<String, String> {
             req.document
         )
     })?;
-    let (module, rendering) = render::render_source_with_module(
+    let (module, rendering) = render::render_presented(
         &req.source,
         &req.path,
         &req.bundle,
         &module_edges(req.resolutions),
+        req.presentation
+            .map(|p| p.with_comments(&req.source))
+            .as_ref(),
     )?;
     Ok(format.render(&module, &rendering, title_of(&req.path)))
 }
@@ -295,6 +307,7 @@ fn to_response(rendering: Rendering, want_mathml: bool, formats: &[String]) -> R
             refs: b.refs,
             loc: b.loc.map(|(start, end)| Loc { start, end }),
             annotation: b.annotation,
+            range: b.range,
             doc,
         });
     }

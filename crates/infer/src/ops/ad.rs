@@ -166,6 +166,10 @@ pub(super) fn call_type(
         if matches!(ty, Type::Any | Type::Deferred | Type::Var(_)) {
             return Some(Type::Deferred);
         }
+        // The operand already reported its own error.
+        if matches!(ty, Type::Failed(_)) {
+            return Some(ty.clone());
+        }
         return Some(if op == BuiltinId::Untangent {
             match ty {
                 Type::Tangent(t) | Type::Cotangent(t) => (**t).clone(),
@@ -277,6 +281,9 @@ pub(super) fn call_type(
         return Some(Type::Deferred);
     }
     if !matches_shape(&args[1].1, &expected) {
+        if gradient_form(inf, id, call) {
+            return Some(fail(inf, id, "`gradient` requires a real scalar value"));
+        }
         return Some(fail(
             inf,
             id,
@@ -292,6 +299,16 @@ pub(super) fn call_type(
     } else {
         wrap(boundary, true)
     })
+}
+
+// The parser expands `gradient(value, ...)` to a `vjp` with a unit weight at the same span.
+fn gradient_form(inf: &Inferencer<'_, '_>, id: NodeId, call: &Call) -> bool {
+    let (Some(&weight), Some(span)) = (call.args.get(1), inf.module.span_of(id)) else {
+        return false;
+    };
+    call.head == CallHead::Builtin(BuiltinId::Vjp)
+        && matches!(inf.module.node(weight), flatppl_core::Node::Lit(flatppl_core::Scalar::Real(w)) if *w == 1.0)
+        && inf.module.span_of(weight) == Some(span)
 }
 
 pub(super) fn set_member(inf: &mut Inferencer<'_, '_>, call: &Call) -> Type {

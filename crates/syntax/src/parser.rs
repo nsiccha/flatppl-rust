@@ -94,6 +94,7 @@ fn parse_source(
         }
     }
     flatppl_core::graph::derive_members(&mut module);
+    module.seal_source();
     Ok(module)
 }
 

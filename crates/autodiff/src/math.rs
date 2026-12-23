@@ -264,7 +264,11 @@ pub(super) fn complex_rule(
     args: &[NodeId],
     op: &str,
 ) -> Option<&'static str> {
-    if !scalar_complex(module, node) && !args.iter().any(|&arg| scalar_complex(module, arg)) {
+    if tensor::complex_axes(module, node).is_none()
+        && !args
+            .iter()
+            .any(|&arg| tensor::complex_axes(module, arg).is_some())
+    {
         return None;
     }
     Some(match op {

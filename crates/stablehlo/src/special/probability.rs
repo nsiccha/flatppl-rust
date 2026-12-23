@@ -825,6 +825,576 @@ impl Emitter<'_> {
         (tail, upper, converged)
     }
 
+    /// log x - digamma(z). Near z >= 16 it reads log1p((x - z)/z) + (log z - digamma(z)), the
+    /// second term by its asymptotic series (DLMF 5.11.2), so x near z does not cancel.
+    fn log_minus_digamma(&mut self, x: &Value, z: &Value) -> Value {
+        let log_x = self.log(x);
+        let psi = self.chlo_unary("chlo.digamma", z);
+        let direct = self.sub(&log_x, &psi);
+        let sixteen = self.scalar(16.0);
+        let large = self.compare("GE", z, &sixteen);
+        let zl = self.select(&large, z, &sixteen);
+        let one = self.scalar(1.0);
+        let inverse = self.div(&one, &zl);
+        let square = self.mul(&inverse, &inverse);
+        // 1/(2z) + sum_k B_2k / (2k z^2k), k = 1..7.
+        let series = crate::registry::horner(
+            self,
+            &square,
+            &[
+                1.0 / 12.0,
+                -1.0 / 120.0,
+                1.0 / 252.0,
+                -1.0 / 240.0,
+                1.0 / 132.0,
+                -691.0 / 32760.0,
+                1.0 / 12.0,
+            ],
+        );
+        let series = self.mul(&series, &square);
+        let half = self.scalar(0.5);
+        let leading = self.mul(&half, &inverse);
+        let correction = self.add(&leading, &series);
+        let difference = self.sub(x, &zl);
+        let ratio = self.div(&difference, &zl);
+        // Far below z, (x-z)/z may round to -1 even though x is positive.
+        let magnitude = self.abs(&ratio);
+        let near = self.compare("LT", &magnitude, &half);
+        let stable = self.and(&large, &near);
+        let zero = self.scalar(0.0);
+        let ratio = self.select(&stable, &ratio, &zero);
+        let logarithm = self.log1p(&ratio);
+        let corrected = self.add(&logarithm, &correction);
+        self.select(&stable, &corrected, &direct)
+    }
+
+    // Factor dQ/da = x^a exp(-x) H / Gamma(a+1). Differentiating in x gives
+    // d H - (1+d) H'/a = log(1+d) + log(a) - psi(a), d=(x-a)/a.
+    // Expand H through 1/a² and evaluate each coefficient near d=0.
+    fn large_gamma_slope(&mut self, a: &Value, x: &Value) -> Value {
+        let zero = self.scalar(0.0);
+        let difference = self.sub(a, x);
+        let d = self.div(&difference, a);
+        let magnitude = self.abs(&d);
+        let limit = self.scalar(0.15);
+        let near = self.compare("LE", &magnitude, &limit);
+        let d = self.select(&near, &d, &zero);
+        let mut h = zero.clone();
+        for (row, terms) in [(2, 8), (1, 13), (0, 20)] {
+            let coefficients: Vec<_> = (0..terms)
+                .map(|k| {
+                    let k = k as f64;
+                    match row {
+                        0 => 1.0 / (k + 1.0),
+                        1 => 1.0 / ((k + 2.0) * (k + 3.0)),
+                        _ => (1.0 - k) / ((k + 3.0) * (k + 4.0) * (k + 5.0)),
+                    }
+                })
+                .collect();
+            let coefficient = crate::registry::horner(self, &d, &coefficients);
+            let scaled = self.div(&h, a);
+            h = self.add(&coefficient, &scaled);
+        }
+        let x = self.select(&near, x, a);
+        let log_scale = self.gamma_log_prefactor(a, &x);
+        let log_a = self.log(a);
+        let log_scale = self.sub(&log_scale, &log_a);
+        let scale = self.exp(&log_scale);
+        let scale = self.neg(&scale);
+        let slope = self.mul(&scale, &h);
+        // For a >= 1e5 and |x/a - 1| > 0.15 the derivative underflows.
+        self.select(&near, &slope, &zero)
+    }
+
+    /// dP(a, x)/da. Below max(2, a+1) it differentiates the series
+    /// P = x^a e^-x / Gamma(a + 1) sum_n x^n / ((a + 1) ... (a + n)) (DLMF 8.7.1) term by
+    /// term; above, the continued fraction of Q (DLMF 8.9.2) by its convergents, and negates.
+    /// Each branch reads clamped inputs, so the branch not taken adds no inf or NaN.
+    pub(super) fn gammainc_grad_a(&mut self, a: &Value, x: &Value) -> Value {
+        let a = self.convert(a, ElemKind::Real);
+        let x = self.convert(x, ElemKind::Real);
+        let (a, x) = self.broadcast_pair(&a, &x);
+        let zero = self.constant_like(0.0, &x);
+        let one = self.constant_like(1.0, &x);
+        let two = self.scalar(2.0);
+        let positive_a = self.compare("GT", &a, &zero);
+        let nonnegative_x = self.compare("GE", &x, &zero);
+        let valid = self.and(&positive_a, &nonnegative_x);
+        let finite_a = self.special_finite(&a);
+        let valid = self.and(&valid, &finite_a);
+        self.record_runtime_error(&valid, 12);
+        let a = self.select(&valid, &a, &one);
+        let finite_x = self.special_finite(&x);
+        let positive_x = self.compare("GT", &x, &zero);
+        // dP/da is 0 at x = 0 and at x = +inf.
+        let interior = self.and(&finite_x, &positive_x);
+        let interior = self.and(&interior, &valid);
+        let x = self.select(&interior, &x, &one);
+        let threshold = self.scalar(1e5);
+        let large = self.compare("GE", &a, &threshold);
+        let large_a = self.select(&large, &a, &threshold);
+        let large_x = self.select(&large, &x, &threshold);
+        let large_slope = self.large_gamma_slope(&large_a, &large_x);
+        let a = self.select(&large, &one, &a);
+        let far = self.scalar(1e6);
+        let x = self.min(&x, &far); // a < 1e5 here, so all larger x underflow
+        let x = self.select(&large, &one, &x);
+        let a_plus_one = self.add(&a, &one);
+        let split = self.max(&two, &a_plus_one);
+        let use_fraction = self.compare("GE", &x, &split);
+        let tolerance = self.scalar(self.ratio_tolerance());
+
+        // Series: c_n = c_(n-1) x / (a + n), with dc_n/da carried alongside.
+        let half = self.scalar(0.5);
+        let xs = self.select(&use_fraction, &half, &x);
+        let root_a = self.sqrt(&a);
+        let twelve = self.scalar(12.0);
+        let sixty_four = self.scalar(64.0);
+        let series_budget = self.mul(&root_a, &twelve);
+        let series_budget = self.add(&series_budget, &sixty_four);
+        let series = self.special_loop(
+            4096,
+            &series_budget,
+            &[
+                one.clone(),
+                one.clone(),
+                zero.clone(),
+                zero.clone(),
+                zero.clone(),
+            ],
+            |e, index, state| {
+                let n = e.convert(index, ElemKind::Real);
+                let n = e.add(&n, &one);
+                let r = e.add(&a, &n);
+                let ratio = e.div(&xs, &r);
+                let shrink = e.div(&state[0], &r);
+                let dc = e.sub(&state[2], &shrink);
+                let dc = e.mul(&dc, &ratio);
+                let dsum = e.add(&state[3], &dc);
+                let c = e.mul(&state[0], &ratio);
+                let sum = e.add(&state[1], &c);
+                let size = e.abs(&dc);
+                let total = e.abs(&dsum);
+                let bound = e.mul(&tolerance, &total);
+                let converged = e.compare("LE", &size, &bound);
+                let done = e.compare("NE", &state[4], &zero);
+                let keep = e.or(&done, &converged);
+                let c = e.select(&done, &state[0], &c);
+                let sum = e.select(&done, &state[1], &sum);
+                let dc = e.select(&done, &state[2], &dc);
+                let dsum = e.select(&done, &state[3], &dsum);
+                let flag = e.convert(&keep, ElemKind::Real);
+                vec![c, sum, dc, dsum, flag]
+            },
+        );
+        // Both branches use x^a exp(-x) / Gamma(a+1). Shift tiny a before
+        // evaluating gamma and digamma so neither 1/a nor Gamma(a) overflows.
+        let score = self.log_minus_digamma(&x, &a_plus_one);
+        let small = self.compare("LT", &a, &one);
+        let safe_a = self.max(&a, &one);
+        let log_scale = self.gamma_log_prefactor(&safe_a, &x);
+        let log_a = self.log(&safe_a);
+        let log_scale = self.sub(&log_scale, &log_a);
+        let log_x = self.log(&x);
+        let power = self.mul(&a, &log_x);
+        let power = self.sub(&power, &x);
+        let gamma = self.lgamma(&a_plus_one);
+        let direct = self.sub(&power, &gamma);
+        let log_scale = self.select(&small, &direct, &log_scale);
+        let scale = self.exp(&log_scale);
+        let weighted = self.mul(&series[1], &score);
+        let derivative = self.add(&series[3], &weighted);
+        let series_slope = self.mul(&derivative, &scale);
+
+        // Continued fraction of Q by its convergents p_k / q_k and their a-derivatives.
+        let shifted = self.add(&a, &two);
+        let xc = self.select(&use_fraction, &x, &shifted);
+        let y = self.sub(&one, &a);
+        let z = self.add(&xc, &y);
+        let z = self.add(&z, &one);
+        let p1 = self.add(&xc, &one);
+        let q1 = self.mul(&z, &xc);
+        let ans = self.div(&p1, &q1);
+        let dq1 = self.neg(&xc);
+        let shift = self.mul(&ans, &dq1);
+        let dans = self.sub(&zero, &shift);
+        let dans = self.div(&dans, &q1);
+        let fourth_root = self.sqrt(&root_a);
+        let thirty_two = self.scalar(32.0);
+        let fraction_budget = self.mul(&fourth_root, &thirty_two);
+        let fraction_budget = self.add(&fraction_budget, &sixty_four);
+        let big = self.scalar(4503599627370496.0);
+        let big_inverse = self.scalar(1.0 / 4503599627370496.0);
+        let fraction = self.special_loop(
+            640,
+            &fraction_budget,
+            &[
+                y,
+                z,
+                one.clone(),
+                xc.clone(),
+                p1,
+                q1,
+                zero.clone(),
+                zero.clone(),
+                zero.clone(),
+                dq1,
+                ans,
+                dans,
+                zero.clone(),
+            ],
+            |e, index, state| {
+                let [y, z, p2, q2, p1, q1, dp2, dq2, dp1, dq1, ans, dans, flag] = state else {
+                    unreachable!("continued fraction state");
+                };
+                let c = e.convert(index, ElemKind::Real);
+                let c = e.add(&c, &one);
+                let y = e.add(y, &one);
+                let z = e.add(z, &two);
+                let yc = e.mul(&y, &c);
+                let pz = e.mul(p1, &z);
+                let pyc = e.mul(p2, &yc);
+                let pk = e.sub(&pz, &pyc);
+                let qz = e.mul(q1, &z);
+                let qyc = e.mul(q2, &yc);
+                let qk = e.sub(&qz, &qyc);
+                let nonzero = e.compare("NE", &qk, &zero);
+                let safe_qk = e.select(&nonzero, &qk, &one);
+                let r = e.div(&pk, &safe_qk);
+                let ans_next = e.select(&nonzero, &r, ans);
+                // d(p_k)/da = dp_(k-1) z - p_(k-1) - dp_(k-2) y c + p_(k-2) c, since dz/da =
+                // dy/da = -1; the same for q.
+                let t = e.mul(dp1, &z);
+                let t = e.sub(&t, p1);
+                let u = e.mul(dp2, &yc);
+                let t = e.sub(&t, &u);
+                let u = e.mul(p2, &c);
+                let dpk = e.add(&t, &u);
+                let t = e.mul(dq1, &z);
+                let t = e.sub(&t, q1);
+                let u = e.mul(dq2, &yc);
+                let t = e.sub(&t, &u);
+                let u = e.mul(q2, &c);
+                let dqk = e.add(&t, &u);
+                let t = e.mul(&ans_next, &dqk);
+                let t = e.sub(&dpk, &t);
+                let t = e.div(&t, &safe_qk);
+                let dans_next = e.select(&nonzero, &t, dans);
+                let change = e.sub(&dans_next, dans);
+                let change = e.abs(&change);
+                let size = e.abs(&dans_next);
+                let bound = e.mul(&tolerance, &size);
+                let converged = e.compare("LE", &change, &bound);
+                let converged = e.and(&converged, &nonzero);
+                let done = e.compare("NE", flag, &zero);
+                let keep = e.or(&done, &converged);
+                // Rescale every convergent together when they grow large.
+                let magnitude = e.abs(&pk);
+                let rescale = e.compare("GT", &magnitude, &big);
+                let factor = e.select(&rescale, &big_inverse, &one);
+                let scaled = |e: &mut Self, v: &Value| e.mul(v, &factor);
+                let next = vec![
+                    y,
+                    z,
+                    scaled(e, p1),
+                    scaled(e, q1),
+                    scaled(e, &pk),
+                    scaled(e, &qk),
+                    scaled(e, dp1),
+                    scaled(e, dq1),
+                    scaled(e, &dpk),
+                    scaled(e, &dqk),
+                    ans_next,
+                    dans_next,
+                    e.convert(&keep, ElemKind::Real),
+                ];
+                next.into_iter()
+                    .zip(state)
+                    .enumerate()
+                    .map(|(i, (next, old))| {
+                        if i == 12 {
+                            next
+                        } else {
+                            e.select(&done, old, &next)
+                        }
+                    })
+                    .collect()
+            },
+        );
+        // Q = a * ans * scale.
+        let slope = self.mul(&a, &fraction[11]);
+        let factor = self.mul(&a, &score);
+        let factor = self.add(&one, &factor);
+        let weighted = self.mul(&fraction[10], &factor);
+        let derivative = self.add(&slope, &weighted);
+        let tail_slope = self.mul(&derivative, &scale);
+        let fraction_slope = self.neg(&tail_slope);
+
+        let slope = self.select(&use_fraction, &fraction_slope, &series_slope);
+        let slope = self.select(&large, &large_slope, &slope);
+        let slope = self.select(&interior, &slope, &zero);
+        let converged = self.select(&use_fraction, &fraction[12], &series[4]);
+        let converged = self.compare("GT", &converged, &zero);
+        // The endpoints need no loop.
+        let endpoint = self.not(&interior);
+        let converged = self.or(&converged, &endpoint);
+        let invalid = self.not(&valid);
+        let status_ok = self.or(&invalid, &converged);
+        self.record_runtime_error(&status_ok, 10);
+        let nan = self.scalar(f64::NAN);
+        self.select(&valid, &slope, &nan)
+    }
+
+    // Differentiate DLMF 8.17.7 in the second shape before multiplying by
+    // the tiny first shape. The reflected branch ensures z <= 0.501 and
+    // r*z <= 1.001, so 96 terms suffice, even at integer r where the value
+    // series terminates but its derivative continues.
+    fn small_beta_score_r(&mut self, l: &Value, r: &Value, z: &Value) -> Value {
+        let one = self.constant_like(1.0, z);
+        let zero = self.constant_like(0.0, z);
+        let shifted = self.compare("LT", r, &one);
+        let rp1 = self.add(r, &one);
+        let b = self.select(&shifted, &rp1, r);
+        // (psi(b+l)-psi(b))/l, with b >= 1 and l <= .001.
+        let mut psi = zero.clone();
+        for (n, factorial) in [(5., 120.), (4., 24.), (3., 6.), (2., 2.), (1., 1.)] {
+            let order = self.scalar(n);
+            let derivative = self.chlo_binary("chlo.polygamma", &order, &b);
+            let factorial = self.scalar(factorial);
+            let coefficient = self.div(&derivative, &factorial);
+            let product = self.mul(&psi, l);
+            psi = self.add(&coefficient, &product);
+        }
+        let total = self.add(l, r);
+        let shift = self.div(l, &total);
+        let shift = self.div(&shift, r);
+        let shift = self.select(&shifted, &shift, &zero);
+        let budget = self.scalar(96.0);
+        let state = self.special_loop(
+            96,
+            &budget,
+            &[one.clone(), zero.clone(), zero.clone(), zero.clone()],
+            |e, index, state| {
+                let n = e.convert(index, ElemKind::Real);
+                let n = e.add(&n, &one);
+                let factor = e.sub(&n, r);
+                let factor = e.mul(&factor, z);
+                let factor = e.div(&factor, &n);
+                let u = e.mul(&state[0], &factor);
+                let du = e.mul(&state[1], &factor);
+                let correction = e.mul(&state[0], z);
+                let correction = e.div(&correction, &n);
+                let du = e.sub(&du, &correction);
+                let denominator = e.add(l, &n);
+                let term = e.div(&u, &denominator);
+                let slope = e.div(&du, &denominator);
+                let sum = e.add(&state[2], &term);
+                let derivative = e.add(&state[3], &slope);
+                vec![u, du, sum, derivative]
+            },
+        );
+        let scaled = self.mul(l, &state[2]);
+        let denominator = self.add(&one, &scaled);
+        let slope = self.div(&state[3], &denominator);
+        let score = self.add(&psi, &slope);
+        let score = self.mul(l, &score);
+        self.add(&shift, &score)
+    }
+
+    /// Shape slopes of I_x(a,b). Differentiate both denominators in the
+    /// modified Lentz iteration (DLMF 8.17.22) and sum their log derivatives.
+    pub(super) fn betainc_grad(&mut self, a: &Value, b: &Value, x: &Value, shape_b: bool) -> Value {
+        let a = self.convert(a, ElemKind::Real);
+        let b = self.convert(b, ElemKind::Real);
+        let x = self.convert(x, ElemKind::Real);
+        let (a, x) = self.broadcast_pair(&a, &x);
+        let (b, x) = self.broadcast_pair(&b, &x);
+        let zero = self.constant_like(0.0, &x);
+        let one = self.constant_like(1.0, &x);
+        let two = self.scalar(2.0);
+        let a_positive = self.compare("GT", &a, &zero);
+        let b_positive = self.compare("GT", &b, &zero);
+        let x_lower = self.compare("GE", &x, &zero);
+        let x_upper = self.compare("LE", &x, &one);
+        let valid = self.and(&a_positive, &b_positive);
+        let valid_x = self.and(&x_lower, &x_upper);
+        let valid = self.and(&valid, &valid_x);
+        let finite_a = self.special_finite(&a);
+        let finite_b = self.special_finite(&b);
+        let finite = self.and(&finite_a, &finite_b);
+        let valid = self.and(&valid, &finite);
+        self.record_runtime_error(&valid, 12);
+        let a = self.select(&valid, &a, &one);
+        let b = self.select(&valid, &b, &one);
+        // Both shape slopes vanish at x = 0 and x = 1.
+        let x_positive = self.compare("GT", &x, &zero);
+        let x_below_one = self.compare("LT", &x, &one);
+        let interior = self.and(&x_positive, &x_below_one);
+        let interior = self.and(&interior, &valid);
+        let half = self.scalar(0.5);
+        let x = self.select(&interior, &x, &half);
+        let numerator = self.add(&a, &one);
+        let sum = self.add(&a, &b);
+        let denominator = self.add(&sum, &two);
+        let threshold = self.div(&numerator, &denominator);
+        let flip = self.compare("GT", &x, &threshold);
+        let left = self.select(&flip, &b, &a);
+        let right = self.select(&flip, &a, &b);
+        let complement = self.sub(&one, &x);
+        let z = self.select(&flip, &complement, &x);
+        let total = self.add(&left, &right);
+        let use_right = if shape_b {
+            self.not(&flip)
+        } else {
+            flip.clone()
+        };
+        let left_plus_one = self.add(&left, &one);
+        let complement = self.sub(&one, &z);
+        let d = self.sub(&one, &right);
+        let d = self.div(&d, &left_plus_one);
+        let d = self.mul(&z, &d);
+        let d = self.add(&complement, &d);
+        let d = self.lentz_nonzero(&d);
+        let d_r = self.div(&z, &left_plus_one);
+        let right_minus_one = self.sub(&right, &one);
+        let d_l = self.mul(&right_minus_one, &d_r);
+        let d_l = self.div(&d_l, &left_plus_one);
+        let d_r = self.neg(&d_r);
+        let slope = self.select(&use_right, &d_r, &d_l);
+        let log_d = self.div(&slope, &d);
+        let h = self.div(&one, &d);
+        let log_h = self.neg(&log_d);
+        let tolerance = self.scalar(self.ratio_tolerance());
+        let root = self.sqrt(&total);
+        let fourth_root = self.sqrt(&root);
+        let sixteen = self.scalar(16.0);
+        let sixty_four = self.scalar(64.0);
+        let budget = self.mul(&fourth_root, &sixteen);
+        let budget = self.add(&budget, &sixty_four);
+        let maximum = self.scalar(4096.0);
+        let budget = self.min(&budget, &maximum);
+        // C, D, H, their logarithmic derivatives, and a done flag.
+        let state = self.special_loop(
+            4096,
+            &budget,
+            &[one.clone(), d, h, zero.clone(), log_d, log_h, zero.clone()],
+            |e, index, state| {
+                let m = e.convert(index, ElemKind::Real);
+                let m = e.add(&m, &one);
+                let m2 = e.mul(&m, &two);
+                // d_2m = m (r - m) z / ((l + 2m - 1)(l + 2m)).
+                let l2m = e.add(&left, &m2);
+                let l2m1 = e.sub(&l2m, &one);
+                let den = e.mul(&l2m1, &l2m);
+                let rm = e.sub(&right, &m);
+                let mz = e.mul(&m, &z);
+                let even_r = e.div(&mz, &den);
+                let even = e.mul(&even_r, &rm);
+                let inverse_first = e.div(&one, &l2m1);
+                let inverse_second = e.div(&one, &l2m);
+                let rate = e.add(&inverse_first, &inverse_second);
+                let even_l = e.mul(&even, &rate);
+                let even_l = e.neg(&even_l);
+                // d_(2m+1) = -(l + m)(l + r + m) z / ((l + 2m)(l + 2m + 1)).
+                let lm = e.add(&left, &m);
+                let lrm = e.add(&total, &m);
+                let l2m_next = e.add(&l2m, &one);
+                let den = e.mul(&l2m, &l2m_next);
+                let lmz = e.mul(&lm, &z);
+                let odd_r = e.div(&lmz, &den);
+                let odd_r = e.neg(&odd_r);
+                let odd = e.mul(&odd_r, &lrm);
+                let inverse_lm = e.div(&one, &lm);
+                let inverse_lrm = e.div(&one, &lrm);
+                let inverse_next = e.div(&one, &l2m_next);
+                let rate = e.add(&inverse_lm, &inverse_lrm);
+                let rate = e.sub(&rate, &inverse_second);
+                let rate = e.sub(&rate, &inverse_next);
+                let odd_l = e.mul(&odd, &rate);
+                let mut s = state[..6].to_vec();
+                let mut settled = Vec::new();
+                for (u, u_l, u_r) in [(&even, &even_l, &even_r), (&odd, &odd_l, &odd_r)] {
+                    let du = e.select(&use_right, u_r, u_l);
+                    // If C' = 1 + u/C, then d log C' = (du - u d log C)/(C + u).
+                    let advance = |e: &mut Self, c: &Value, log_c: &Value| {
+                        let ratio = e.div(u, c);
+                        let next = e.add(&one, &ratio);
+                        let next = e.lentz_nonzero(&next);
+                        let denominator = e.add(c, u);
+                        let denominator = e.lentz_nonzero(&denominator);
+                        let product = e.mul(u, log_c);
+                        let numerator = e.sub(&du, &product);
+                        let slope = e.div(&numerator, &denominator);
+                        (next, slope)
+                    };
+                    let (c, log_c) = advance(e, &s[0], &s[3]);
+                    let (d, log_d) = advance(e, &s[1], &s[4]);
+                    let delta = e.div(&c, &d);
+                    let h = e.mul(&s[2], &delta);
+                    let increment = e.sub(&log_c, &log_d);
+                    let log_h = e.add(&s[5], &increment);
+                    let change = e.sub(&delta, &one);
+                    let change = e.abs(&change);
+                    let value_ok = e.compare("LE", &change, &tolerance);
+                    let size = e.abs(&log_h);
+                    let size = e.max(&one, &size);
+                    let bound = e.mul(&tolerance, &size);
+                    let change = e.abs(&increment);
+                    let slope_ok = e.compare("LE", &change, &bound);
+                    settled.push(e.and(&value_ok, &slope_ok));
+                    s = vec![c, d, h, log_c, log_d, log_h];
+                }
+                let converged = e.and(&settled[0], &settled[1]);
+                let done = e.compare("NE", &state[6], &zero);
+                let keep = e.or(&done, &converged);
+                let mut next: Vec<Value> = s
+                    .iter()
+                    .zip(state)
+                    .map(|(new, old)| e.select(&done, old, new))
+                    .collect();
+                next.push(e.convert(&keep, ElemKind::Real));
+                next
+            },
+        );
+        let log_scale = self.beta_log_prefactor(&left, &right, &z);
+        let log_left = self.log(&left);
+        let log_h = self.log(&state[2]);
+        let log_j = self.sub(&log_scale, &log_left);
+        let log_j = self.add(&log_j, &log_h);
+        let j = self.exp(&log_j);
+        // psi(l+1) combines psi(l)+1/l without cancellation at small l.
+        let origin = self.select(&use_right, &right, &left_plus_one);
+        let psi = self.chlo_unary("chlo.digamma", &origin);
+        let psi_total = self.chlo_unary("chlo.digamma", &total);
+        let log_z = self.log(&z);
+        let negative_z = self.neg(&z);
+        let log_complement = self.log1p(&negative_z);
+        let logarithm = self.select(&use_right, &log_complement, &log_z);
+        let normalizer = self.sub(&psi_total, &psi);
+        let score = self.add(&logarithm, &normalizer);
+        let score = self.add(&score, &state[5]);
+        let threshold = self.scalar(0.001);
+        let small = self.compare("LE", &left, &threshold);
+        let small = self.and(&small, &use_right);
+        let small_l = self.select(&small, &left, &threshold);
+        let small_r = self.select(&small, &right, &one);
+        let small_z = self.select(&small, &z, &half);
+        let series = self.small_beta_score_r(&small_l, &small_r, &small_z);
+        let score = self.select(&small, &series, &score);
+        let slope = self.mul(&j, &score);
+        let negative = self.neg(&slope);
+        let slope = self.select(&flip, &negative, &slope);
+        let slope = self.select(&interior, &slope, &zero);
+        let converged = self.compare("GT", &state[6], &zero);
+        let endpoint = self.not(&interior);
+        let converged = self.or(&converged, &endpoint);
+        let invalid = self.not(&valid);
+        let status_ok = self.or(&invalid, &converged);
+        self.record_runtime_error(&status_ok, 10);
+        let nan = self.scalar(f64::NAN);
+        self.select(&valid, &slope, &nan)
+    }
+
     pub(super) fn regularized_beta(&mut self, a: &Value, b: &Value, x: &Value) -> Value {
         self.regularized_beta_tail(a, b, x, false, false, false)
     }

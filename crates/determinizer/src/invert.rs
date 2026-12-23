@@ -174,24 +174,16 @@ pub(crate) struct Bijection {
 pub(crate) enum Carrier {
     /// A full-dimensional support.
     Full,
-    /// A support of `deficit` fewer dimensions than the variate has cells, under
-    /// the coordinate Lebesgue measure §03 gives `stdsimplex(n)` and `zerosum(n)`
-    /// (one per such factor). A uniform scale `a` scales each of the free
-    /// coordinates by `a`, so its volume term is `(cells − deficit)·log|a|`. §06
-    /// fixes no reference measure for the image under any other map.
+    /// The number of constrained coordinates, summed across product factors.
     Chart { deficit: u64 },
-    /// A lower-dimensional support with no reference measure in §03 (the
-    /// correlation sets of `LKJ` and `LKJCholesky`).
+    /// The reference or its coordinate count could not be established.
     Unreferenced,
-    /// A superposition of laws whose reference measures differ in dimension: it
-    /// has no density of its own.
+    /// The sum needs a proof of compatibility on its overlap.
     MixedDimension,
     /// A point mass that is not a plain `Dirac(c)` at the top of the base (a map
     /// of a `Dirac`, a wrapped `Dirac`).
     PointMass,
-    /// A superposition or product that holds a point mass. Over a continuous variate a map of
-    /// it refuses (`crate::density::lower_pushfwd`); over a discrete one it takes
-    /// the counting path, which snaps the preimage to the lattice.
+    /// A scalar atom or a product with atomic factors beside continuous ones.
     PointMassMix,
 }
 
@@ -215,15 +207,11 @@ pub(crate) fn carrier(m: &Module, base: NodeId, support: &ValueSet) -> Carrier {
     }
 }
 
-/// The refusal for a superposition whose components' reference measures differ in
-/// dimension, mapped or not.
 pub(crate) fn refuse_mixed_dimension(node: NodeId, m: &Module) -> RefuseError {
     refuse(
         node,
         m,
-        "the components of this superposition have reference measures of different dimension \
-         (§03: a stdsimplex(n) or zerosum(n) support has n − 1 free coordinates), so the \
-         superposition has no density",
+        "no common reference: the references disagree on the overlap",
     )
 }
 
@@ -239,15 +227,11 @@ pub(crate) fn refuse_point_mass_mix(f: NodeId, m: &Module) -> RefuseError {
     )
 }
 
-/// The refusal for a map of a law on a lower-dimensional support that §06 gives
-/// no density.
 pub(crate) fn refuse_lower_dimensional(f: NodeId, m: &Module) -> RefuseError {
     refuse(
         f,
         m,
-        "the image of a law on a lower-dimensional support has no density: §03 and §06 fix \
-         its reference measure only for a stdsimplex(n) or zerosum(n) support under a uniform \
-         scale and shift (a .* x .+ b, scalar a)",
+        "unsupported map on a lower-dimensional support: cannot compute the volume on its free coordinates",
     )
 }
 
@@ -266,6 +250,8 @@ enum ChainOp {
     MulBy(NodeId),
     /// `z/c`: inverse `mul(acc, c)`; local logvol `neg(log(abs(c)))`.
     DivBy(NodeId),
+    /// `c/z` on a positive input. The inverse is `c/y`.
+    Reciprocal(NodeId),
     /// `z+c`: inverse `sub(acc, c)`; local logvol `0`.
     AddConstant(NodeId),
     /// `z−c`: inverse `add(acc, c)`; local logvol `0`.
@@ -308,17 +294,25 @@ pub(crate) fn derive_bijection(
     let (f_resolved, _) = resolve_ref(m, f);
     match carrier {
         Carrier::Unreferenced => return Err(refuse_lower_dimensional(f, m)),
-        Carrier::MixedDimension => return Err(refuse_mixed_dimension(f, m)),
+        Carrier::MixedDimension => {
+            return Err(refuse(
+                f,
+                m,
+                "unsupported map of different chart dimensions",
+            ));
+        }
         // A point mass derives as a full-dimensional base; the density takes no
         // volume element or refuses (`crate::density::lower_pushfwd`).
         Carrier::Full | Carrier::PointMass | Carrier::PointMassMix | Carrier::Chart { .. } => {}
+    }
+    if let Carrier::Chart { deficit } = carrier {
+        return derive_uniform_affine(m, f, f_resolved, domain, support, deficit);
     }
     // A MATRIX variate has no recognised forward map here: §06 case 1's set is
     // scalar, elementwise-over-a-vector, and matrix-VECTOR affine (`mu + L * x`).
     // Unrefused it took the scalar derivation, which emits one scalar log-volume
     // against the whole matrix — the rank-2 analogue of the vector defect the
     // dispatch below closes, where the log-det is the SUM over all r·c cells.
-    // A lower-dimensional matrix base (`iid(Dirichlet(…), k)`) takes no map.
     if domain_is_matrix(domain) {
         if matches!(
             carrier,
@@ -334,9 +328,6 @@ pub(crate) fn derive_bijection(
             "the pushforward base variate is a matrix and §06 case 1 recognises no matrix forward \
              map here except a scalar-scaled affine map (a * x + c)",
         ));
-    }
-    if let Carrier::Chart { deficit } = carrier {
-        return derive_uniform_affine(m, f, f_resolved, domain, support, deficit);
     }
     // The VECTOR variate dispatch comes BEFORE the bare/lambda split: a bare name
     // over a vector is either a scalar-domain name, which is no map of a vector
@@ -403,17 +394,17 @@ fn derive_vector_bijection(
         // one in the registry acts cell by cell too, so its per-cell entry is checked
         // against the ELEMENT support.
         Recognized::BareConst { op, .. } => match bare_bijection(m, op, f, &elem_sup)? {
-            Some(per_cell) => Ok(Some(wrap_elementwise(m, &per_cell))),
+            Some(per_cell) => Ok(Some(wrap_elementwise(m, &per_cell, None))),
             None => Ok(None),
         },
         Recognized::Lambda { body, ph, .. } => {
             if let Some(bij) = derive_matrix_affine(m, body, ph)? {
                 return Ok(Some(bij));
             }
-            if let Some(bij) = derive_broadcast_affine(m, body, ph, domain)? {
+            if let Some(bij) = derive_broadcast_affine(m, body, ph, domain, None)? {
                 return Ok(Some(bij));
             }
-            if let Some(bij) = derive_elementwise(m, body, ph, &elem_domain, &elem_sup)? {
+            if let Some(bij) = derive_elementwise(m, body, ph, &elem_domain, &elem_sup, None)? {
                 return Ok(Some(bij));
             }
             if let Some(bij) = derive_array_affine(m, body, ph, domain)? {
@@ -444,10 +435,8 @@ pub(crate) fn refuse_scalar_name_over_array(f: NodeId, m: &Module, name: &str) -
     )
 }
 
-/// The maps of a law on a [`Carrier::Chart`] support whose image has a density:
-/// the uniform affine maps of [`flatppl_infer::uniform_affine_steps`] (`neg`,
-/// shifts, and a scalar scale, plain or broadcast, composed). Every other map
-/// refuses ([`refuse_lower_dimensional`]).
+/// Uniform affine maps use the number of free cells. Coordinate-dependent
+/// maps also need the positions of those cells.
 fn derive_uniform_affine(
     m: &mut Module,
     f: NodeId,
@@ -467,7 +456,12 @@ fn derive_uniform_affine(
             op: Some(BuiltinId::Neg),
             ..
         } => {
-            return derive_bijection(m, f, domain, support, Carrier::Full);
+            return Ok(Some(uniform_affine_bijection(
+                m,
+                &[flatppl_infer::AffineStep::Neg],
+                domain,
+                deficit,
+            )));
         }
         Recognized::BareConst { .. } => return Err(refuse_lower_dimensional(f, m)),
         Recognized::Lambda { body, ph } => (body, ph),
@@ -485,6 +479,28 @@ fn derive_uniform_affine(
         &|n| refs_placeholder(m, n, ph),
         &|n| scalar(m, n),
     ) else {
+        // The inverse needs all entries, but only the first n-1 contribute
+        // volume on a simplex or zero-sum chart.
+        if deficit == 1
+            && domain_is_vector(domain)
+            && !domain_is_matrix(domain)
+            && let Some(n) = static_vector_len(domain)
+        {
+            let free = Some(n - 1);
+            if let Some(bij) = derive_broadcast_affine(m, body, ph, domain, free)? {
+                return Ok(Some(bij));
+            }
+            if let Some(bij) = derive_elementwise(
+                m,
+                body,
+                ph,
+                &vector_elem_domain(domain),
+                &elem_support(support),
+                free,
+            )? {
+                return Ok(Some(bij));
+            }
+        }
         return Err(refuse_lower_dimensional(f, m));
     };
     refuse_zero_scale_step(m, &steps)?;
@@ -504,8 +520,7 @@ fn refuse_zero_scale_step(
             return Err(refuse(
                 *a,
                 m,
-                "elementwise affine forward map has a zero scale entry, which collapses the map \
-                 onto a hyperplane: it is not a bijection and has no density (§06 case 3) — refuse",
+                "unsupported elementwise affine inverse: zero scale entry",
             ));
         }
     }
@@ -562,10 +577,10 @@ fn uniform_affine_bijection(
             .collect();
         (!terms.is_empty()).then(|| fold_add(m, &terms))
     };
-    let logvol = match static_vector_len(domain) {
+    let logvol = match scalar_count(domain) {
         Some(n) => lambda(m, |m, _y| match log_scale(m) {
             Some(term) => {
-                let free = real_lit(m, (n as u64).saturating_sub(deficit) as f64);
+                let free = real_lit(m, n.saturating_sub(deficit) as f64);
                 graph::call(m, BuiltinId::Mul, &[free, term])
             }
             None => real_lit(m, 0.0),
@@ -595,6 +610,7 @@ fn derive_broadcast_affine(
     body: NodeId,
     ph: Symbol,
     domain: &Type,
+    free: Option<i64>,
 ) -> Result<Option<Bijection>, RefuseError> {
     let Some((scale, shift)) = broadcast_affine_operands(m, body, ph) else {
         return Ok(None);
@@ -625,8 +641,7 @@ fn derive_broadcast_affine(
         return Err(refuse(
             a,
             m,
-            "elementwise affine forward map has a zero scale entry, which collapses the map onto \
-             a hyperplane: it is not a bijection and has no density (§06 case 3) — refuse",
+            "unsupported elementwise affine inverse: zero scale entry",
         ));
     }
     let f_inv = lambda(m, |m, y| {
@@ -646,7 +661,7 @@ fn derive_broadcast_affine(
             let abs_a = graph::call(m, BuiltinId::Broadcast, &[abs, a]);
             let log = bare_const(m, "log");
             let log_abs_a = graph::call(m, BuiltinId::Broadcast, &[log, abs_a]);
-            graph::call(m, BuiltinId::Sum, &[log_abs_a])
+            sum_free(m, log_abs_a, free)
         }),
         Some(a) => {
             let per_cell = lambda(m, |m, _y| {
@@ -655,7 +670,7 @@ fn derive_broadcast_affine(
             });
             lambda(m, |m, y| {
                 let cells = graph::call(m, BuiltinId::Broadcast, &[per_cell, y]);
-                graph::call(m, BuiltinId::Sum, &[cells])
+                sum_free(m, cells, free)
             })
         }
     };
@@ -699,7 +714,9 @@ fn derive_array_affine(
             ChainOp::Registry {
                 op: BuiltinId::Neg, ..
             } => continue,
-            ChainOp::Registry { .. } | ChainOp::OddPow(_) => return Ok(None),
+            ChainOp::Registry { .. } | ChainOp::OddPow(_) | ChainOp::Reciprocal(_) => {
+                return Ok(None);
+            }
         };
         match m.type_of(c) {
             Some(Type::Scalar(_)) if is_scale => {}
@@ -904,14 +921,28 @@ fn has_static_zero(m: &Module, a: NodeId) -> bool {
 /// The single emission site for both spellings of the elementwise map, so neither
 /// can drift from the other. A logvol that failed to `sum` would be a vector where
 /// a scalar log-det belongs.
-fn wrap_elementwise(m: &mut Module, per_cell: &Bijection) -> Bijection {
+fn wrap_elementwise(m: &mut Module, per_cell: &Bijection, free: Option<i64>) -> Bijection {
     let (g_inv, g_logvol) = (per_cell.f_inv, per_cell.logvol);
     let f_inv = lambda(m, |m, y| graph::call(m, BuiltinId::Broadcast, &[g_inv, y]));
     let logvol = lambda(m, |m, x| {
         let per_cell = graph::call(m, BuiltinId::Broadcast, &[g_logvol, x]);
-        graph::call(m, BuiltinId::Sum, &[per_cell])
+        sum_free(m, per_cell, free)
     });
     Bijection { f_inv, logvol }
+}
+
+fn sum_free(m: &mut Module, cells: NodeId, free: Option<i64>) -> NodeId {
+    let Some(n) = free else {
+        return graph::call(m, BuiltinId::Sum, &[cells]);
+    };
+    if n == 0 {
+        return real_lit(m, 0.0);
+    }
+    let end = m.alloc(Node::Lit(Scalar::Int(n)));
+    let zeros = graph::call(m, BuiltinId::Zeros, &[end]);
+    let indices = graph::call(m, BuiltinId::Indicesof, &[zeros]);
+    let values = graph::call(m, BuiltinId::Get, &[cells, indices]);
+    graph::call(m, BuiltinId::Sum, &[values])
 }
 
 /// The −∞ image gate for a `pushfwd`'s forward map `f`: the membership CONDITION on
@@ -950,10 +981,7 @@ pub(crate) fn forward_image(
     support: &ValueSet,
 ) -> Option<ImageGate> {
     let (f_resolved, _) = resolve_ref(m, f);
-    // A matrix variate reaches here only through an explicit `bijection` (the
-    // synthesis refuses it), and the scalar image would gate a matrix against a
-    // scalar set — §07 `in` requires "The type of `x` must match the element type
-    // of set `S`". No gate rather than an ill-typed one.
+    // A scalar interval cannot guard a matrix argument to `in`.
     if domain_is_matrix(domain) {
         return None;
     }
@@ -1012,6 +1040,39 @@ fn image_ops(m: &mut Module, f: NodeId) -> Option<Vec<ImageOp>> {
     }
 }
 
+/// The fixed locations a scalar map contributes to an enclosing sum.
+pub(crate) fn map_locations(m: &mut Module, f: NodeId, locations: &mut [f64]) -> Option<()> {
+    let f = resolve_ref(m, f).0;
+    let ops = image_ops(m, f)?;
+    for x in locations {
+        *x = map_point(&ops, *x).ok()?;
+    }
+    Some(())
+}
+
+fn map_point(ops: &[ImageOp], mut x: f64) -> Result<f64, &'static str> {
+    for op in ops.iter().rev() {
+        if op.domain.is_some_and(|d| !d.contains(x)) {
+            return Err("pushfwd: a point mass lies outside the supported domain of the map");
+        }
+        x = op.map.at(x);
+        if !x.is_finite() {
+            return Err("unsupported pushfwd: the image of a point mass is not finite");
+        }
+    }
+    Ok(x)
+}
+
+// A boundary may be null for the continuous part and charged by the same law.
+pub(crate) fn check_atom(m: &mut Module, f: NodeId, atom: NodeId) -> Result<(), RefuseError> {
+    if let Some(x) = crate::density::static_real(m, atom)
+        && let Some(ops) = image_ops(m, resolve_ref(m, f).0)
+    {
+        map_point(&ops, x).map_err(|why| crate::density::refuse(f, m, why))?;
+    }
+    Ok(())
+}
+
 /// The image of a base whose support is `support` under `ops`: the support's extent
 /// pushed through them INNERMOST-first ([`push_extent`]). `None` where the walk has no
 /// op to take a range from and the support proves no extent, and where an op leaves
@@ -1022,6 +1083,26 @@ fn image_extent(ops: &[ImageOp], support: &ValueSet) -> Option<Extent> {
         ext = Some(push_extent(ext, op)?);
     }
     ext
+}
+
+// A discrete endpoint can carry mass. A closed zero endpoint does
+// not establish positivity, even though its continuous hull would.
+pub(crate) fn positive_image(m: &mut Module, call: &Call, support: &ValueSet) -> Option<bool> {
+    let extent = match (call.head.builtin()?, call.args.as_ref()) {
+        (BuiltinId::Pushfwd, &[f, _]) => {
+            let f = resolve_ref(m, f).0;
+            image_extent(&image_ops(m, f)?, support)?
+        }
+        (BuiltinId::Locscale, &[_, shift, scale]) => Extent::of_support(support)?
+            .map(EndpointMap::Scale(static_real(m, scale)?))
+            .map(EndpointMap::Shift(static_real(m, shift)?)),
+        _ => return None,
+    };
+    Some(match extent.lo {
+        Bound::Closed(x) => x > 0.,
+        Bound::Open(x) => x >= 0.,
+        Bound::Unbounded => false,
+    })
 }
 
 /// Push `ext` through ONE op: intersect the op's §06 domain, map the endpoints, and
@@ -1146,6 +1227,15 @@ impl ImageOp {
                 BuiltinId::Divide,
                 false,
             ),
+            ChainOp::Reciprocal(c) => Some(ImageOp {
+                domain: Some(Domain::PosReals),
+                map: EndpointMap::Reciprocal(crate::density::static_real(m, *c)?),
+                build: Build::WithLit {
+                    op: BuiltinId::Divide,
+                    c: *c,
+                    literal_first: true,
+                },
+            }),
             ChainOp::AddConstant(c) => affine(
                 *c,
                 EndpointMap::Shift(literal_real(m, *c)?),
@@ -1220,6 +1310,7 @@ enum EndpointMap {
     /// `x/c` — `divide` by a literal, kept a division so the endpoint is the value
     /// the emitted map produces (`x·(1/c)` is not `x/c`).
     Divide(f64),
+    Reciprocal(f64),
     /// `x + c` — `add` a literal, and `sub` one at `−c`.
     Shift(f64),
     /// `c − x` — `sub` FROM a literal.
@@ -1239,6 +1330,7 @@ impl EndpointMap {
             EndpointMap::Atan => x.atan(),
             EndpointMap::Scale(c) => x * c,
             EndpointMap::Divide(c) => x / c,
+            EndpointMap::Reciprocal(c) => c / x,
             EndpointMap::Shift(c) => x + c,
             EndpointMap::Reflect(c) => c - x,
             EndpointMap::Pow(k) => x.powf(k),
@@ -1251,6 +1343,7 @@ impl EndpointMap {
             EndpointMap::Unary(_) | EndpointMap::Atan | EndpointMap::Shift(_) => false,
             EndpointMap::Scale(c) | EndpointMap::Divide(c) => c < 0.0,
             EndpointMap::Reflect(_) => true,
+            EndpointMap::Reciprocal(c) => c > 0.,
             EndpointMap::Pow(k) => k < 0.0,
         }
     }
@@ -1334,7 +1427,122 @@ fn elementwise_operator(m: &mut Module, f: NodeId) -> Option<NodeId> {
     }
 }
 
+pub(crate) fn fixed_affine(m: &Module, f: NodeId) -> Option<(f64, f64)> {
+    let Recognized::Lambda { body, ph } = recognise(m, resolve_ref(m, f).0) else {
+        return None;
+    };
+    let steps = flatppl_infer::uniform_affine_steps(
+        m,
+        body,
+        &|n| resolve_ref(m, n).0,
+        &|n| is_placeholder_ref(m, n, ph),
+        &|n| refs_placeholder(m, n, ph),
+        &|n| crate::density::static_real(m, n).is_some(),
+    )?;
+    affine_coefficients(m, &steps)
+}
+
+pub(crate) fn affine_coefficients(
+    m: &Module,
+    steps: &[flatppl_infer::AffineStep],
+) -> Option<(f64, f64)> {
+    use crate::density::static_real;
+    use flatppl_infer::AffineStep::*;
+    let (mut a, mut b) = (1.0_f64, 0.0_f64);
+    // Only collapse steps whose coefficients stay exact. A rounded
+    // intercept can turn a positive overlap into a single point.
+    for step in steps.iter().rev() {
+        match *step {
+            Add(c) | Sub(c) | RSub(c) => {
+                let x = static_real(m, c)?;
+                if matches!(step, RSub(_)) {
+                    a = -a;
+                    b = -b;
+                }
+                let y = if matches!(step, Sub(_)) { -x } else { x };
+                let z = b + y;
+                if z - b != y || z - y != b {
+                    return None;
+                }
+                b = z;
+            }
+            Mul(c) | Div(c) => {
+                let x = static_real(m, c)?;
+                for v in [&mut a, &mut b] {
+                    if matches!(step, Div(_)) {
+                        let q = *v / x;
+                        if q.mul_add(x, -*v) != 0. {
+                            return None;
+                        }
+                        *v = q;
+                    } else {
+                        let p = *v * x;
+                        if v.mul_add(x, -p) != 0. {
+                            return None;
+                        }
+                        *v = p;
+                    }
+                }
+            }
+            Neg => {
+                a = -a;
+                b = -b;
+            }
+        }
+    }
+    (a.is_finite() && a != 0. && b.is_finite()).then_some((a, b))
+}
+
+/// Scalar action of a separable map, shared by product scores and support tests.
+pub(crate) fn component_map(m: &mut Module, f: NodeId) -> Option<NodeId> {
+    let f = resolve_ref(m, f).0;
+    if let Recognized::Lambda { body, ph } = recognise(m, f)
+        && let Some(steps) = flatppl_infer::uniform_affine_steps(
+            m,
+            body,
+            &|n| resolve_ref(m, n).0,
+            &|n| is_placeholder_ref(m, n, ph),
+            &|n| refs_placeholder(m, n, ph),
+            &|n| {
+                matches!(m.node(resolve_ref(m, n).0), Node::Lit(_))
+                    || matches!(m.type_of(n), Some(Type::Scalar(_)))
+            },
+        )
+    {
+        use flatppl_infer::AffineStep::*;
+        return Some(lambda(m, |m, mut x| {
+            for step in steps.iter().rev() {
+                x = match *step {
+                    Neg => graph::call(m, BuiltinId::Neg, &[x]),
+                    Add(b) => graph::call(m, BuiltinId::Add, &[x, b]),
+                    Sub(b) => graph::call(m, BuiltinId::Sub, &[x, b]),
+                    RSub(b) => graph::call(m, BuiltinId::Sub, &[b, x]),
+                    Mul(b) => graph::call(m, BuiltinId::Mul, &[x, b]),
+                    Div(b) => graph::call(m, BuiltinId::Divide, &[x, b]),
+                };
+            }
+            x
+        }));
+    }
+    elementwise_operator(m, f)
+}
+
 /// The STATIC length of a vector `domain`, or `None` for a dynamic one.
+fn scalar_count(domain: &Type) -> Option<u64> {
+    match domain {
+        Type::Scalar(_) => Some(1),
+        Type::Array { shape, elem } => {
+            shape
+                .iter()
+                .try_fold(scalar_count(elem)?, |size, d| match d {
+                    Dim::Static(n) => size.checked_mul(u64::from(*n)),
+                    Dim::Dynamic => None,
+                })
+        }
+        _ => None,
+    }
+}
+
 fn static_vector_len(domain: &Type) -> Option<i64> {
     match domain {
         Type::Array { shape, .. } if shape.len() == 1 => match shape[0] {
@@ -2228,6 +2436,10 @@ fn invprobit_at(x: f64) -> f64 {
 /// `sqrt` as §06's literal-exponent `pow`: `sqrt(x) = pow(x, 1/2)`.
 const SQRT_EXPONENT: f64 = 0.5;
 
+pub(super) fn is_scalar_bijection(op: BuiltinId) -> bool {
+    unary_entry(op).is_some()
+}
+
 /// Look `name` up in the shared [`REGISTRY`]. The ONE lookup both `pushfwd`
 /// entry points use — [`bare_bijection`] for the bare-builtin spelling and
 /// [`classify`] for the lambda/chain spelling — so their coverage cannot drift.
@@ -2305,9 +2517,12 @@ fn derive_chain(
         _ => false,
     });
     if symbolic_affine
-        && ops
-            .iter()
-            .any(|op| matches!(op, ChainOp::Registry { .. } | ChainOp::OddPow(_)))
+        && ops.iter().any(|op| {
+            matches!(
+                op,
+                ChainOp::Registry { .. } | ChainOp::OddPow(_) | ChainOp::Reciprocal(_)
+            )
+        })
     {
         return Err(refuse(
             body,
@@ -2331,10 +2546,21 @@ fn derive_chain(
     // keeps `x -> log(neg(x))` refusing. Read a refusal here as "not proven", NOT as
     // "unsound".
     for (i, op) in ops.iter().enumerate() {
-        let ChainOp::Registry { op: name, entry } = op else {
-            continue;
+        let (name, domain) = match op {
+            ChainOp::Registry { op, entry } => (op.name(), entry.domain),
+            ChainOp::Reciprocal(_) => {
+                if i + 1 != ops.len() || !Domain::PosReals.admits(support) {
+                    return Err(refuse(
+                        body,
+                        m,
+                        "unsupported reciprocal: cannot prove positive input apart from a null boundary",
+                    ));
+                }
+                continue;
+            }
+            _ => continue,
         };
-        let Some(domain) = entry.domain else { continue };
+        let Some(domain) = domain else { continue };
         if i + 1 != ops.len() {
             return Err(refuse(
                 body,
@@ -2466,15 +2692,19 @@ fn classify(m: &Module, cur: NodeId, ph: Symbol) -> Result<Option<(ChainOp, Node
                 )),
             }
         }
-        // Affine divide: only `u / c` (independent denominator) is affine; `c / u`
-        // (reciprocal) is out of the grammar. The denominator must also
-        // be nonzero — `u / 0.0` is undefined everywhere (refuse rather than
-        // synthesize a degenerate `f_inv = mul(acc, 0.0)`).
+        // A fixed nonzero scale can occur on either side of division.
         Some(BuiltinId::Divide) if args.len() == 2 => match (
             !refs_placeholder(m, args[0], ph),
             is_nonzero_coefficient(m, args[1], ph),
         ) {
             (false, true) => Ok(Some((ChainOp::DivBy(args[1]), args[0]))),
+            (true, false)
+                if crate::density::static_real(m, args[0])
+                    .is_some_and(|x| x.is_finite() && x != 0.)
+                    && refs_placeholder(m, args[1], ph) =>
+            {
+                Ok(Some((ChainOp::Reciprocal(args[0]), args[1])))
+            }
             _ => Err(refuse(
                 cur,
                 m,
@@ -2531,8 +2761,7 @@ fn classify(m: &Module, cur: NodeId, ph: Symbol) -> Result<Option<(ChainOp, Node
         _ => Err(refuse(
             cur,
             m,
-            "forward op is a recognised builtin with no analytic inverse — refuse rather \
-             than mislower",
+            "unsupported forward map: no analytic inverse is implemented for this operation",
         )),
     }
 }
@@ -2544,6 +2773,7 @@ fn apply_inverse(m: &mut Module, op: &ChainOp, acc: NodeId) -> NodeId {
         ChainOp::Registry { entry, .. } => entry.inverse.at(m, acc),
         ChainOp::MulBy(c) => graph::call(m, BuiltinId::Divide, &[acc, *c]),
         ChainOp::DivBy(c) => graph::call(m, BuiltinId::Mul, &[acc, *c]),
+        ChainOp::Reciprocal(c) => graph::call(m, BuiltinId::Divide, &[*c, acc]),
         ChainOp::AddConstant(c) => graph::call(m, BuiltinId::Sub, &[acc, *c]),
         ChainOp::SubConstant(c) => graph::call(m, BuiltinId::Add, &[acc, *c]),
         ChainOp::RSubConstant(c) => graph::call(m, BuiltinId::Sub, &[*c, acc]),
@@ -2572,6 +2802,15 @@ fn local_logvol(m: &mut Module, op: &ChainOp, out: NodeId) -> Option<NodeId> {
             let absc = graph::call(m, BuiltinId::Abs, &[*c]);
             let logabs = graph::call(m, BuiltinId::Log, &[absc]);
             Some(graph::call(m, BuiltinId::Neg, &[logabs]))
+        }
+        // At x = c/y the forward derivative has magnitude y²/|c|.
+        ChainOp::Reciprocal(c) => {
+            let y = graph::call(m, BuiltinId::Abs, &[out]);
+            let log_y = graph::call(m, BuiltinId::Log, &[y]);
+            let twice = graph::call(m, BuiltinId::Add, &[log_y, log_y]);
+            let scale = graph::call(m, BuiltinId::Abs, &[*c]);
+            let log_scale = graph::call(m, BuiltinId::Log, &[scale]);
+            Some(graph::call(m, BuiltinId::Sub, &[twice, log_scale]))
         }
         // Derivative ±1 ⇒ log|g'| = 0: contributes nothing to the sum.
         ChainOp::AddConstant(_) | ChainOp::SubConstant(_) | ChainOp::RSubConstant(_) => None,
@@ -2789,6 +3028,7 @@ fn derive_matrix_affine(
              refuse rather than mislower",
         ));
     }
+    check_literal_matrix(m, l)?;
     // f_inv(y) = linsolve(L, sub(y, mu)) — solve L x = y − mu.
     let f_inv = lambda(m, |m, y| {
         let diff = graph::call(m, BuiltinId::Sub, &[y, mu]);
@@ -2797,6 +3037,190 @@ fn derive_matrix_affine(
     // logvol(_) = logabsdet(L) — constant; the argument is ignored.
     let logvol = lambda(m, |m, _y| graph::call(m, BuiltinId::Logabsdet, &[l]));
     Ok(Some(Bijection { f_inv, logvol }))
+}
+
+// A scalar times the identity scales each free coordinate. A permutation
+// preserves the coordinate volume of a simplex or a zero-sum vector.
+pub(crate) fn identity_scale(m: &mut Module, scale: NodeId, domain: &Type) -> Option<NodeId> {
+    let n = static_vector_len(domain)?;
+    let scale = resolve_ref(m, scale).0;
+    let eye = |x| {
+        graph::expect_call(m, resolve_ref(m, x).0, BuiltinId::Eye)
+            .and_then(|c| c.args.first())
+            .is_some_and(
+                |&n0| matches!(m.node(resolve_ref(m,n0).0),Node::Lit(Scalar::Int(k)) if *k==n),
+            )
+    };
+    if eye(scale) {
+        return Some(real_lit(m, 1.0));
+    }
+    if let Some(rows) = graph::expect_call(m, scale, BuiltinId::Rowstack) {
+        let rows = graph::expect_call(m, resolve_ref(m, *rows.args.first()?).0, BuiltinId::Vector)?;
+        if rows.args.len() != n as usize {
+            return None;
+        }
+        let mut common = None;
+        for (i, &id) in rows.args.iter().enumerate() {
+            let row = graph::expect_call(m, resolve_ref(m, id).0, BuiltinId::Vector)?;
+            if row.args.len() != n as usize {
+                return None;
+            }
+            for (j, &entry) in row.args.iter().enumerate() {
+                if i == j {
+                    if common.is_some_and(|c| !m.structural_eq(c, entry)) {
+                        return None;
+                    }
+                    common = Some(entry);
+                } else if signed_literal(m, entry) != Some(0.0) {
+                    return None;
+                }
+            }
+        }
+        return common;
+    }
+    let (a, b) = if let Some(c) = graph::expect_call(m, scale, BuiltinId::Broadcast) {
+        let [op, a, b] = *c.args else { return None };
+        if !is_const_named(m, op, BuiltinId::Mul) {
+            return None;
+        }
+        (a, b)
+    } else {
+        let [a, b] = *graph::expect_call(m, scale, BuiltinId::Mul)?.args else {
+            return None;
+        };
+        (a, b)
+    };
+    let factor = if eye(a) {
+        b
+    } else if eye(b) {
+        a
+    } else {
+        return None;
+    };
+    (matches!(m.node(resolve_ref(m, factor).0), Node::Lit(_))
+        || matches!(m.type_of(factor), Some(Type::Scalar(_))))
+    .then_some(factor)
+}
+
+fn permutation_invariant(m: &Module, base: NodeId) -> bool {
+    let base = resolve_ref(m, base).0;
+    let Node::Call(call) = m.node(base) else {
+        return false;
+    };
+    match call.head {
+        CallHead::Builtin(BuiltinId::Locscale)
+            if matches!(m.type_of(call.args[2]), Some(Type::Scalar(_))) =>
+        {
+            permutation_invariant(m, call.args[0])
+        }
+        CallHead::Builtin(
+            BuiltinId::Normalize | BuiltinId::Truncate | BuiltinId::Lawof | BuiltinId::Draw,
+        ) => permutation_invariant(m, call.args[0]),
+        CallHead::Builtin(
+            BuiltinId::Weighted | BuiltinId::Logweighted | BuiltinId::Bayesupdate | BuiltinId::Tilt,
+        ) => permutation_invariant(m, call.args[1]),
+        CallHead::Builtin(BuiltinId::Dist(_) | BuiltinId::Lebesgue) => matches!(
+            m.valueset_of(base),
+            Some(ValueSet::StdSimplex(_) | ValueSet::ZeroSum(_))
+        ),
+        _ => false,
+    }
+}
+
+// A literal matrix needs a nonzero pivot in each column. Test the
+// matrix, since a zero entry alone says nothing about invertibility.
+fn check_literal_matrix(m: &Module, scale: NodeId) -> Result<(), RefuseError> {
+    let Some(c) = graph::expect_call(m, resolve_ref(m, scale).0, BuiltinId::Rowstack) else {
+        return Ok(());
+    };
+    let Some(rows) = c
+        .args
+        .first()
+        .and_then(|&v| graph::expect_call(m, resolve_ref(m, v).0, BuiltinId::Vector))
+    else {
+        return Ok(());
+    };
+    let n = rows.args.len();
+    let mut a = Vec::new();
+    for &arg in &rows.args {
+        let Some(row) = graph::expect_call(m, resolve_ref(m, arg).0, BuiltinId::Vector) else {
+            return Ok(());
+        };
+        let Some(values) = row
+            .args
+            .iter()
+            .map(|&v| signed_literal(m, v))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(());
+        };
+        if values.len() != n {
+            return Ok(());
+        }
+        a.push(values);
+    }
+    for i in 0..n {
+        let Some(p) = (i..n).max_by(|&j, &k| a[j][i].abs().total_cmp(&a[k][i].abs())) else {
+            break;
+        };
+        a.swap(p, i);
+        if a[i][i] == 0. || !a[i][i].is_finite() {
+            return Err(refuse(
+                scale,
+                m,
+                "unsupported affine inverse: singular matrix or unresolved pivot",
+            ));
+        }
+        let (top, rest) = a.split_at_mut(i + 1);
+        for row in rest {
+            let ratio = row[i] / top[i][i];
+            for j in i + 1..n {
+                row[j] -= ratio * top[i][j];
+            }
+        }
+    }
+    Ok(())
+}
+
+fn permutation(m: &Module, scale: NodeId, domain: &Type) -> bool {
+    let Some(c) = graph::expect_call(m, resolve_ref(m, scale).0, BuiltinId::Rowstack) else {
+        return false;
+    };
+    let Some(rows) = c
+        .args
+        .first()
+        .and_then(|&arg| graph::expect_call(m, resolve_ref(m, arg).0, BuiltinId::Vector))
+    else {
+        return false;
+    };
+    let n = rows.args.len();
+    if Some(n as i64) != static_vector_len(domain) {
+        return false;
+    }
+    let mut used = vec![false; n];
+    for &arg in &rows.args {
+        let Some(row) = graph::expect_call(m, resolve_ref(m, arg).0, BuiltinId::Vector) else {
+            return false;
+        };
+        if row.args.len() != n {
+            return false;
+        }
+        let mut found = false;
+        for (i, &entry) in row.args.iter().enumerate() {
+            match signed_literal(m, entry) {
+                Some(0.0) => {}
+                Some(1.0) if !found && !used[i] => {
+                    used[i] = true;
+                    found = true
+                }
+                _ => return false,
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
 }
 
 /// Derive the change-of-variables for `locscale(m, shift, scale)` — the
@@ -2848,13 +3272,37 @@ pub(crate) fn derive_locscale(
     domain: &Type,
     deficit: u64,
 ) -> Result<Bijection, RefuseError> {
+    if deficit > 0 && domain_is_matrix(domain) && matches!(m.type_of(scale), Some(Type::Scalar(_)))
+    {
+        if m.type_of(shift) != Some(domain) {
+            return Err(refuse(shift, m, "matrix shift must have the variate shape"));
+        }
+        let steps = [
+            flatppl_infer::AffineStep::Add(shift),
+            flatppl_infer::AffineStep::Mul(scale),
+        ];
+        refuse_zero_scale_step(m, &steps)?;
+        return Ok(uniform_affine_bijection(m, &steps, domain, deficit));
+    }
     if domain_is_vector(domain) {
         // §07 `mul` scales every cell by a scalar, so a scalar scale is the uniform
         // affine map of the chart rule. Otherwise the MvNormal construction: a square
         // matrix L.
+        let scale = if deficit > 0 {
+            identity_scale(m, scale, domain).unwrap_or(scale)
+        } else {
+            scale
+        };
         let scalar_scale = matches!(m.node(resolve_ref(m, scale).0), Node::Lit(_))
             || matches!(m.type_of(scale), Some(Type::Scalar(_)));
-        if !scalar_scale && deficit > 0 {
+        if !scalar_scale
+            && deficit > 0
+            && !(deficit == 1
+                && permutation(m, scale, domain)
+                && graph::expect_call(m, node, BuiltinId::Locscale)
+                    .and_then(|c| c.args.first())
+                    .is_some_and(|&base| permutation_invariant(m, base)))
+        {
             return Err(refuse_lower_dimensional(node, m));
         }
         if !scalar_scale && !type_is_matrix(m, scale) {
@@ -2902,12 +3350,19 @@ pub(crate) fn derive_locscale(
             refuse_zero_scale_step(m, &steps)?;
             return Ok(uniform_affine_bijection(m, &steps, domain, deficit));
         }
+        check_literal_matrix(m, scale)?;
         // f_inv(y) = linsolve(scale, y − shift); logvol(_) = logabsdet(scale).
         let f_inv = lambda(m, |m, y| {
             let diff = graph::call(m, BuiltinId::Sub, &[y, shift]);
             graph::call(m, BuiltinId::Linsolve, &[scale, diff])
         });
-        let logvol = lambda(m, |m, _y| graph::call(m, BuiltinId::Logabsdet, &[scale]));
+        let logvol = lambda(m, |m, _y| {
+            if deficit > 0 {
+                real_lit(m, 0.0)
+            } else {
+                graph::call(m, BuiltinId::Logabsdet, &[scale])
+            }
+        });
         return Ok(Bijection { f_inv, logvol });
     }
     if matches!(domain, Type::Scalar(_)) {
@@ -3026,6 +3481,7 @@ fn derive_elementwise(
     ph: Symbol,
     elem_domain: &Type,
     elem_support: &ValueSet,
+    free: Option<i64>,
 ) -> Result<Option<Bijection>, RefuseError> {
     // Structural read (immutable) BEFORE the recursion / mutable builds. Only the
     // pure positional `broadcast(g, operand…)` form is this arm; a keyword data-arg
@@ -3093,7 +3549,7 @@ fn derive_elementwise(
     let Some(g_bij) = g_bij else {
         return Ok(None);
     };
-    Ok(Some(wrap_elementwise(m, &g_bij)))
+    Ok(Some(wrap_elementwise(m, &g_bij, free)))
 }
 
 /// The scalar map an elementwise forward body applies to every cell: `g` for
@@ -3140,6 +3596,7 @@ fn vector_elem_domain(domain: &Type) -> Type {
 fn elem_support(support: &ValueSet) -> ValueSet {
     match support {
         ValueSet::CartPow(elem, _) => (**elem).clone(),
+        ValueSet::StdSimplex(_) => ValueSet::UnitInterval,
         _ => ValueSet::Unknown,
     }
 }
@@ -3253,7 +3710,11 @@ fn matrix_confirmed_non_square(m: &Module, l: NodeId) -> bool {
 /// `None`, so a shape that merely cannot be checked keeps the path it has today and the
 /// StableHLO bare-op domain guard stays its backstop. Only a statically-decidable
 /// disagreement refuses.
-fn shift_confirmed_shape_mismatch(m: &Module, shift: NodeId, domain: &Type) -> Option<String> {
+pub(crate) fn shift_confirmed_shape_mismatch(
+    m: &Module,
+    shift: NodeId,
+    domain: &Type,
+) -> Option<String> {
     let Type::Array {
         shape: dom_shape, ..
     } = domain

@@ -106,12 +106,12 @@ fn shapesys_tau_uses_the_unshifted_nominal() {
 /// which the flatppl-js engine reproduces to 2e-14 on this emission.
 const SPANNING_STATERROR: &str = r#"{
   "channels": [
-    { "name": "chA",
-      "samples": [{ "name": "s", "data": [10.0, 20.0],
-        "modifiers": [{ "name": "mcstat", "type": "staterror", "data": [5.0, 6.0] }] }] },
     { "name": "chB",
       "samples": [{ "name": "s", "data": [30.0, 40.0],
-        "modifiers": [{ "name": "mcstat", "type": "staterror", "data": [1.0, 2.0] }] }] }
+        "modifiers": [{ "name": "mcstat", "type": "staterror", "data": [1.0, 2.0] }] }] },
+    { "name": "chA",
+      "samples": [{ "name": "s", "data": [10.0, 20.0],
+        "modifiers": [{ "name": "mcstat", "type": "staterror", "data": [5.0, 6.0] }] }] }
   ],
   "observations": [{ "name": "chA", "data": [10.0, 20.0] },
                    { "name": "chB", "data": [30.0, 40.0] }],

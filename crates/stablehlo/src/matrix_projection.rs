@@ -119,7 +119,7 @@ impl Emitter<'_> {
         Some(result)
     }
 
-    fn projection_call<const N: usize>(
+    pub(super) fn projection_call<const N: usize>(
         &self,
         mut id: NodeId,
         builtin: &str,

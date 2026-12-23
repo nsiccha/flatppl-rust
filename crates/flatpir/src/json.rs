@@ -249,6 +249,57 @@ pub fn from_json(value: &Value) -> Result<Module> {
     crate::read(&text)
 }
 
+/// JSON nesting [`read_json`] parses. The encoding spends at most two JSON
+/// levels on one FlatPIR list and a few more on the module wrappers, so this
+/// admits every module the s-expression reader admits.
+const MAX_JSON_NESTING: usize = 2 * flatppl_core::DEFAULT_MAX_DEPTH + 8;
+
+/// Read FlatPIR JSON text. Nesting is bounded in FlatPIR levels, as for the
+/// s-expression reader, rather than by the JSON parser's own fixed limit.
+pub fn read_json(text: &str) -> Result<Module> {
+    check_nesting(text)?;
+    let mut parser = serde_json::Deserializer::from_str(text);
+    // The scan above bounds the recursion the parser would otherwise bound.
+    parser.disable_recursion_limit();
+    let value = <Value as serde::Deserialize>::deserialize(&mut parser)
+        .and_then(|value| parser.end().map(|()| value))
+        .map_err(|e| Error::new(format!("invalid `.flatpir.json`: {e}")))?;
+    from_json(&value)
+}
+
+fn check_nesting(text: &str) -> Result<()> {
+    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
+    for byte in text.bytes() {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > MAX_JSON_NESTING {
+                    return Err(Error::new(
+                        flatppl_core::TooDeep {
+                            construct: "JSON".to_string(),
+                            limit: MAX_JSON_NESTING,
+                        }
+                        .to_string(),
+                    ));
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn obj<'a>(v: &'a Value, ctx: &str) -> Result<&'a Map<String, Value>> {
     v.as_object()
         .ok_or_else(|| Error::new(format!("expected a JSON object for {ctx}")))
