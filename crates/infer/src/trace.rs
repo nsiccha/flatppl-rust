@@ -20,7 +20,8 @@ use crate::ops;
 use crate::rule::{LocalTargets, Resume, RuleStep};
 use crate::{Diagnostic, Level};
 
-type AutoInputScope = HashMap<NodeId, Box<[(Symbol, Ref)]>>;
+type AutoInputs = Box<[(Symbol, Ref)]>;
+type AutoInputScope = HashMap<NodeId, AutoInputs>;
 
 enum Work {
     Binding(BindingId),
@@ -100,7 +101,7 @@ struct BodySeed {
 struct BodyKey {
     seeds: Vec<BodySeed>,
     /// Inputs already known for each of [`BodyMemo::auto_nodes`].
-    auto_inputs: Vec<Option<Box<[(Symbol, Ref)]>>>,
+    auto_inputs: Vec<Option<AutoInputs>>,
 }
 
 struct BodySpecialization {
