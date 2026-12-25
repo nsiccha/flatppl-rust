@@ -20,7 +20,8 @@ use crate::ops;
 use crate::rule::{LocalTargets, Resume, RuleStep};
 use crate::{Diagnostic, Level};
 
-type AutoInputScope = HashMap<NodeId, Box<[(Symbol, Ref)]>>;
+type AutoInputs = Box<[(Symbol, Ref)]>;
+type AutoInputScope = HashMap<NodeId, AutoInputs>;
 
 enum Work {
     Binding(BindingId),
@@ -95,20 +96,32 @@ struct BodySeed {
     interface: Option<crate::callable::Interface>,
 }
 
-struct BodySpecialization {
+/// Everything a body scope reads from outside its own graph.
+#[derive(PartialEq)]
+struct BodyKey {
     seeds: Vec<BodySeed>,
+    /// Inputs already known for each of [`BodyMemo::auto_nodes`].
+    auto_inputs: Vec<Option<AutoInputs>>,
+}
+
+struct BodySpecialization {
+    key: BodyKey,
     annotation: (Type, Phase),
     valueset: ValueSet,
 }
 
 struct BodyMemo {
-    reachable: Option<Box<[NodeId]>>,
+    reachable: Box<[NodeId]>,
+    /// Reachable reifications without declared inputs. A nested scope inherits the
+    /// inputs an enclosing scope found for them instead of tracing its own.
+    auto_nodes: Box<[NodeId]>,
     results: Vec<BodySpecialization>,
 }
 
 impl BodyMemo {
-    fn new(module: &Module, body: NodeId) -> Self {
+    fn new(module: &Module, session: &InferSession<'_>, body: NodeId) -> Self {
         let mut reachable = HashSet::new();
+        let mut auto_nodes = Vec::new();
         let mut pending = vec![body];
         while let Some(node) = pending.pop() {
             if !reachable.insert(node) {
@@ -126,20 +139,21 @@ impl BodyMemo {
                 // A standard member has a fixed signature for this session.
                 // Its call arguments still contribute to the substitution key.
                 Node::Ref(_) if standard_member_of_ref(module, node).is_some() => continue,
+                // The session keeps one result of a file import per substitution.
+                // Only the substituted values belong to this module's graph.
                 Node::Ref(Ref {
-                    ns: RefNs::Module(_),
+                    ns: RefNs::Module(alias),
                     ..
-                })
-                | Node::Call(Call {
+                }) => pending.extend(
+                    session
+                        .substitutions_of(module, *alias)
+                        .into_iter()
+                        .map(|(_, value)| value),
+                ),
+                Node::Call(Call {
                     inputs: Some(Inputs::Auto),
                     ..
-                }) => {
-                    // File imports and inferred interfaces can read enclosing state.
-                    return Self {
-                        reachable: None,
-                        results: Vec::new(),
-                    };
-                }
+                }) => auto_nodes.push(node),
                 Node::Call(Call {
                     inputs: Some(Inputs::Spec(entries)),
                     ..
@@ -158,8 +172,10 @@ impl BodyMemo {
         }
         let mut reachable: Vec<_> = reachable.into_iter().collect();
         reachable.sort_unstable();
+        auto_nodes.sort_unstable();
         Self {
-            reachable: Some(reachable.into_boxed_slice()),
+            reachable: reachable.into_boxed_slice(),
+            auto_nodes: auto_nodes.into_boxed_slice(),
             results: Vec::new(),
         }
     }
@@ -169,7 +185,7 @@ type BodyMemos = HashMap<NodeId, BodyMemo>;
 
 struct BodyFrame {
     body: NodeId,
-    memo_key: Option<Vec<BodySeed>>,
+    memo_key: Option<BodyKey>,
     seeds: Vec<(NodeId, Resolved)>,
     targets: Option<Box<LocalTargets>>,
     scope: Scope,
@@ -836,7 +852,7 @@ impl<'m, 's> Inferencer<'m, 's> {
                         // A polymorphic body can see arbitrarily many signatures.
                         if memo.results.len() < 8 {
                             memo.results.push(BodySpecialization {
-                                seeds: key,
+                                key,
                                 annotation: (ty.clone(), phase),
                                 valueset: vset.clone(),
                             });
@@ -1448,30 +1464,36 @@ impl<'m, 's> Inferencer<'m, 's> {
         }
         let mut memo_key = None;
         if !recursive {
-            let memo = self
-                .body_memos
+            self.body_memos
                 .entry(body)
-                .or_insert_with(|| BodyMemo::new(self.module, body));
-            if let Some(reachable) = &memo.reachable {
-                // A new body scope reads only effective substitutions on its ancestor graph.
-                let mut key: Vec<_> = self
-                    .seeds
+                .or_insert_with(|| BodyMemo::new(self.module, self.session, body));
+            let memo = &self.body_memos[&body];
+            // A new body scope reads only effective substitutions on its ancestor graph.
+            let mut seeds: Vec<_> = self
+                .seeds
+                .iter()
+                .filter(|(node, _)| memo.reachable.binary_search(node).is_ok())
+                .map(|(&node, annotation)| BodySeed {
+                    node,
+                    annotation: annotation.clone(),
+                    interface: self.module_callable_interfaces.get(&node).cloned(),
+                })
+                .collect();
+            seeds.sort_unstable_by_key(|seed| seed.node);
+            let key = BodyKey {
+                seeds,
+                auto_inputs: memo
+                    .auto_nodes
                     .iter()
-                    .filter(|(node, _)| reachable.binary_search(node).is_ok())
-                    .map(|(&node, annotation)| BodySeed {
-                        node,
-                        annotation: annotation.clone(),
-                        interface: self.module_callable_interfaces.get(&node).cloned(),
-                    })
-                    .collect();
-                key.sort_unstable_by_key(|seed| seed.node);
-                if let Some(result) = memo.results.iter().find(|result| result.seeds == key) {
-                    let set = result.valueset.clone();
-                    self.inferred.insert(body, result.annotation.clone());
-                    self.set_vset(body, set);
-                } else {
-                    memo_key = Some(key);
-                }
+                    .map(|&node| self.auto_inputs_of(node).map(Box::from))
+                    .collect(),
+            };
+            if let Some(result) = memo.results.iter().find(|result| result.key == key) {
+                let set = result.valueset.clone();
+                self.inferred.insert(body, result.annotation.clone());
+                self.set_vset(body, set);
+            } else {
+                memo_key = Some(key);
             }
         }
         work.push(Work::ResumeBody(Box::new(BodyFrame {
@@ -1875,26 +1897,46 @@ pub(crate) fn join_phase(a: Phase, b: Phase) -> Phase {
 }
 
 #[test]
-fn nested_calls_can_reuse_standard_members_but_not_file_imports() {
-    let module = flatppl_syntax::parse(
-        r#"sf = standard_module("special-functions", "0.1")
-lib = load_module("functions.flatppl")
-f(x) = sf.digamma(x)
-g(x) = lib.digamma(x)
-known(x) = f(x) + f(x)
-loaded(x) = g(x) + g(x)
-"#,
-    )
-    .unwrap();
-    let reusable = |name| {
-        let (_, binding) = module
-            .bindings()
-            .find(|(_, b)| module.resolve(b.name) == name)
-            .unwrap();
-        BodyMemo::new(&module, binding.rhs).reachable.is_some()
-    };
-    assert!(reusable("known"));
-    assert!(!reusable("loaded"));
+fn chained_calls_reuse_every_body() {
+    // Without reuse each level infers the next one twice, so the work doubles per function.
+    let lib = flatppl_syntax::parse("g(x) = exp(x)").unwrap();
+    let mut bundle = crate::ModuleBundle::new();
+    bundle.insert("lib.flatppl", std::sync::Arc::new(lib));
+    for last in ["sf.erfc(x)", "lib.g(x)", "undeclared(a = x)"] {
+        let mut module = flatppl_syntax::parse(&format!(
+            r#"sf = standard_module("special-functions", "0.1")
+lib = load_module("lib.flatppl")
+a = elementof(reals)
+undeclared = functionof(exp(a))
+f3(x) = {last}
+f2(x) = f3(x + 1.0)
+f1(x) = f2(x + 1.0)
+y = f1(a)
+"#
+        ))
+        .unwrap();
+        let session = InferSession::new(&bundle);
+        let mut inf = Inferencer::new(&mut module, Level::Shape, &session);
+        inf.initialize_module();
+        let mut work = Vec::new();
+        inf.schedule_bindings(&mut work);
+        inf.drain_work(&mut work);
+        assert!(inf.diags.is_empty(), "{last}: {:?}", inf.diags);
+        for name in ["f1", "f2", "f3"] {
+            let (_, binding) = inf
+                .module
+                .bindings()
+                .find(|(_, b)| inf.module.resolve(b.name) == name)
+                .unwrap();
+            let Node::Call(call) = inf.module.node(binding.rhs) else {
+                unreachable!()
+            };
+            assert!(
+                !inf.body_memos[&call.args[0]].results.is_empty(),
+                "{name} is inferred again at every call when f3 calls {last}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1935,7 +1977,7 @@ c = pd(ordered_distance, x)
     let interfaces: Vec<_> = memo
         .results
         .iter()
-        .flat_map(|result| &result.seeds)
+        .flat_map(|result| &result.key.seeds)
         .filter_map(|seed| seed.interface.as_ref())
         .collect();
     assert_eq!(interfaces.len(), 2, "{interfaces:?}");

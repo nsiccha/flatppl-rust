@@ -1000,6 +1000,7 @@ mod cross_module_value_tests {
 #[cfg(test)]
 mod substitution_tests {
     use super::*;
+    use flatppl_core::ScalarType;
 
     #[test]
     fn substitution_flows_into_dependency() {
@@ -1062,6 +1063,51 @@ mod substitution_tests {
         assert_eq!(
             model.type_of(v2),
             Some(&flatppl_core::Type::Scalar(flatppl_core::ScalarType::Real))
+        );
+    }
+
+    fn result_types(source: &str, bundle: &ModuleBundle, names: [&str; 2]) -> [Type; 2] {
+        let mut model = flatppl_syntax::parse(source).expect("model");
+        let diagnostics = infer_module(&mut model, bundle, Level::Shape);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        names.map(|name| {
+            let (_, binding) = model
+                .bindings()
+                .find(|(_, b)| model.resolve(b.name) == name)
+                .expect("binding");
+            model.type_of(binding.rhs).expect("type").clone()
+        })
+    }
+
+    /// A reused function body must still follow the arguments of each call.
+    #[test]
+    fn repeated_calls_follow_the_arguments_of_an_imported_function() {
+        let dep = flatppl_syntax::parse("h(x) = x + x").expect("dep");
+        let mut bundle = ModuleBundle::new();
+        bundle.insert("d.flatppl", std::sync::Arc::new(dep));
+        let source = "i = elementof(integers)\nr = elementof(reals)\n\
+                      d = load_module(\"d.flatppl\")\nf(x) = d.h(x)\ng(x) = f(x)\n\
+                      first = g(i)\nsecond = g(r)";
+        assert_eq!(
+            result_types(source, &bundle, ["first", "second"]),
+            [
+                Type::Scalar(ScalarType::Integer),
+                Type::Scalar(ScalarType::Real)
+            ]
+        );
+    }
+
+    /// The same for a `functionof` without declared inputs.
+    #[test]
+    fn repeated_calls_follow_the_arguments_of_undeclared_inputs() {
+        let source = "i = elementof(integers)\nr = elementof(reals)\na = elementof(reals)\n\
+                      f = functionof(a + a)\ng(x) = f(a = x)\nfirst = g(i)\nsecond = g(r)";
+        assert_eq!(
+            result_types(source, &ModuleBundle::new(), ["first", "second"]),
+            [
+                Type::Scalar(ScalarType::Integer),
+                Type::Scalar(ScalarType::Real)
+            ]
         );
     }
 }
