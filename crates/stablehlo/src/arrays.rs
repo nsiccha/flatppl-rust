@@ -79,6 +79,24 @@ pub(crate) fn fixed_extent(e: &mut Emitter, node: NodeId, head: &str) -> Result<
     Ok(extent)
 }
 
+/// A vector's size can be written as either `n` or `[n]`.
+pub(crate) fn fixed_vector_extent(
+    e: &mut Emitter,
+    node: NodeId,
+    head: &str,
+) -> Result<u64, EmitError> {
+    if !matches!(e.type_of(node), Some(Type::Array { .. })) {
+        return fixed_extent(e, node, head);
+    }
+    match fixed_sizes(e, node, head)?.as_slice() {
+        [n] => Ok(*n),
+        _ => Err(EmitError::at(
+            node,
+            format!("`{head}` requires a vector size"),
+        )),
+    }
+}
+
 fn fixed_sizes(e: &mut Emitter, node: NodeId, head: &str) -> Result<Vec<u64>, EmitError> {
     if matches!(e.type_of(node), Some(Type::Scalar(_))) {
         return Ok(vec![fixed_extent(e, node, head)?]);
