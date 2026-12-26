@@ -134,6 +134,62 @@ fn min_max_resolve_at_shape_position() {
     }
 }
 
+/// A fixed predicate can select a size, including a size observed from a
+/// runtime vector. Check ties and both outcomes of the signed division correction.
+#[test]
+fn fixed_conditions_select_sizes() {
+    for (condition, dim) in [
+        ("lengthof(v) < 5", 7),
+        ("5 <= 5", 2),
+        ("-1 > 0", 7),
+        ("-1 >= -1", 2),
+        ("(3 == 3) == true", 2),
+        ("(3 != 3) || lnot(true)", 7),
+        ("lxor(false, true)", 2),
+        ("ifelse(false, false, true)", 2),
+        ("((-7 < 0) != (2 < 0)) && (mod(-7, 2) != 0)", 2),
+        ("((-6 < 0) != (2 < 0)) && (mod(-6, 2) != 0)", 7),
+    ] {
+        let src = format!(
+            "v = elementof(cartpow(reals, 5))\n\
+             x = zeros(ifelse({condition}, 2, 7))"
+        );
+        let out = ir_at(&src, Level::Shape);
+        assert!(
+            out.contains(&format!(
+                "(%bind x (%meta ((%array 1 ({dim}) (%scalar real))"
+            )),
+            "{condition} should select {dim}, got:\n{out}"
+        );
+    }
+}
+
+/// A condition or branch that depends on a runtime value keeps the size
+/// dynamic (§17.1). An unsupported fixed operation still reports its own gap.
+#[test]
+fn conditional_sizes_preserve_the_fixed_value_boundary() {
+    for size in [
+        "ifelse(n < 2, 3, 5)",
+        "ifelse(true, 3, n)",
+        "ifelse(n < 2, pow(6, 2), 5)",
+    ] {
+        let src = format!("n = elementof(posintegers)\nx = zeros({size})");
+        let out = ir_at(&src, Level::Shape);
+        assert!(
+            out.contains("(%array 1 (%dynamic) (%scalar real))"),
+            "{size}: {out}"
+        );
+        let ds = diags_at(&src, Level::Shape);
+        assert!(ds.is_empty(), "{size}: {ds:?}");
+    }
+    let ds = diags_at("x = zeros(ifelse(pow(6, 2) > 5, 3, 7))", Level::Shape);
+    assert!(
+        ds.iter()
+            .any(|d| d.message.contains("pow") && d.message.contains("shape")),
+        "{ds:?}"
+    );
+}
+
 /// An extremum of a size that varies between evaluations stays `%dynamic` with
 /// no diagnostic, whichever operand is fixed.
 #[test]

@@ -39,41 +39,38 @@ use crate::{Diagnostic, Level};
 // ---------------------------------------------------------------------------
 // Pure value-op core — no `Inferencer`, no graph. The liftable seed: the
 // interpreter reuses these verbatim (widening `FixedValue` to its richer
-// batched value; adding real/bool/complex arithmetic as it needs them).
+// batched value; adding real/complex arithmetic as it needs them).
 // ---------------------------------------------------------------------------
 
-/// A statically resolved fixed-phase value. Deliberately minimal — the shape
-/// domain needs integers and integer vectors (shapes are 1-D int vectors). The
-/// interpreter's richer value (reals, bools, batched tensors — engine-concepts
-/// §2.1) is a superset added when the core is lifted; there is no reason to
-/// carry it here, where a shape can only ever be an integer.
+/// A statically resolved fixed-phase value. Shapes are integers or vectors of
+/// integers. Booleans can select sizes but are never dimensions themselves.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum FixedValue {
     Int(i64),
+    Bool(bool),
     /// A real element of fixed filter data. A real shape position stays
     /// `%dynamic`.
     Real(f64),
     Vec(Vec<FixedValue>),
 }
 
-/// Integer arithmetic (`add`/`sub`/`mul`/`div`/`mod`) and the two-argument
-/// extrema (`min`/`max`). `None` on overflow, a zero divisor or a non-integer
-/// operand — the driver maps that to `Dynamic` (an implemented op that cannot
-/// represent its result is dynamic, *not* an op-gap).
-fn eval_arith(op: &str, a: &FixedValue, b: &FixedValue) -> Option<FixedValue> {
-    let (FixedValue::Int(x), FixedValue::Int(y)) = (a, b) else {
-        return None;
-    };
-    Some(FixedValue::Int(match op {
-        "add" => x.checked_add(*y)?,
-        "sub" => x.checked_sub(*y)?,
-        "mul" => x.checked_mul(*y)?,
-        "div" => floor_div(*x, *y)?,
-        "mod" => floor_mod(*x, *y)?,
-        "min" => *x.min(y),
-        "max" => *x.max(y),
-        _ => return None,
-    }))
+/// Scalar operations used in sizes and their predicates. Overflow, a zero
+/// divisor or unsupported operands give `Dynamic`, not an op-gap.
+fn eval_binary(op: &str, a: &FixedValue, b: &FixedValue) -> Option<FixedValue> {
+    use FixedValue::{Bool, Int};
+    match (op, a, b) {
+        ("add", Int(x), Int(y)) => x.checked_add(*y).map(Int),
+        ("sub", Int(x), Int(y)) => x.checked_sub(*y).map(Int),
+        ("mul", Int(x), Int(y)) => x.checked_mul(*y).map(Int),
+        ("div", Int(x), Int(y)) => floor_div(*x, *y).map(Int),
+        ("mod", Int(x), Int(y)) => floor_mod(*x, *y).map(Int),
+        ("min", Int(x), Int(y)) => Some(Int(*x.min(y))),
+        ("max", Int(x), Int(y)) => Some(Int(*x.max(y))),
+        ("land", Bool(x), Bool(y)) => Some(Bool(x & y)),
+        ("lor", Bool(x), Bool(y)) => Some(Bool(x | y)),
+        ("lxor", Bool(x), Bool(y)) => Some(Bool(x ^ y)),
+        _ => fixed_comparison(op, a, b).map(Bool),
+    }
 }
 
 /// Spec §07 integer floor division `⌊a/b⌋` — distinct from Rust's truncating `/`
@@ -135,8 +132,7 @@ fn const_eval(inf: &mut Inferencer<'_, '_>, node: NodeId, depth: u32) -> ConstEv
     }
     match inf.module.node(node).clone() {
         Node::Lit(Scalar::Int(n)) => ConstEval::Val(FixedValue::Int(n)),
-        // Reals/bools/strings are not shape values → `Dynamic` (conservative;
-        // the richer interpreter value represents them, this one need not).
+        Node::Lit(Scalar::Bool(b)) => ConstEval::Val(FixedValue::Bool(b)),
         Node::Ref(r) if r.ns == RefNs::SelfMod => {
             let Some(binding) = inf.module.binding_by_name(r.name) else {
                 return ConstEval::Dynamic;
@@ -173,8 +169,10 @@ fn eval_call(inf: &mut Inferencer<'_, '_>, node: NodeId, c: &Call, depth: u32) -
         "sizeof" => sizeof_observer(inf, c),
 
         // Pure value ops (the liftable core).
-        op @ ("add" | "sub" | "mul" | "div" | "mod" | "min" | "max") => binary(inf, c, depth, op),
-        "neg" => unary_neg(inf, c, depth),
+        op @ ("add" | "sub" | "mul" | "div" | "mod" | "min" | "max" | "lt" | "le" | "gt" | "ge"
+        | "equal" | "unequal" | "land" | "lor" | "lxor") => binary(inf, c, depth, op),
+        op @ ("neg" | "lnot") => unary(inf, c, depth, op),
+        "ifelse" => select(inf, c, depth),
         op @ ("prod" | "sum") => reduce(inf, c, depth, op),
         "get" => index(inf, c, depth, 1),
         "get0" => index(inf, c, depth, 0),
@@ -252,10 +250,8 @@ fn binary(inf: &mut Inferencer<'_, '_>, c: &Call, depth: u32, op: &str) -> Const
         return ConstEval::Dynamic;
     };
     match (const_eval(inf, a, depth + 1), const_eval(inf, b, depth + 1)) {
-        // Overflow / non-integer → `Dynamic` (implemented-but-unrepresentable),
-        // never a gap.
         (ConstEval::Val(x), ConstEval::Val(y)) => {
-            eval_arith(op, &x, &y).map_or(ConstEval::Dynamic, ConstEval::Val)
+            eval_binary(op, &x, &y).map_or(ConstEval::Dynamic, ConstEval::Val)
         }
         // `Dynamic` dominates `Gap`.
         (ConstEval::Dynamic, _) | (_, ConstEval::Dynamic) => ConstEval::Dynamic,
@@ -263,16 +259,32 @@ fn binary(inf: &mut Inferencer<'_, '_>, c: &Call, depth: u32, op: &str) -> Const
     }
 }
 
-fn unary_neg(inf: &mut Inferencer<'_, '_>, c: &Call, depth: u32) -> ConstEval {
+fn unary(inf: &mut Inferencer<'_, '_>, c: &Call, depth: u32, op: &str) -> ConstEval {
     let Some(&a) = c.args.first() else {
         return ConstEval::Dynamic;
     };
     match const_eval(inf, a, depth + 1) {
-        ConstEval::Val(FixedValue::Int(n)) => n
+        ConstEval::Val(FixedValue::Int(n)) if op == "neg" => n
             .checked_neg()
             .map_or(ConstEval::Dynamic, |v| ConstEval::Val(FixedValue::Int(v))),
+        ConstEval::Val(FixedValue::Bool(b)) if op == "lnot" => ConstEval::Val(FixedValue::Bool(!b)),
         ConstEval::Val(_) => ConstEval::Dynamic,
         other => other,
+    }
+}
+
+/// `ifelse` is eager (§07). Both arms must resolve, even for a literal
+/// condition, and a dynamic input still dominates a gap in another argument.
+fn select(inf: &mut Inferencer<'_, '_>, c: &Call, depth: u32) -> ConstEval {
+    let args = match eval_all(inf, &c.args, depth) {
+        Ok(args) => args,
+        Err(e) => return e,
+    };
+    match <[_; 3]>::try_from(args) {
+        Ok([FixedValue::Bool(condition), yes, no]) => {
+            ConstEval::Val(if condition { yes } else { no })
+        }
+        _ => ConstEval::Dynamic,
     }
 }
 
@@ -334,7 +346,7 @@ fn cat_value(inf: &mut Inferencer<'_, '_>, c: &Call, depth: u32) -> ConstEval {
             .into_iter()
             .flat_map(|p| match p {
                 FixedValue::Vec(v) => v,
-                FixedValue::Int(_) | FixedValue::Real(_) => Vec::new(), // unreachable (guarded above)
+                _ => Vec::new(), // unreachable (guarded above)
             })
             .collect();
         ConstEval::Val(FixedValue::Vec(concatenated))
@@ -745,14 +757,14 @@ impl Filter<'_, '_, '_> {
                         match self.number(arg, param, depth + 1)? {
                             FixedValue::Int(x) => exact_filter_int(x.checked_neg()?),
                             FixedValue::Real(x) => Some(FixedValue::Real(-x)),
-                            FixedValue::Vec(_) => None,
+                            FixedValue::Bool(_) | FixedValue::Vec(_) => None,
                         }
                     }
                     op @ ("add" | "sub" | "mul" | "div" | "mod" | "min" | "max") => {
                         let [a, b] = *c.args else { return None };
                         let a = self.number(a, param, depth + 1)?;
                         let b = self.number(b, param, depth + 1)?;
-                        let FixedValue::Int(value) = eval_arith(op, &a, &b)? else {
+                        let FixedValue::Int(value) = eval_binary(op, &a, &b)? else {
                             return None;
                         };
                         exact_filter_int(value)
@@ -800,6 +812,7 @@ impl Filter<'_, '_, '_> {
             return match self.number(node, None, depth + 1)? {
                 FixedValue::Int(value) => Some(Scalar::Int(value)),
                 FixedValue::Real(value) => Some(Scalar::Real(value)),
+                FixedValue::Bool(value) => Some(Scalar::Bool(value)),
                 FixedValue::Vec(_) => None,
             };
         }
@@ -1047,6 +1060,9 @@ fn fixed_comparison(op: &str, lhs: &FixedValue, rhs: &FixedValue) -> Option<bool
     };
     match (lhs, rhs) {
         (FixedValue::Int(a), FixedValue::Int(b)) => Some(test(a.cmp(b))),
+        (FixedValue::Bool(a), FixedValue::Bool(b)) if matches!(op, "equal" | "unequal") => {
+            Some(test(a.cmp(b)))
+        }
         _ if matches!(op, "equal" | "unequal") => None,
         _ => shared_real_comparison(as_real(lhs)?, as_real(rhs)?, test),
     }
@@ -1060,7 +1076,7 @@ fn as_real(value: &FixedValue) -> Option<f64> {
     match value {
         FixedValue::Int(x) => Some(*x as f64),
         FixedValue::Real(x) => Some(*x),
-        FixedValue::Vec(_) => None,
+        FixedValue::Bool(_) | FixedValue::Vec(_) => None,
     }
 }
 
@@ -1195,7 +1211,7 @@ pub(crate) fn count_dims_with_zero(
                 return (Box::new([size_dim(inf, node, n)]), n == 0);
             }
             ConstEval::Gap(op) => emit_gap(inf, node, &op),
-            ConstEval::Val(FixedValue::Real(_)) | ConstEval::Dynamic => {}
+            ConstEval::Val(_) | ConstEval::Dynamic => {}
         }
     }
     // A size vector fixes the result rank even when its entries arrive as data.
@@ -1220,7 +1236,7 @@ pub(crate) fn count_dims_with_zero(
 fn fixed_to_dim(inf: &mut Inferencer<'_, '_>, node: NodeId, v: &FixedValue) -> Dim {
     match v {
         FixedValue::Int(n) => size_dim(inf, node, *n),
-        FixedValue::Real(_) | FixedValue::Vec(_) => Dim::Dynamic,
+        _ => Dim::Dynamic,
     }
 }
 
