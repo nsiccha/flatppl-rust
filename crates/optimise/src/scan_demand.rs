@@ -105,6 +105,7 @@ fn read(module: &Module, reader: NodeId, abi: &HashSet<NodeId>) -> Option<(NodeI
                 let length = match module.type_of(scan_id)? {
                     Type::Array { shape, .. } => shape.first()?,
                     Type::TVector { len, .. } => len,
+                    Type::Table { nrows, .. } => nrows,
                     _ => return None,
                 };
                 let Dim::Static(length @ 1..) = *length else {
@@ -112,7 +113,7 @@ fn read(module: &Module, reader: NodeId, abi: &HashSet<NodeId>) -> Option<(NodeI
                 };
                 if *index != i64::from(length) - i64::from(head == "get0")
                     || i32::try_from(*index).is_err()
-                    || !tensor_value(module.type_of(reader)?)
+                    || !terminal_value(module.type_of(reader)?)
                 {
                     return None;
                 }
@@ -153,6 +154,13 @@ fn read(module: &Module, reader: NodeId, abi: &HashSet<NodeId>) -> Option<(NodeI
         _ => return None,
     };
     Some((scan_id, kind))
+}
+
+fn terminal_value(ty: &Type) -> bool {
+    match ty {
+        Type::Record(fields) => fields.iter().all(|(_, field)| terminal_value(field)),
+        ty => tensor_value(ty),
+    }
 }
 
 fn tensor_value(mut ty: &Type) -> bool {

@@ -106,10 +106,33 @@ fn generated_captures_refuse_crossed_graph_cuts_without_freezing_authored_inputs
         );
     }
     let module=context.parse("x=elementof(reals)\ny=external(reals)\nr=external(cartpow(reals,2))\nf=functionof(x+y,t=x)\ninputs=(x,y,r)\noutputs=logdensityof(Normal(5.,3.),y)+sum(f.(r))",None,None).unwrap();
-    let single = context
-        .prepare_normal_coordinate_queries(&module, &[], "y", true, Dtype::F64)
-        .unwrap();
-    single.score.compile(&EmitOptions::default()).unwrap();
+    for dtype in [Dtype::F32, Dtype::F64] {
+        let single = context
+            .prepare_normal_coordinate_queries(&module, &[], "y", true, dtype)
+            .unwrap();
+        single
+            .score
+            .compile(&EmitOptions {
+                dtype,
+                ..Default::default()
+            })
+            .unwrap();
+        if matches!(dtype, Dtype::F64) {
+            // The binary64 bounds on the scale do not fit binary32.
+            let err = single
+                .score
+                .compile(&EmitOptions {
+                    dtype: Dtype::F32,
+                    ..Default::default()
+                })
+                .err()
+                .unwrap();
+            assert!(
+                err.message.contains("real literal overflows f32"),
+                "{err:?}"
+            );
+        }
+    }
     let plan = context
         .prepare_normal_coordinates_queries(&module, &[], &[path("y", &[])], true, Dtype::F64)
         .unwrap();

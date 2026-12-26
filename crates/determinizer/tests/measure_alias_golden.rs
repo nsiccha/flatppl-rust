@@ -395,24 +395,22 @@ lp = logdensityof(lawof(b), 0.5)",
     assert_eq!(aliased, direct);
 }
 
-/// A closed kernel is a measure (§04), so scoring it through an alias lowers,
-/// and `lawof` of it refuses as a measure, not as a conjugate-table miss.
 #[test]
 fn kernel_alias() {
     assert_alias_matches_direct(
         "\
-a = draw(Normal(mu = 0.3, sigma = 2.0))
+mu = elementof(reals)\na ~ Normal(mu, 2.0)
 K = kernelof(a)
-lp = logdensityof(K, 0.5)",
+lp = logdensityof(K(mu = 0.3), 0.5)",
         "\
-a = draw(Normal(mu = 0.3, sigma = 2.0))
+mu = elementof(reals)\na ~ Normal(mu, 2.0)
 K = kernelof(a)
 K2 = K
-lp = logdensityof(K2, 0.5)",
+lp = logdensityof(K2(mu = 0.3), 0.5)",
     );
     for query in ["lawof(K)", "lawof(K2)"] {
         let mut m = flatppl_syntax::parse(&format!(
-            "a = draw(Normal(mu = 0.3, sigma = 2.0))\nK = kernelof(a)\nK2 = K\n\
+            "mu = elementof(reals)\na ~ Normal(mu, 2.0)\nK = kernelof(a)\nK2 = K\n\
              lp = logdensityof({query}, 0.5)"
         ))
         .unwrap();

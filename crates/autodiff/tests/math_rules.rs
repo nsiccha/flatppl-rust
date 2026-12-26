@@ -202,7 +202,7 @@ outputs = aggregate(sum, [], lanes[.i, .j] * w[.i, .j])
 }
 
 #[test]
-fn bernoulli_logit_pullbacks_skip_rounded_probabilities() {
+fn logit_pullbacks_skip_rounded_probabilities() {
     for source in [
         "
 eta = elementof(reals)
@@ -217,6 +217,16 @@ p = invlogit.(eta)
 observed = elementof(cartpow(integers, 2))
 inputs = (eta, observed)
 outputs = sum(builtin_logdensityof.(Bernoulli, record.(p = p), observed))
+",
+        "
+eta = elementof(reals)
+inputs = eta
+outputs = logdensityof(Binomial(10, invlogit(eta)), 3)
+",
+        "
+eta = elementof(cartpow(reals, 2))
+inputs = eta
+outputs = logdensityof(Binomial.([4, 7], invlogit.(eta)), [2, 7])
 ",
     ] {
         let model = lower(source);

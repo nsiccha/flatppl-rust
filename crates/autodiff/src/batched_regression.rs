@@ -357,7 +357,7 @@ fn mapped<'a>(
         .into_iter()
         .map(|(slot, seed)| {
             cell.rule(rules, mode, slot)?
-                .instantiate(emitter, &cell, seed)
+                .instantiate(emitter, &cell, slot, seed)
         })
         .collect();
     emitter.inline = inline;

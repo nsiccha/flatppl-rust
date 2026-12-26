@@ -34,6 +34,24 @@ posterior = bayesupdate(L, prior)
 "#;
 
 #[test]
+fn long_decimal_endpoints_keep_the_interval() {
+    let mut m = infer(
+        "x = elementof(interval(0.0, 3.14159265358979323846))
+         sigma ~ Uniform(interval(0.1, 3.14159265358979323846))
+         theta ~ Uniform(interval(0.0, 6.283185307179586476925))
+         prior = lawof(record(theta = theta))",
+    );
+    let pi = std::f64::consts::PI;
+    let tau = std::f64::consts::TAU;
+    assert_eq!(support(&mut m, "x"), format!("interval(0, {pi})"));
+    assert_eq!(support(&mut m, "sigma"), format!("interval(0.1, {pi})"));
+    assert_eq!(
+        support(&mut m, "prior"),
+        format!("cartprod(theta = interval(0, {tau}))")
+    );
+}
+
+#[test]
 fn draws_carry_their_distribution_supports() {
     let mut module = infer(MODEL);
     assert_eq!(support(&mut module, "theta"), "reals");

@@ -52,6 +52,17 @@ impl NumericCall {
 
 static TABLE: &[(RuleKey<'static>, &str)] = include!(concat!(env!("OUT_DIR"), "/pullbacks.rs"));
 
+// Preserve the full key in rule reports. Cache a single projection template
+// when both arity and slot are variables in the egglog catalogue.
+fn template_key(key: RuleKey<'_>) -> RuleKey<'_> {
+    let generic = (key.0, key.1, 0, 0);
+    if TABLE.binary_search_by(|(k, _)| k.cmp(&generic)).is_ok() {
+        generic
+    } else {
+        key
+    }
+}
+
 fn precompiled(key: RuleKey<'_>) -> Option<Template> {
     let index = TABLE
         .binary_search_by(|(candidate, _)| candidate.cmp(&key))
@@ -84,7 +95,10 @@ impl<'a> Rules<'a> {
         TEMPLATES.with_borrow_mut(|cache| {
             let mut rules = HashMap::new();
             let mut missing = BTreeSet::new();
-            for key @ (catalog, op, arity, slot) in keys {
+            for key @ (catalog, op, arity, slot) in keys.into_iter().map(template_key) {
+                if rules.contains_key(&key) {
+                    continue;
+                }
                 let owned = (catalog, op.to_owned(), arity, slot);
                 if let Some(template) = cache.get(&owned) {
                     rules.insert(key, Rc::clone(template));
@@ -114,7 +128,7 @@ impl<'a> Rules<'a> {
     }
 
     pub(super) fn get(&self, key: RuleKey<'a>) -> Option<&Template> {
-        let template = self.0.get(&key)?;
+        let template = self.0.get(&template_key(key))?;
         (!template.is_missing()).then_some(template.as_ref())
     }
 }
@@ -128,12 +142,13 @@ impl Template {
         &self,
         emitter: &mut Emitter,
         step: &Step<'_>,
+        slot: usize,
         bar: NodeId,
     ) -> Result<NodeId, Error> {
-        if let Some(guarded) = self.instantiate_in_support(emitter, step, bar)? {
+        if let Some(guarded) = self.instantiate_in_support(emitter, step, slot, bar)? {
             return Ok(guarded);
         }
-        self.instantiate_plain(emitter, step, bar)
+        self.instantiate_plain(emitter, step, slot, bar)
     }
 
     /// A log density is constant (-inf) outside the support of its variate, so its
@@ -143,6 +158,7 @@ impl Template {
         &self,
         emitter: &mut Emitter,
         step: &Step<'_>,
+        slot: usize,
         bar: NodeId,
     ) -> Result<Option<NodeId>, Error> {
         let Some(support) = step
@@ -173,12 +189,22 @@ impl Template {
         let (inside, stand_in) = match support {
             flatppl_infer::ParamSet::PosReals => (call(m, BuiltinId::Gt, &[x, zero]), real(m, 1.0)),
             flatppl_infer::ParamSet::NonNegReals => {
-                (call(m, BuiltinId::Ge, &[x, zero]), real(m, 1.0))
+                let low = if step.op == "Gamma log density" {
+                    BuiltinId::Gt
+                } else {
+                    BuiltinId::Ge
+                };
+                (call(m, low, &[x, zero]), real(m, 1.0))
             }
             flatppl_infer::ParamSet::UnitInterval => {
                 let one = real(m, 1.0);
-                let low = call(m, BuiltinId::Ge, &[x, zero]);
-                let high = call(m, BuiltinId::Le, &[x, one]);
+                let (lo, hi) = if step.op == "Beta log density" {
+                    (BuiltinId::Gt, BuiltinId::Lt)
+                } else {
+                    (BuiltinId::Ge, BuiltinId::Le)
+                };
+                let low = call(m, lo, &[x, zero]);
+                let high = call(m, hi, &[x, one]);
                 (call(m, BuiltinId::Land, &[low, high]), real(m, 0.5))
             }
             _ => return Ok(None),
@@ -196,7 +222,7 @@ impl Template {
             broadcast: step.broadcast,
         };
         // Every slot's contribution has the variate's cells here (same shape as the result).
-        let contribution = self.instantiate_plain(emitter, &guarded, bar)?;
+        let contribution = self.instantiate_plain(emitter, &guarded, slot, bar)?;
         let m = &mut emitter.module;
         let zero = real(m, 0.0);
         Ok(Some(call(
@@ -210,10 +236,12 @@ impl Template {
         &self,
         emitter: &mut Emitter,
         step: &Step<'_>,
+        slot: usize,
         bar: NodeId,
     ) -> Result<NodeId, Error> {
         let mut values = Values {
             step,
+            slot,
             bar,
             pointwise: step.pointwise(&emitter.module),
             terms: HashMap::new(),
@@ -359,8 +387,12 @@ impl Template {
                 let index = tensor::int(&mut emitter.module, self.int(*index)?);
                 graph::call(&mut emitter.module, BuiltinId::Get, &[bar, index])
             }
-            ("RecordPick", [slot]) => {
-                let slot = usize::try_from(self.int(*slot)?).ok()?;
+            ("VectorPick", []) => {
+                let index = tensor::int(&mut emitter.module, values.slot as i64 + 1);
+                graph::call(&mut emitter.module, BuiltinId::Get, &[values.bar, index])
+            }
+            ("RecordPick", []) => {
+                let slot = values.slot;
                 record::pick(
                     emitter,
                     values.step.node,
@@ -369,14 +401,14 @@ impl Template {
                     values.step.operator?,
                 )?
             }
-            ("CatSlice", [slot]) => {
-                let slot = usize::try_from(self.int(*slot)?).ok()?;
+            ("CatSlice", []) => {
+                let slot = values.slot;
                 tensor::cat_slice(emitter, values.bar, &values.step.args, slot)?
             }
-            ("StackPick", [index, columns]) => tensor::stack_pick(
+            ("StackPick", [columns]) => tensor::stack_pick(
                 &mut emitter.module,
                 values.bar,
-                self.int(*index)?,
+                values.slot as i64 + 1,
                 self.int(*columns)? != 0,
             ),
             ("Unstack", [columns]) => {
@@ -397,9 +429,9 @@ impl Template {
                 let (rows, _) = tensor::nested_vector(&emitter.module, values.step.node)?;
                 crate::callbacks::pack_rows(&mut emitter.module, values.bar, rows)
             }
-            ("PackColumn", [slot]) => {
+            ("PackColumn", []) => {
                 let matrix = tensor::restack(emitter, values.bar, false);
-                tensor::stack_pick(&mut emitter.module, matrix, self.int(*slot)? + 1, true)
+                tensor::stack_pick(&mut emitter.module, matrix, values.slot as i64 + 1, true)
             }
             ("ArrayPullback", [bar]) => {
                 let bar = self.emit(*bar, emitter, values)?;
@@ -432,8 +464,8 @@ impl Template {
             ("ArrayShapePushforward", []) => {
                 crate::array_transforms::pushforward(emitter, values.step, values.bar)?
             }
-            ("ArrayShapePullback", [slot]) => {
-                let slot = usize::try_from(self.int(*slot)?).ok()?;
+            ("ArrayShapePullback", []) => {
+                let slot = values.slot;
                 crate::array_transforms::pullback(emitter, values.step, values.bar, slot)?
             }
             ("GammaShape", []) => {
@@ -537,6 +569,9 @@ impl Template {
                     crate::vector_scan::pushforward(emitter, values.step, values.bar, slot)?
                 }
             }
+            ("SharedScan", [scan]) => emitter.scan_bar(values.step, values.bar, |emitter| {
+                self.emit(*scan, emitter, values)
+            })?,
             ("AffineScan", [initial, sequence, scale]) => {
                 let initial = self.emit(*initial, emitter, values)?;
                 let sequence = self.emit(*sequence, emitter, values)?;
@@ -637,8 +672,8 @@ impl Template {
                     direction,
                 )?
             }
-            ("SpectralProduct", [slot, forward]) => {
-                let slot = usize::try_from(self.int(*slot)?).ok()?;
+            ("SpectralProduct", [forward]) => {
+                let slot = values.slot;
                 let forward = self.int(*forward)? != 0;
                 crate::spectral::product(emitter, values.step, values.bar, slot, forward)?
             }
@@ -826,6 +861,7 @@ fn negated(module: &Module, node: NodeId) -> Option<NodeId> {
 }
 
 struct Values<'a> {
+    slot: usize,
     step: &'a Step<'a>,
     bar: NodeId,
     pointwise: bool,

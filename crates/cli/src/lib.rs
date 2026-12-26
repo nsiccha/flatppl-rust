@@ -366,13 +366,8 @@ pub fn write_module(
         Format::FlatPir => flatppl_flatpir::try_write(module)
             .map_err(|e| Failure::Plain(format!("writing `.flatpir`: {}", e.message)))?,
         #[cfg(any(feature = "convert", feature = "infer", feature = "hs3"))]
-        Format::FlatPirJson => {
-            let value = flatppl_flatpir::try_to_json(module)
-                .map_err(|e| Failure::Plain(format!("encoding `.flatpir.json`: {}", e.message)))?;
-            // Compact: indentation made most of the bytes of a large module.
-            serde_json::to_string(&value)
-                .map_err(|e| Failure::Plain(format!("serializing JSON: {e}")))?
-        }
+        Format::FlatPirJson => flatppl_flatpir::write_json(module)
+            .map_err(|e| Failure::Plain(format!("encoding `.flatpir.json`: {}", e.message)))?,
         #[cfg(not(any(feature = "convert", feature = "infer", feature = "hs3")))]
         Format::FlatPir | Format::FlatPirJson => unreachable!(
             "write_module called with a FlatPIR format in a lean build; all callers are guarded by a converter feature"
@@ -895,7 +890,7 @@ mod tests {
             .map(|i| format!("(%bind x{i} {i}.0)"))
             .collect();
         let module = flatppl_flatpir::read(&format!("(%module {binds})")).unwrap();
-        let source = flatppl_flatpir::to_json(&module).to_string();
+        let source = flatppl_flatpir::write_json(&module).unwrap();
         let read = read_module(Format::FlatPirJson, &source).expect("wide JSON must read");
         assert_eq!(read.bindings().count(), 100_000);
     }

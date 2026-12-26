@@ -93,156 +93,7 @@ pub(crate) fn resolve_reified(m: &Module, k_arg: NodeId) -> Option<Kernel> {
     Some(Kernel { body, inputs, auto })
 }
 
-/// How a node stands with respect to unwrapping a reification wrapper.
-/// [`classify_reification`] computes it; a caller that only wants the body uses
-/// [`resolve_closed_reification`], and a caller that must explain a refusal reads
-/// the other variants so it names the actual obstacle.
-pub(crate) enum Reification {
-    /// A CLOSED reification, unwrapped to a fixpoint: the innermost body, which
-    /// IS the reification's value. See [`classify_reification`] for the spec basis.
-    Closed(NodeId),
-    /// A NON-EMPTY boundary. Reaching the body needs a value bound to each input,
-    /// which is §04 kernel-boundary semantics rather than an unwrapping.
-    Parameterised,
-    /// An empty boundary, but the body holds a free `%local` placeholder that no
-    /// boundary declares. §04 *Placeholders and holes* forbids the module — "All
-    /// placeholders must appear both in the expression to be reified and the
-    /// boundary input keyword arguments" — so unwrapping here would emit a
-    /// dangling `(%ref %local …)`. The front door for the shape is `infer`'s
-    /// undeclared-placeholder error (`infer/src/ops.rs`, `reification_type`);
-    /// this stays the conservative default for a pre-inference caller.
-    FreePlaceholder,
-    /// An `%autoinputs` boundary whose side-table entry phase inference has not
-    /// filled ([`Module::auto_inputs_of`] `None`): UNKNOWN inputs, not zero.
-    ///
-    /// Not reachable through [`crate::determinize`] as things stand: the driver
-    /// re-runs inference at the top of every reduction pass, which fills the
-    /// side-table for every `%autoinputs` node — including one grafted in after the
-    /// host's own inference. Kept as the conservative default for any caller that
-    /// classifies before inference, since the alternative is to read an unfilled
-    /// table as "no inputs" and unwrap a parameterised reification. Pinned by
-    /// `classify_reification_reports_an_unfilled_boundary_rather_than_closed`, which
-    /// tests the classification directly for that reason.
-    Unfilled,
-    /// Not a one-argument `functionof` / `kernelof` at all.
-    Plain,
-}
-
-/// Classify `id` as a reification wrapper, unwrapping CLOSED layers to a fixpoint.
-///
-/// A closed reification — boundary declared and EMPTY — takes no inputs, so every
-/// ancestor is closed over (§04 *Reification to functions and kernels*: the traced
-/// `elementof` leaves "become the inputs of the reified callable", and there are
-/// none). Two spec anchors say such a wrapper means its body, one per case:
-///
-/// - A closed reification of a MEASURE is a measure, by §06 *Uniform kernel
-///   extension*: "Mathematically, a measure is equivalent to a transition kernel
-///   with an empty first argument. So in FlatPPL, we unify measures and kernels and
-///   identify measures with nullary kernels." The same section blesses scoring it —
-///   `logdensityof` and friends "require closed measures (i.e. nullary kernels) as
-///   inputs". That identity is what lets a caller route the wrapper as its body. It
-///   says nothing about `lawof`'s own argument class, which §04 states separately
-///   ("`lawof` reifies a value node"), so no caller may read it as licensing a
-///   `lawof` over a measure.
-/// - A closed reification of a FUNCTION has no such identity. There §04's
-///   prohibition carries it, by its rationale clause: "No callables may have
-///   nullary inputs, as this would make them equivalent to known values." Read
-///   strictly that makes the wrapper ill-formed rather than defining it, but the
-///   clause is the spec's own reading of what a nullary callable would be, and no
-///   spec text contradicts it. The `pushfwd` forward-map sites rest on this.
-///
-/// Unwrapping is therefore a spelling change, not a semantic one, and it repeats:
-/// §04's rationale applies at every level, so `functionof(functionof(f))` unwraps
-/// twice. The loop stops at the first layer that is not closed and returns the body
-/// reached — a parameterised lambda is a legitimate stopping point, and the value
-/// the caller should then recognise.
-pub(crate) fn classify_reification(m: &Module, id: NodeId) -> Reification {
-    let mut cur = id;
-    let mut body_reached: Option<NodeId> = None;
-    // The IR is a DAG (§04), but a malformed FlatPIR could cycle; a hang is worse
-    // than a refusal, so stop on a repeat rather than trust the input.
-    let mut seen: Vec<NodeId> = Vec::new();
-    loop {
-        if seen.contains(&cur) {
-            return Reification::Plain;
-        }
-        seen.push(cur);
-        match classify_one(m, cur) {
-            Reification::Closed(body) => {
-                let (next, _) = resolve_ref(m, body);
-                body_reached = Some(next);
-                cur = next;
-            }
-            // Below at least one closed layer, the body we reached IS the value,
-            // whatever this layer turned out to be.
-            stopped => {
-                return match body_reached {
-                    Some(body) => Reification::Closed(body),
-                    None => stopped,
-                };
-            }
-        }
-    }
-}
-
-/// One layer of [`classify_reification`], no unwrapping of the body.
-fn classify_one(m: &Module, id: NodeId) -> Reification {
-    let Node::Call(c) = m.node(id) else {
-        return Reification::Plain;
-    };
-    let CallHead::Builtin(sym) = c.head else {
-        return Reification::Plain;
-    };
-    let head = m.resolve(sym);
-    if (head != "functionof" && head != "kernelof") || c.args.len() != 1 {
-        return Reification::Plain;
-    }
-    let Some(inputs) = c.inputs.as_ref() else {
-        return Reification::Plain;
-    };
-    let empty_boundary = match inputs {
-        // An empty `Spec` boundary is unreachable by construction: both FlatPIR front
-        // ends reject an empty input list ("a reification input list cannot be empty
-        // (callables cannot be nullary)" — `flatpir::reader::parse_input_entries`, and
-        // the same check in `flatpir::json`), and inference never emits `Spec` at all.
-        // Handled anyway so an authored boundary and a traced one agree here.
-        Inputs::Spec(entries) => entries.is_empty(),
-        Inputs::Auto => match m.auto_inputs_of(id) {
-            Some(entries) => entries.is_empty(),
-            None => return Reification::Unfilled,
-        },
-    };
-    if !empty_boundary {
-        return Reification::Parameterised;
-    }
-    if has_free_local(m, c.args[0]) {
-        return Reification::FreePlaceholder;
-    }
-    Reification::Closed(c.args[0])
-}
-
-/// The body of a CLOSED reification at `id`, unwrapped to a fixpoint; `None` for
-/// every other shape. Thin wrapper over [`classify_reification`] for the sites that
-/// only route and never explain.
-pub(crate) fn resolve_closed_reification(m: &Module, id: NodeId) -> Option<NodeId> {
-    match classify_reification(m, id) {
-        Reification::Closed(body) => Some(body),
-        _ => None,
-    }
-}
-
-/// True iff the subtree at `root` refers to a `%local` placeholder that no
-/// reification boundary WITHIN the subtree declares. Such a ref is bound by an
-/// enclosing boundary, so unwrapping that boundary would leave it dangling.
-///
-/// This keeps the unwrap in [`classify_reification`] from emitting a dangling
-/// `(%ref %local …)`, and `density::lower_reified_measure` screens its own
-/// `%autoinputs` boundary with it (that path's `%specinputs` screen covers only
-/// placeholder ENTRIES). The front door for the shape is now `infer`'s
-/// undeclared-placeholder error (`infer/src/ops.rs`, `reification_type`), which
-/// rejects `functionof(Normal(mu = _v_, sigma = 1.0))` before the determiniser
-/// runs; these two screens stay as the backstop for a caller that ignores
-/// inference's diagnostics.
+/// Does the subtree contain a local placeholder with no enclosing declaration?
 pub(crate) fn has_free_local(m: &Module, root: NodeId) -> bool {
     // Collect each node's free names before any enclosing bindings apply.
     // The same node can be closed in one parent and free in another.
@@ -778,50 +629,15 @@ mod tests {
         assert_eq!(resolve_ref_chain(&m, bodies[1]).0, original);
     }
 
-    /// An `%autoinputs` boundary whose side-table entry is absent means the inputs are
-    /// UNKNOWN, not none. Reading it as none would unwrap a reification that may well
-    /// have boundary inputs, dropping them silently. Tested at the classification level
-    /// because `determinize` re-infers before lowering, so no module reaches the
-    /// corresponding refusal — see [`Reification::Unfilled`].
     #[test]
-    fn classify_reification_reports_an_unfilled_boundary_rather_than_closed() {
-        let src = "a = draw(Normal(mu = 0.0, sigma = 1.0))\n\
-                   F = functionof(Normal(mu = a, sigma = 1.0))\n\
-                   lp = logdensityof(lawof(F), 0.5)";
-        let mut m = flatppl_syntax::parse(src).unwrap();
-        let _ = flatppl_infer::infer(&mut m);
-
-        let f_sym = m.intern("F");
-        let f_bid = m.binding_by_name(f_sym).expect("F is bound");
-        let filled = m.binding(f_bid).rhs;
-        // Inference filled this one, and it is genuinely closed.
-        assert!(
-            matches!(classify_reification(&m, filled), Reification::Closed(_)),
-            "a traced boundary with no `elementof` leaves is closed"
-        );
-
-        // The same reification as a FRESH node: identical shape, no side-table entry.
-        let (head, args) = match m.node(filled) {
-            Node::Call(c) => (c.head, c.args.clone()),
-            _ => unreachable!("F's RHS is a call"),
-        };
-        let unfilled = m.alloc(Node::Call(Call {
-            head,
-            args,
-            named: Box::new([]),
-            inputs: Some(Inputs::Auto),
-        }));
-        assert!(
-            m.auto_inputs_of(unfilled).is_none(),
-            "a fresh node has no side-table entry"
-        );
-        assert!(
-            matches!(classify_reification(&m, unfilled), Reification::Unfilled),
-            "an unfilled boundary is UNKNOWN, never closed"
-        );
-        assert!(
-            resolve_closed_reification(&m, unfilled).is_none(),
-            "and it must not be unwrapped"
-        );
+    fn inferred_kernel_needs_a_resolved_nonempty_boundary() {
+        let mut m =
+            flatppl_syntax::parse("a = elementof(reals)\nF = functionof(Normal(a, 1.0))").unwrap();
+        let f = m.bindings().last().unwrap().1.rhs;
+        assert!(resolve_reified(&m, f).is_none());
+        assert!(flatppl_infer::infer(&mut m).is_empty());
+        let kernel = resolve_reified(&m, f).unwrap();
+        assert_eq!(kernel.inputs.len(), 1);
+        assert_eq!(m.resolve(kernel.inputs[0].0), "a");
     }
 }

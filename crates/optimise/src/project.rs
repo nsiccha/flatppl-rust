@@ -55,6 +55,7 @@ fn trigger(m: &Module, profile: Profile) -> bool {
         match builtin(m, c) {
             Some(
                 "identity"
+                | "abs"
                 | "normalize"
                 | "truncate"
                 | "lengthof"
@@ -83,18 +84,18 @@ fn trigger(m: &Module, profile: Profile) -> bool {
             ) => true,
             Some(
                 "tile" | "addaxes" | "splitblocks" | "joinblocks" | "trace" | "diag" | "diagmat"
-                | "logsumexp",
+                | "logsumexp" | "fill" | "pow",
             )
             | None => matches!(profile, Profile::StableHlo { .. }),
             Some("draw") => rewrites_source_laws(profile),
             // A law the GLM rules read, also outside a draw. Stan rewrites
             // the laws of its draws.
             Some("broadcast") => {
-                profile == Profile::Portable
-                    && c.args.first().is_some_and(|&op| {
-                        matches!(m.node(op), Node::Const(s)
-                            if matches!(m.resolve(*s), "Normal" | "Bernoulli" | "Poisson"))
-                    })
+                c.args.first().is_some_and(|&op| {
+                    matches!(m.node(op), Node::Const(s) if m.resolve(*s) == "abs" ||
+                        (matches!(profile, Profile::StableHlo { .. }) && m.resolve(*s) == "pow") ||
+                        (profile == Profile::Portable && matches!(m.resolve(*s), "Normal" | "Bernoulli" | "Poisson")))
+                })
             }
             _ => false,
         }
@@ -538,12 +539,25 @@ impl<'a> Project<'a> {
     }
 
     fn call_name(&self, c: &Call) -> Option<String> {
-        if !c.named.is_empty() || c.inputs.is_some() || !(1..=3).contains(&c.args.len()) {
+        if !c.named.is_empty() || c.inputs.is_some() {
             return None;
         }
         let m = self.m;
+        // Keep shared cotangents visible through both arms of a mapped
+        // select, even when the select itself has no link to rewrite.
+        if let [op, _, _, _] = *c.args
+            && self.hlo()
+            && builtin(m, c) == Some("broadcast")
+            && matches!(m.node(op), Node::Const(s) if m.resolve(*s) == "ifelse")
+        {
+            return Some("broadcast".to_owned());
+        }
+        if !(1..=3).contains(&c.args.len()) {
+            return None;
+        }
         if let Some(name) = builtin(m, c) {
             match name {
+                "divide" if self.hlo() => {}
                 "tile" | "splitblocks" if self.hlo() => {
                     let [_, size] = *c.args else {
                         return None;
@@ -597,13 +611,14 @@ impl<'a> Project<'a> {
                 // A broadcast law or link carries its operation in the head,
                 // so rules can match it.
                 "broadcast"
-                    if rewrites_source_laws(self.profile)
-                        && let Some(&op) = c.args.first()
+                    if let Some(&op) = c.args.first()
                         && let Node::Const(op) = m.node(op)
-                        && matches!(
-                            m.resolve(*op),
-                            "add" | "Normal" | "Bernoulli" | "Poisson" | "invlogit" | "exp"
-                        ) =>
+                        && (matches!(m.resolve(*op), "abs" | "mul" | "pow")
+                            || (rewrites_source_laws(self.profile)
+                                && matches!(
+                                    m.resolve(*op),
+                                    "add" | "Normal" | "Bernoulli" | "Poisson" | "invlogit" | "exp"
+                                ))) =>
                 {
                     return Some(format!("broadcast.{}", m.resolve(*op)));
                 }
@@ -611,14 +626,14 @@ impl<'a> Project<'a> {
                 "broadcast"
                     if c.args.first().is_some_and(|&a| {
                         matches!(m.node(a), Node::Const(op)
-                    if matches!(m.resolve(*op),"add"|"sub"|"mul"|"div"|"neg"))
+                    if matches!(m.resolve(*op),"add"|"sub"|"div"|"neg") || (self.hlo() && m.resolve(*op) == "divide"))
                     }) => {}
                 "identity" | "normalize" | "truncate" | "interval" | "cat" | "densityof"
                 | "logdensityof" | "totalmass" | "lengthof" | "transpose" | "adjoint"
                 | "reverse" | "get" | "get0" | "vector" | "row_gram" | "col_gram"
                 | "self_outer" | "diagmat" | "diag" | "sum" | "trace" | "tile" | "splitblocks"
                 | "joinblocks" | "addaxes" | "rowstack" | "colstack" | "neg" | "add" | "sub"
-                | "mul" | "div" | "pow" | "lnot" | "land" | "lor" | "lxor" | "equal"
+                | "abs" | "mul" | "div" | "pow" | "lnot" | "land" | "lor" | "lxor" | "equal"
                 | "unequal" | "lt" | "le" | "gt" | "ge" | "ifelse" | "isfinite" | "isinf"
                 | "isnan" | "iid" | "joint" | "cartprod" | "eye" | "zeros" | "fill" => {}
                 _ => return None,
@@ -832,18 +847,17 @@ impl<'a> Project<'a> {
         };
         // Distinct physical numeric operations may accumulate adjoints in different orders.
         // Keep a separate occurrence opaque, even when its operands are identical.
-        // A predicate has no adjoint, so its occurrences share one term, which the
-        // link rules rewrite once. The link and the record of a link law share one
-        // too: the rules replace both, and an opaque one would hide its law.
-        let shared = matches!(&term, Term::Call(head, _)
-            if head == "iszero" || head == "broadcast.iszero"
-                || (self.lowered_head(id) && crate::lowered::link_parameter_head(head)));
-        let term =
-            if matches!(term, Term::Call(_, _)) && !shared && self.indices.contains_key(&term) {
-                Term::Leaf(id.index())
-            } else {
-                term
-            };
+        // Zero tests and literal differences have no value adjoints.
+        // Share a lowered link and its parameter record so neither is hidden from the link rules.
+        let share = matches!(&term, Term::Call(head, _) if head == "iszero" || head == "broadcast.iszero" || (self.lowered_head(id) && crate::lowered::link_parameter_head(head)))
+            || matches!(&term, Term::Call(head, args) if self.hlo() && head == "sub"
+                && args.iter().all(|&id| matches!(self.terms[id], Term::Integer(_) | Term::Real(_))));
+        let term = if matches!(term, Term::Call(_, _)) && !share && self.indices.contains_key(&term)
+        {
+            Term::Leaf(id.index())
+        } else {
+            term
+        };
         if let Some(&i) = self.indices.get(&term) {
             self.by_node.insert(id, i);
             return Some(i);

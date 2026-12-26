@@ -2134,8 +2134,7 @@ fn marginalize_or_refuse_stochastic_law(
     arg: NodeId,
     v: NodeId,
 ) -> Result<Option<NodeId>, RefuseError> {
-    let referent = resolve_ref_chain(m, arg).0;
-    let resolved = crate::kernel::resolve_closed_reification(m, referent).unwrap_or(referent);
+    let resolved = resolve_ref_chain(m, arg).0;
     if vector_of_draws(m, resolved) {
         return lower_vector_of_draws(m, resolved, v).map(Some);
     }
@@ -5452,9 +5451,6 @@ fn superposition_reference(
             let rhs = m.declared_binding_rhs(m.binding_by_name(*name)?);
             return superposition_reference(m, rhs, path);
         }
-        if let Some(body) = crate::kernel::resolve_closed_reification(m, node) {
-            return superposition_reference(m, body, path);
-        }
         if let Some(app) = crate::kernel::reduce_kernel_application_bound(
             m,
             node,
@@ -7742,18 +7738,7 @@ fn lower_pushfwd(
     };
     let parameter = crate::extras::bind_extras(m, node, bij_node, 2, 1)?;
 
-    // Resolve `bij_node` through its alias chain, then unwrap any CLOSED
-    // reification around the forward map: `functionof(v -> get(v, [1]))` has no
-    // boundary input of its own, and §04 forbids a nullary callable "as this would
-    // make them equivalent to known values", so it IS the lambda it wraps. Without
-    // this the reified spelling misses the projection recogniser below that its plain
-    // spelling reaches. `crate::invert::recognise` unwraps the same way, since
-    // `derive_bijection` resolves the forward argument itself; both go through
-    // `classify_reification`, which unwraps nested wrappers to a fixpoint, so the two
-    // sites cannot disagree on depth.
     let (bij_resolved, _) = resolve_ref(m, bij_node);
-    let bij_resolved =
-        crate::kernel::resolve_closed_reification(m, bij_resolved).unwrap_or(bij_resolved);
     // Analytic recognition sees the map at this parameter point. The temporary
     // unary map is consumed here; the source callable keeps its full interface.
     let (bij_resolved, parameter) = if !parameter.is_empty()
@@ -11591,6 +11576,13 @@ fn lower_reified_measure(
              density — refuse rather than mislower",
         ));
     }
+    if entries.is_none_or(|inputs| inputs.is_empty()) {
+        return Err(refuse(
+            node,
+            m,
+            "functionof/kernelof requires at least one resolved input",
+        ));
+    }
     m.push_conditioned_inputs(&declared_inputs);
     let scored = lower_measure_density_in_reference(m, body, v, origin, atoms);
     m.pop_conditioned_inputs(declared_inputs.len());
@@ -11833,6 +11825,7 @@ pub(crate) fn name_construct(m: &Module, id: NodeId) -> String {
         },
         Node::Const(sym) => format!("`{}`", m.resolve(*sym)),
         Node::Lit(s) => match s {
+            Scalar::BigInt(v) | Scalar::Decimal(v) => format!("`{v}`"),
             Scalar::Int(v) => format!("`{v}`"),
             Scalar::Real(v) => format!("`{v}`"),
             Scalar::Bool(v) => format!("`{v}`"),

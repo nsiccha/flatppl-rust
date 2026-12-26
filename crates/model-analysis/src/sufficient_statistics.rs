@@ -19,6 +19,7 @@ use flatppl_core::{graph, query};
 use crate::RealPrecision;
 
 pub(crate) mod categorical;
+pub use categorical::repeated_pairs;
 mod circular;
 mod correlation;
 mod events;
@@ -418,15 +419,12 @@ fn select_packed(m: &mut Module, cells: &Packed, rows: &[usize], real: bool) -> 
 
 fn resolve(m: &Module, mut id: NodeId, boundary: &HashSet<Symbol>) -> NodeId {
     let mut seen = HashSet::new();
-    while seen.insert(id) {
-        let Node::Ref(Ref {
-            ns: RefNs::SelfMod,
-            name,
-        }) = m.node(id)
-        else {
-            break;
-        };
-        if boundary.contains(name) {
+    while let Node::Ref(Ref {
+        ns: RefNs::SelfMod,
+        name,
+    }) = m.node(id)
+    {
+        if boundary.contains(name) || !seen.insert(id) {
             break;
         }
         let Some(bid) = m.binding_by_name(*name) else {
@@ -437,9 +435,9 @@ fn resolve(m: &Module, mut id: NodeId, boundary: &HashSet<Symbol>) -> NodeId {
     id
 }
 
-/// Resolve a field of a constructed record, including nested projections.
+/// Resolve a field of a constructed record or table, including nested projections.
 /// A promoted record or field stays live even when its source RHS is literal.
-fn resolve_record_field(m: &Module, id: NodeId, boundary: &HashSet<Symbol>) -> NodeId {
+pub(crate) fn resolve_record_field(m: &Module, id: NodeId, boundary: &HashSet<Symbol>) -> NodeId {
     let root = resolve(m, id, boundary);
     let mut current = root;
     let mut fields = Vec::new();
@@ -459,7 +457,20 @@ fn resolve_record_field(m: &Module, id: NodeId, boundary: &HashSet<Symbol>) -> N
         let Some(name) = fields.pop() else {
             return current;
         };
+        // table(record(...)) exposes the original columns without copying them.
+        if let Some(table) = call(m, current, "table")
+            && let [record] = *table.args
+            && table.named.is_empty()
+        {
+            fields.push(name);
+            if !seen.insert(current) {
+                return root;
+            }
+            current = resolve(m, record, boundary);
+            continue;
+        }
         let Some(field) = call(m, current, "record")
+            .or_else(|| call(m, current, "table"))
             .and_then(|record| record.named.iter().find(|arg| m.resolve(arg.name) == name))
         else {
             return root;
@@ -524,7 +535,9 @@ pub(crate) fn data_only(
     data_only_cached(m, root, allowed, boundary, &mut HashMap::new())
 }
 
-type ProofKey = (NodeId, Vec<Symbol>);
+// An axis is bound inside its aggregate only. A proof for X[.n, .k]
+// in that context cannot establish that the same cell is a fixed scalar.
+type ProofKey = (NodeId, Vec<Symbol>, bool);
 pub(crate) type ProofCache = HashMap<ProofKey, bool>;
 
 pub(crate) fn data_only_cached(
@@ -534,10 +547,10 @@ pub(crate) fn data_only_cached(
     boundary: &HashSet<Symbol>,
     cache: &mut ProofCache,
 ) -> bool {
-    let root = (root, Vec::<Symbol>::new());
+    let root = (root, Vec::<Symbol>::new(), false);
     let mut pending = vec![(root.clone(), None::<Vec<ProofKey>>)];
     let mut visiting = HashSet::new();
-    while let Some((key @ (id, _), children)) = pending.pop() {
+    while let Some((key @ (id, _, in_aggregate), children)) = pending.pop() {
         if cache.contains_key(&key) {
             continue;
         }
@@ -566,7 +579,7 @@ pub(crate) fn data_only_cached(
                     }
                     vec![]
                 } else if let Some(bid) = m.binding_by_name(*name) {
-                    vec![(m.binding(bid).rhs, locals.clone())]
+                    vec![(m.binding(bid).rhs, locals.clone(), false)]
                 } else {
                     cache.insert(key, false);
                     continue;
@@ -576,6 +589,21 @@ pub(crate) fn data_only_cached(
                 ns: RefNs::Local,
                 name,
             }) if locals.contains(name) => vec![],
+            Node::Axis(_) if in_aggregate => vec![],
+            // A baked data vector needs no per-literal dependency entries.
+            Node::Call(c)
+                if matches!(c.head,CallHead::Builtin(h) if m.resolve(h)=="vector")
+                    && c.named.is_empty()
+                    && c.inputs.is_none()
+                    && c.args.iter().all(|&x| matches!(m.node(x), Node::Lit(_))) =>
+            {
+                vec![]
+            }
+            Node::Call(c) if c.head == CallHead::Builtin(BuiltinId::Aggregate) => c
+                .args
+                .iter()
+                .map(|&child| (child, locals.clone(), true))
+                .collect(),
             Node::Ref(_) | Node::Axis(_) | Node::Hole => {
                 cache.insert(key, false);
                 continue;
@@ -592,7 +620,10 @@ pub(crate) fn data_only_cached(
                 }
                 let mut bound = locals.clone();
                 bound.extend(inputs.iter().map(|(_, r)| r.name));
-                c.args.iter().map(|&child| (child, bound.clone())).collect()
+                c.args
+                    .iter()
+                    .map(|&child| (child, bound.clone(), false))
+                    .collect()
             }
             Node::Call(c) if matches!(c.head, CallHead::Builtin(h) if matches!(m.resolve(h), "elementof" | "draw" | "builtin_sample")) =>
             {
@@ -602,59 +633,13 @@ pub(crate) fn data_only_cached(
             node => node
                 .children()
                 .into_iter()
-                .map(|child| (child, locals.clone()))
+                .map(|child| (child, locals.clone(), in_aggregate))
                 .collect(),
         };
         pending.push((key, Some(children.clone())));
         pending.extend(children.into_iter().map(|child| (child, None)));
     }
     cache.get(&root) == Some(&true)
-}
-
-#[cfg(test)]
-mod proof_tests {
-    use super::*;
-
-    #[test]
-    fn local_proofs_do_not_escape_their_reification_scope() {
-        let mut m = Module::new();
-        let name = m.intern("v");
-        let local = m.alloc(Node::Ref(Ref {
-            ns: RefNs::Local,
-            name,
-        }));
-        let head = flatppl_core::BuiltinId::Functionof;
-        let function = m.alloc(Node::Call(Call {
-            head: CallHead::Builtin(head),
-            args: vec![local].into(),
-            named: vec![].into(),
-            inputs: Some(Inputs::Spec(
-                vec![(
-                    name,
-                    Ref {
-                        ns: RefNs::Local,
-                        name,
-                    },
-                )]
-                .into(),
-            )),
-        }));
-        let mut proofs = HashMap::new();
-        assert!(data_only_cached(
-            &m,
-            function,
-            &HashSet::new(),
-            &HashSet::new(),
-            &mut proofs
-        ));
-        assert!(!data_only_cached(
-            &m,
-            local,
-            &HashSet::new(),
-            &HashSet::new(),
-            &mut proofs
-        ));
-    }
 }
 
 struct Factor {
@@ -766,6 +751,7 @@ enum ReductionPolicy {
     Disabled,
     Portable,
     BrowserRegression,
+    BeforeAd,
     DeferNormalScale,
     SharedNormalScale,
 }
@@ -900,6 +886,15 @@ impl Reducer {
     fn reduce(&mut self, m: &mut Module, id: NodeId) -> Option<NodeId> {
         if self.browser() {
             return self.reduce_regression(m, id);
+        }
+        if self.policy == ReductionPolicy::BeforeAd {
+            let factor = per_cell(m, id, &self.boundary)?;
+            let score = match m.resolve(factor.constructor) {
+                "Binomial" => repeated::binomial(self, m, id, &factor)?,
+                _ => categorical::selected(self, m, id, &factor)?,
+            };
+            self.count += 1;
+            return Some(materialize(m, score));
         }
         if let Some(result) = sorted::reduce(self, m, id) {
             self.rule = Some(("sorted Laplace distances", None));
@@ -1735,6 +1730,11 @@ fn reduce(
     )
 }
 
+/// Combine fixed counts before source AD constructs one adjoint per observation.
+pub fn compact_count_scores(m: &mut Module) {
+    reduce(m, HashSet::new(), None, None, ReductionPolicy::BeforeAd);
+}
+
 /// Reduce shared-parameter independent likelihood factors to portable summary
 /// expressions. This does not change the query ABI or cache mutable caller data.
 /// Returns the number of reduced factors. Unsupported factors remain unchanged.
@@ -2037,4 +2037,50 @@ fn score_references(m: &Module, output: NodeId, boundary: &HashSet<Symbol>) -> H
         }
     }
     reached
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+
+    #[test]
+    fn local_proofs_do_not_escape_their_reification_scope() {
+        let mut m = Module::new();
+        let name = m.intern("v");
+        let local = m.alloc(Node::Ref(Ref {
+            ns: RefNs::Local,
+            name,
+        }));
+        let head = flatppl_core::BuiltinId::Functionof;
+        let function = m.alloc(Node::Call(Call {
+            head: CallHead::Builtin(head),
+            args: vec![local].into(),
+            named: vec![].into(),
+            inputs: Some(Inputs::Spec(
+                vec![(
+                    name,
+                    Ref {
+                        ns: RefNs::Local,
+                        name,
+                    },
+                )]
+                .into(),
+            )),
+        }));
+        let mut proofs = HashMap::new();
+        assert!(data_only_cached(
+            &m,
+            function,
+            &HashSet::new(),
+            &HashSet::new(),
+            &mut proofs
+        ));
+        assert!(!data_only_cached(
+            &m,
+            local,
+            &HashSet::new(),
+            &HashSet::new(),
+            &mut proofs
+        ));
+    }
 }

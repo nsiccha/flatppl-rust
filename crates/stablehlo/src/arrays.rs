@@ -235,10 +235,10 @@ pub(crate) fn lower_scatter(
     }
     let values = e.lower_node(*values_id)?;
     let value_dims = static_dims(id, e.cell_ty(&values), head)?;
-    if !matches!(values.elem, ElemKind::Real | ElemKind::Int) {
+    if values.elem == ElemKind::Bool {
         return Err(EmitError::at(
             id,
-            format!("`{head}` lowers real or integer values here"),
+            format!("`{head}` requires numeric values"),
         ));
     }
     let mut expected = Vec::new();
@@ -315,10 +315,7 @@ pub(crate) fn lower_scatter(
         return Ok(values);
     }
     if value_dims.contains(&0) {
-        let zero = match values.elem {
-            ElemKind::Int => e.int_value_const(0),
-            _ => e.scalar(0.0),
-        };
+        let zero = e.scatter_zero(values.elem);
         return Ok(e.broadcast_in_dim(&zero, &[], tensor(&size)));
     }
     // The index tensor has the shape of the non-window values axes.
@@ -377,10 +374,7 @@ pub(crate) fn lower_scatter(
     // One update per call is a select under a coordinate mask: elementwise, no scatter.
     if point.is_empty() {
         let shape = tensor(&size);
-        let zero = match values.elem {
-            ElemKind::Int => e.int_value_const(0),
-            _ => e.scalar(0.0),
-        };
+        let zero = e.scatter_zero(values.elem);
         let zero = e.broadcast_in_dim(&zero, &[], shape.clone());
         let mask = e.one_point_mask(&size, &selected, &coordinates, &zero);
         let others: Vec<u64> = (0..size.len() as u64)

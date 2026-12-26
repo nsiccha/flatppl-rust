@@ -58,7 +58,7 @@ impl Packed {
                     })
                     .collect::<Option<_>>()?,
             ),
-            Scalar::Str(_) => return None,
+            Scalar::Str(_) | Scalar::BigInt(_) | Scalar::Decimal(_) => return None,
         };
         Some(packed)
     }
@@ -218,7 +218,7 @@ impl Module {
             {
                 continue;
             }
-            let values = c.args.iter().map(|&a| match self.node(a) {
+            let values = c.args.iter().map(|&a| match self.authored_node(a) {
                 Node::Lit(s) => Some(s),
                 _ => None,
             });

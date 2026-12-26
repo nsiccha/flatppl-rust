@@ -81,7 +81,7 @@ use crate::emitter::{BoundTuple, Emitter};
 use crate::mlir::{ElemKind, Lowered, MlirTy, Value};
 use crate::refuse::EmitError;
 use crate::types::{mlir_type_of, mlir_type_of_ty};
-use crate::{EmitOptions, RulePolicy};
+use crate::{Dtype, EmitOptions, RulePolicy};
 
 /// The compilation ABI declared by the reserved `inputs = …` / `outputs = …`
 /// top-level bindings (design doc
@@ -190,6 +190,18 @@ pub fn check_query_inputs(
     inputs: &HashSet<Symbol>,
     bound_nodes: &[NodeId],
 ) -> Result<(), EmitError> {
+    check_query_inputs_for_dtype(module, outputs, inputs, bound_nodes, Dtype::F64)
+}
+
+/// Check the query boundary and the literals the query reads before folding
+/// or packing constants. Runtime inputs replace their defining expressions.
+pub fn check_query_inputs_for_dtype(
+    module: &Module,
+    outputs: &[NodeId],
+    inputs: &HashSet<Symbol>,
+    bound_nodes: &[NodeId],
+    dtype: Dtype,
+) -> Result<(), EmitError> {
     // Every name on an input's alias chain is that input (§04).
     let inputs: HashSet<Symbol> = inputs
         .iter()
@@ -203,6 +215,21 @@ pub fn check_query_inputs(
     let mut seen = HashSet::new();
     while let Some((node, mut bound)) = pending.pop() {
         if bound_nodes.contains(&node) || !seen.insert((node, bound.clone())) {
+            continue;
+        }
+        if let Node::Lit(value) = module.node(node) {
+            // A decimal that fits binary64 is already a Real in the arena.
+            let overflow = match value {
+                Scalar::Decimal(_) => true,
+                Scalar::Real(x) if matches!(dtype, Dtype::F32) => {
+                    x.is_finite() && (*x as f32).is_infinite()
+                }
+                _ => false,
+            };
+            if overflow {
+                let ty = MlirTy::Scalar.element_type(dtype, ElemKind::Real);
+                return Err(EmitError::at(node, format!("real literal overflows {ty}")));
+            }
             continue;
         }
         if let Node::Call(call) = module.node(node)
@@ -282,7 +309,13 @@ pub(crate) fn emit_logdensity_abi(
     rules: &RulePolicy,
     signature: Option<(&mut signature::QuerySignature, &Module)>,
 ) -> Result<String, EmitError> {
-    check_query_inputs(m, &abi.outputs, &abi.inputs.iter().copied().collect(), &[])?;
+    check_query_inputs_for_dtype(
+        m,
+        &abi.outputs,
+        &abi.inputs.iter().copied().collect(),
+        &[],
+        opts.dtype,
+    )?;
 
     if abi.outputs.is_empty() {
         return Err(EmitError::whole(
@@ -401,7 +434,13 @@ pub(crate) fn emit_sample_abi(
     if find_rng_source(m, &abi.outputs).is_none()
         && !abi.outputs.iter().any(|&node| reaches_sample(m, node))
     {
-        check_query_inputs(m, &abi.outputs, &abi.inputs.iter().copied().collect(), &[])?;
+        check_query_inputs_for_dtype(
+            m,
+            &abi.outputs,
+            &abi.inputs.iter().copied().collect(),
+            &[],
+            opts.dtype,
+        )?;
         let mut e = Emitter::for_query_with_rules(m, opts, rules);
         let key = Value {
             ssa: "%key".to_string(),
@@ -507,11 +546,12 @@ pub(crate) fn emit_sample_abi(
         inputs.extend(rng_src_sym);
     }
     let bound_src = [src];
-    check_query_inputs(
+    check_query_inputs_for_dtype(
         m,
         &abi.outputs,
         &inputs,
         if computed { &[] } else { &bound_src },
+        opts.dtype,
     )?;
 
     // Build the argument list from `inputs` in declared order. `%key` occupies

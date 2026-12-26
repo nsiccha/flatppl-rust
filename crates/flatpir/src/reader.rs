@@ -1001,8 +1001,7 @@ fn parse_number_magnitude(s: &str) -> Option<Scalar> {
         if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
             return None;
         }
-        let v = i64::from_str_radix(&digits, 16).ok()?;
-        return Some(Scalar::Int(v));
+        return Scalar::integer_magnitude(&digits, true);
     }
 
     if !s.char_indices().filter(|(_, c)| *c == '_').all(|(i, _)| {
@@ -1019,10 +1018,9 @@ fn parse_number_magnitude(s: &str) -> Option<Scalar> {
     }
     let cleaned: String = s.chars().filter(|&c| c != '_').collect();
     if s.contains(['.', 'e', 'E']) {
-        let v: f64 = cleaned.parse().ok()?;
-        v.is_finite().then_some(Scalar::Real(v))
+        Scalar::real_magnitude(&cleaned)
     } else {
-        cleaned.parse::<i64>().ok().map(Scalar::Int)
+        Scalar::integer_magnitude(&cleaned, false)
     }
 }
 

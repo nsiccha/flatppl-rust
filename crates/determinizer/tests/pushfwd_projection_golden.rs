@@ -744,20 +744,10 @@ fn unsupported_selector_forms_refuse_as_projections_not_as_unrecognised_maps() {
     }
 }
 
-// The REIFIED spelling of the same projection. `functionof(v -> get(v, [1]))` has no
-// boundary input of its own — a CLOSED reification — and §04 forbids a nullary callable
-// "as this would make them equivalent to known values", so it IS the lambda it wraps.
-// The recogniser above reads a bare `fn` lambda head, so before the unwrap this spelling
-// missed it and refused with a bijection-annotation misdiagnosis: `pushfwd bijection arg
-// must be a bijection(f, f_inv, logvol) node`, which sends a reader after an annotation
-// no projection can carry. No wrong number was ever emitted — the split was in spelling.
-//
-// Pinned as byte-identical emission against the plain spelling, plus the term count and
-// the value, so neither the routing nor the marginal can drift alone.
 #[test]
-fn closed_reified_projection_lowers_identically_to_the_lambda_spelling() {
+fn explicit_reified_projection_lowers_identically_to_the_lambda_spelling() {
     let reified = "m = joint(Normal(mu = 0.0, sigma = 1.0), Normal(mu = 1.0, sigma = 2.0))\n\
-                   p = pushfwd(functionof(v -> get(v, [1])), m)\n\
+                   p = pushfwd(functionof(get(_v_, [1]), v = _v_), m)\n\
                    lp = logdensityof(p, [0.5])";
     let plain = "m = joint(Normal(mu = 0.0, sigma = 1.0), Normal(mu = 1.0, sigma = 2.0))\n\
                  p = pushfwd(v -> get(v, [1]), m)\n\
@@ -785,27 +775,21 @@ fn closed_reified_projection_lowers_identically_to_the_lambda_spelling() {
         "reified and lambda spellings lower to identical FlatPDL:\nreified:\n{p_reified}\nlambda:\n{p_plain}"
     );
 
-    // NESTED wrappers unwrap to a fixpoint. §04's rationale applies at every level, so
-    // stopping after one layer would leave the doubly-reified spelling refusing with the
-    // same map misdiagnosis one level up.
-    let nested = "m = joint(Normal(mu = 0.0, sigma = 1.0), Normal(mu = 1.0, sigma = 2.0))\n\
-                  p = pushfwd(functionof(functionof(v -> get(v, [1]))), m)\n\
-                  lp = logdensityof(p, [0.5])";
-    assert_eq!(
-        pir(nested),
-        p_plain,
-        "a doubly-reified projection lowers identically too"
+    let mut nested =
+        flatppl_syntax::parse("f = functionof(functionof(get(_v_, [1]), v = _v_))").unwrap();
+    let errors = flatppl_infer::infer(&mut nested);
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.message.contains("requires at least one input")),
+        "{errors:?}"
     );
 }
 
-// The unwrap is not projection-specific: it serves the BIJECTION path the same way. An
-// affine forward map is the shape that shows it, since it exercises the
-// change-of-variables lowering (the `- log(abs(2.0))` volume term) rather than the
-// marginal. Refused at `48899b0`, byte-identical to the plain lambda now.
 #[test]
-fn closed_reified_affine_forward_map_lowers_identically_to_the_lambda_spelling() {
+fn explicit_reified_affine_forward_map_lowers_identically_to_the_lambda_spelling() {
     let reified = "m = Normal(mu = 0.0, sigma = 1.0)\n\
-                   p = pushfwd(functionof(x -> 2.0 * x + 1.0), m)\n\
+                   p = pushfwd(functionof(2.0 * _x_ + 1.0, x = _x_), m)\n\
                    lp = logdensityof(p, 0.5)";
     let plain = "m = Normal(mu = 0.0, sigma = 1.0)\n\
                  p = pushfwd(x -> 2.0 * x + 1.0, m)\n\

@@ -582,3 +582,126 @@ y = h(z)";
         }
     }
 }
+
+#[test]
+fn law_phase_tracks_named_arguments_and_record_fields() {
+    let src = r#"
+rate = elementof(posreals)
+mu = elementof(reals)
+z ~ Gamma(shape = 2.0, rate = rate)
+obs ~ iid(Normal(mu = 5.0 * mu, sigma = rate), 10)
+y ~ Normal(mu, 1.0)
+w = y + 1.0
+G = functionof(lawof(z))
+score = logdensityof(G(rate = 1.5), 0.7)
+W = functionof(lawof(record(w = w)))
+L = lawof(record(obs = obs))
+F = functionof(L)
+K = kernelof(record(obs = obs))
+fixed = lawof(record(x = draw(Normal(mu = 0.0, sigma = 1.0))))
+"#;
+    let module = infer_src(src, Level::Shape);
+    for (name, expected) in [
+        ("G", &["rate"][..]),
+        ("W", &["mu"]),
+        ("F", &["mu", "rate"]),
+        ("K", &["mu", "rate"]),
+    ] {
+        match binding_ty(&module, name) {
+            Some(Type::Kernel { inputs, .. }) => {
+                assert_eq!(input_names(&module, inputs), expected, "{name}")
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+    for (name, phase) in [
+        ("L", flatppl_core::Phase::Parametric),
+        ("fixed", flatppl_core::Phase::Fixed),
+    ] {
+        let (_, binding) = module
+            .bindings()
+            .find(|(_, b)| module.resolve(b.name) == name)
+            .unwrap();
+        assert_eq!(module.phase_of(binding.rhs), Some(phase), "{name}");
+    }
+}
+
+#[test]
+fn law_phase_respects_callable_boundaries_and_stochastic_ancestors() {
+    use flatppl_core::Phase;
+    let src = r#"
+p = elementof(reals)
+f = functionof(2.0 * p, p = p)
+x ~ Normal(0.0, 1.0)
+z ~ Normal(mu = f(x), sigma = 1.0)
+closed = lawof(z)
+chain ~ markovchain(t -> Normal(t, 1.0), 2.0, 3)
+transition = lawof(chain)
+y ~ Normal(mu = f(p), sigma = 1.0)
+open = lawof(record(x = x, y = f(y)))
+K = functionof(open)
+"#;
+    let m = infer_src(src, Level::Shape);
+    for (name, expected) in [
+        ("closed", Phase::Fixed),
+        ("transition", Phase::Fixed),
+        ("open", Phase::Parametric),
+    ] {
+        let (_, b) = m
+            .bindings()
+            .find(|(_, b)| m.resolve(b.name) == name)
+            .unwrap();
+        assert_eq!(m.phase_of(b.rhs), Some(expected), "{name}");
+    }
+    match binding_ty(&m, "K") {
+        Some(Type::Kernel { inputs, .. }) => assert_eq!(input_names(&m, inputs), ["p"]),
+        other => panic!("K: {other:?}"),
+    }
+}
+
+#[test]
+fn a_deep_shared_draw_does_not_introduce_a_parameter() {
+    let mut src = String::from("x0 ~ Normal(0.0, 1.0)\n");
+    for i in 0..100 {
+        src.push_str(&format!("x{} = x{i} + x0\n", i + 1));
+    }
+    src.push_str("L = lawof(x100)");
+    let m = infer_src(&src, Level::Type);
+    assert_eq!(
+        m.phase_of(m.bindings().last().unwrap().1.rhs),
+        Some(flatppl_core::Phase::Fixed)
+    );
+}
+
+#[test]
+fn closed_reifications_cannot_infer_an_empty_boundary() {
+    for op in ["functionof", "kernelof"] {
+        let source = format!("a = 5.0\nb = 2.0\nf = {op}(a - b)");
+        let mut module = flatppl_syntax::parse(&source).unwrap();
+        let diagnostics = infer_module(&mut module, &ModuleBundle::new(), Level::Type);
+        assert!(
+            diagnostics.iter().any(|d| d.severity == Severity::Error
+                && d.message.contains("requires at least one input"))
+        );
+        let rhs = module.bindings().last().unwrap().1.rhs;
+        assert!(module.auto_inputs_of(rhs).is_none());
+    }
+}
+
+#[test]
+fn failed_bodies_do_not_report_an_empty_boundary() {
+    for op in ["functionof", "kernelof"] {
+        let source = format!("f = {op}(undefined_name + 1)");
+        let mut module = flatppl_syntax::parse(&source).unwrap();
+        let errors = infer_module(&mut module, &ModuleBundle::new(), Level::Type)
+            .into_iter()
+            .filter(|d| d.severity == Severity::Error)
+            .collect::<Vec<_>>();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0]
+                .message
+                .contains("unresolvable name `undefined_name`")
+        );
+    }
+}

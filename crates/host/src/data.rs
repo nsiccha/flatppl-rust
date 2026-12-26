@@ -3,12 +3,15 @@
 
 use std::collections::{HashMap, HashSet};
 
-use flatppl_core::{CallHead, Dim, Module, Node, NodeId, RefNs, Scalar, ScalarType, Symbol, Type};
+use flatppl_core::decimal::parts;
+use flatppl_core::{
+    CallHead, Dim, Module, Node, NodeId, RefNs, Scalar, ScalarType, Symbol, Type, ValueSet,
+};
 
-use crate::Constant;
 use crate::compiler::resolve_ref;
 use crate::constants::ArrayData;
 use crate::readers::{Datum, Leaves, decode, format};
+use crate::{Constant, Dtype};
 
 /// A `load_data` source that cannot be loaded, localized to its call when the
 /// call is known.
@@ -92,6 +95,15 @@ pub fn resolve_data_sources(
 /// policy. Runtime inputs are never read.
 pub fn load_fixed_data(
     module: &mut Module,
+    read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<(), DataError> {
+    load_fixed_data_for_dtype(module, Dtype::F64, read)
+}
+
+/// Load selected data and check its domain at the requested execution precision.
+pub fn load_fixed_data_for_dtype(
+    module: &mut Module,
+    dtype: Dtype,
     mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Result<(), DataError> {
     let inputs: HashSet<Symbol> = binding(module, "inputs")
@@ -155,10 +167,20 @@ pub fn load_fixed_data(
             let ty = module
                 .type_of(node)
                 .ok_or_else(|| fail("unresolved data type".into()))?;
-            let value = selected_value(module, &datum, ty)
+            let set = module
+                .valueset_of(node)
+                .ok_or_else(|| fail("unresolved data domain".into()))?;
+            let value = selected_value(module, &datum, ty, set)
                 .map_err(fail)?
                 .validated(module, node)
                 .map_err(fail)?;
+            if matches!(dtype, Dtype::F32) {
+                let mut rounded = value.clone();
+                round_to_f32(&mut rounded).map_err(fail)?;
+                rounded
+                    .validated(module, node)
+                    .map_err(|e| fail(format!("Float32 conversion: {e}")))?;
+            }
             let value = value.alloc(module)?;
             replacements.insert(node, value);
         } else {
@@ -177,12 +199,72 @@ pub fn load_fixed_data(
     Ok(())
 }
 
-fn selected_value(module: &Module, datum: &Datum, ty: &Type) -> Result<Constant, String> {
+fn round_to_f32(value: &mut Constant) -> Result<(), String> {
+    fn rounded(x: f64) -> Result<f32, String> {
+        let y = x as f32;
+        if x.is_finite() && y.is_infinite() {
+            return Err(format!("value {x} exceeds the Float32 range"));
+        }
+        Ok(y)
+    }
+    match value {
+        Constant::Real(x) => *value = Constant::Real32(rounded(*x)?),
+        Constant::Complex(x, y) => {
+            *x = f64::from(rounded(*x)?);
+            *y = f64::from(rounded(*y)?);
+        }
+        Constant::Array { data, .. } => match data {
+            ArrayData::Real(xs) => {
+                *data =
+                    ArrayData::Real32(xs.iter().copied().map(rounded).collect::<Result<_, _>>()?);
+            }
+            ArrayData::Complex(xs) => {
+                for (x, y) in std::sync::Arc::make_mut(xs) {
+                    *x = f64::from(rounded(*x)?);
+                    *y = f64::from(rounded(*y)?);
+                }
+            }
+            ArrayData::Values(xs) => xs.iter_mut().try_for_each(round_to_f32)?,
+            _ => {}
+        },
+        Constant::Table(fields) | Constant::Record(fields) => {
+            for (_, field) in fields {
+                round_to_f32(field)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn element_set(set: &ValueSet) -> &ValueSet {
+    match set {
+        ValueSet::CartPow(elem, _) => elem,
+        ValueSet::StdSimplex(_) => &ValueSet::NonNegReals,
+        _ => set,
+    }
+}
+
+fn field_set(set: &ValueSet, name: Symbol) -> &ValueSet {
+    if let ValueSet::RecordSet(fields) = set
+        && let Some((_, field)) = fields.iter().find(|(key, _)| *key == name)
+    {
+        return field;
+    }
+    &ValueSet::Unknown
+}
+
+fn selected_value(
+    module: &Module,
+    datum: &Datum,
+    ty: &Type,
+    set: &ValueSet,
+) -> Result<Constant, String> {
     if let Datum::Unreadable(reason) = datum {
         return Err(reason.clone());
     }
     match ty {
-        Type::Scalar(scalar) => scalar_value(datum, *scalar),
+        Type::Scalar(scalar) => scalar_value(datum, *scalar, set),
         Type::Array { shape, elem } => {
             let dims = shape
                 .iter()
@@ -208,7 +290,7 @@ fn selected_value(module: &Module, datum: &Datum, ty: &Type) -> Result<Constant,
                     shape,
                     data: leaves,
                 } => tensor_prefix(module, shape, leaves, &dims, elem, &mut data)?,
-                datum => array_prefix(module, datum, &dims, dims.len(), elem, &mut data)?,
+                datum => array_prefix(module, datum, &dims, dims.len(), elem, set, &mut data)?,
             }
             Ok(Constant::Array {
                 shape: dims,
@@ -218,11 +300,12 @@ fn selected_value(module: &Module, datum: &Datum, ty: &Type) -> Result<Constant,
         Type::Record(fields) => fields
             .iter()
             .map(|(name, ty)| {
+                let domain = field_set(element_set(set), *name);
                 let name = module.resolve(*name);
                 let field = datum
                     .field(name)
                     .ok_or_else(|| format!("missing field `{name}`"))?;
-                Ok((name.into(), selected_value(module, field, ty)?))
+                Ok((name.into(), selected_value(module, field, ty, domain)?))
             })
             .collect::<Result<_, _>>()
             .map(Constant::Record),
@@ -235,6 +318,7 @@ fn selected_value(module: &Module, datum: &Datum, ty: &Type) -> Result<Constant,
             columns
                 .iter()
                 .map(|(name, ty)| {
+                    let domain = field_set(element_set(set), *name);
                     let name = module.resolve(*name);
                     let transposed;
                     let field = match rows {
@@ -259,7 +343,15 @@ fn selected_value(module: &Module, datum: &Datum, ty: &Type) -> Result<Constant,
                         shape: vec![*nrows].into(),
                         elem: Box::new(ty.clone()),
                     };
-                    Ok((name.into(), selected_value(module, field, &column)?))
+                    Ok((
+                        name.into(),
+                        selected_value(
+                            module,
+                            field,
+                            &column,
+                            &ValueSet::CartPow(Box::new(domain.clone()), *nrows),
+                        )?,
+                    ))
                 })
                 .collect::<Result<_, _>>()
                 .map(Constant::Table)
@@ -273,7 +365,7 @@ fn selected_value(module: &Module, datum: &Datum, ty: &Type) -> Result<Constant,
 /// number with a fraction or exponent, a delimited cell) is decided by its value:
 /// an integral value is an integer, and `true`/`false` read as 1 and 0 in a
 /// numeric set.
-fn scalar_value(datum: &Datum, kind: ScalarType) -> Result<Constant, String> {
+fn scalar_value(datum: &Datum, kind: ScalarType, set: &ValueSet) -> Result<Constant, String> {
     match (datum, kind) {
         (Datum::Real(_) | Datum::Real32(_), ScalarType::Integer | ScalarType::Boolean) => {
             return Err("a real value where the declared set holds integers or booleans".into());
@@ -288,10 +380,10 @@ fn scalar_value(datum: &Datum, kind: ScalarType) -> Result<Constant, String> {
         Datum::Int(i) => Ok(Constant::Integer(*i)),
         Datum::Real(x) => Ok(Constant::Real(*x)),
         Datum::Real32(x) => Ok(Constant::Real32(*x)),
-        Datum::Number(x) => untyped_number(*x, kind, || format!("value {x}")),
+        Datum::Number(x) => untyped_number(x, kind, set, || format!("value {x}")),
         Datum::Null => Err("a value is missing".into()),
         Datum::Tensor { shape, data } if shape.is_empty() => {
-            scalar_value(&data.get(0).ok_or("expected a scalar")?, kind)
+            scalar_value(&data.get(0).ok_or("expected a scalar")?, kind, set)
         }
         Datum::Text(cell) => {
             if cell.eq_ignore_ascii_case("true") || cell.eq_ignore_ascii_case("false") {
@@ -300,36 +392,83 @@ fn scalar_value(datum: &Datum, kind: ScalarType) -> Result<Constant, String> {
             if kind == ScalarType::Boolean {
                 return Err(format!("cell `{cell}` is not `true` or `false`"));
             }
-            if let Ok(i) = cell.parse::<i64>() {
-                return Ok(Constant::Integer(i));
-            }
-            match cell.parse::<f64>() {
-                Ok(x) if !x.is_nan() => untyped_number(x, kind, || format!("cell `{cell}`")),
-                _ => Err(format!("cell `{cell}` is not a value of its declared set")),
-            }
+            untyped_number(cell, kind, set, || format!("cell `{cell}`"))
         }
         _ => Err("expected a scalar".into()),
     }
 }
 
-/// An untyped number: an integer set takes it only when it is exactly integral.
 fn untyped_number(
-    x: f64,
+    text: &str,
     kind: ScalarType,
-    shown: impl Fn() -> String,
+    set: &ValueSet,
+    shown: impl FnOnce() -> String,
 ) -> Result<Constant, String> {
-    match kind {
-        ScalarType::Boolean => Err(format!("{} is not a boolean", shown())),
-        ScalarType::Integer => {
-            // `i64::MAX as f64` rounds up to 2^63, which is outside int64.
-            if x.fract() == 0.0 && x >= i64::MIN as f64 && x < i64::MAX as f64 {
-                Ok(Constant::Integer(x as i64))
+    if kind == ScalarType::Boolean {
+        return Err(format!("{} is not a boolean", shown()));
+    }
+    let Some(x) = text.parse::<f64>().ok().filter(|x| !x.is_nan()) else {
+        return Err(format!("{} is not a value of its declared set", shown()));
+    };
+    let magnitude = text.trim_start_matches(['+', '-']);
+    let explicit_infinity =
+        magnitude.eq_ignore_ascii_case("inf") || magnitude.eq_ignore_ascii_case("infinity");
+    if kind == ScalarType::Integer {
+        if explicit_infinity {
+            return Err(format!("{} is not an integer", shown()));
+        }
+        if let Ok(i) = text.parse() {
+            return Ok(Constant::Integer(i));
+        }
+        let (digits, places) = parts(text);
+        if digits.is_empty() {
+            return Ok(Constant::Integer(0));
+        }
+        let places = places.unwrap_or(if x == 0.0 { i64::MIN } else { i64::MAX });
+        if places < digits.len() as i64 {
+            return Err(format!("{} is not an integer", shown()));
+        }
+        if places <= 19 {
+            let mut integer = if text.starts_with('-') {
+                String::from("-")
             } else {
-                Err(format!("{} is not an integer", shown()))
+                String::new()
+            };
+            integer.push_str(&digits);
+            integer.extend(std::iter::repeat_n('0', places as usize - digits.len()));
+            if let Ok(i) = integer.parse() {
+                return Ok(Constant::Integer(i));
             }
         }
-        _ => Ok(Constant::Real(x)),
+        return Err(format!("integer {text} exceeds int64"));
     }
+    if x.is_infinite() && !explicit_infinity {
+        return Err(format!("{} exceeds the Float64 range", shown()));
+    }
+    // A correctly rounded value can cross a closed bound only by landing on it.
+    if x == 0.0 && !parts(text).0.is_empty() {
+        if x.is_sign_negative()
+            && matches!(
+                set,
+                ValueSet::UnitInterval | ValueSet::NonNegReals | ValueSet::PosReals
+            )
+        {
+            return Err(format!("{} is outside {set}", shown()));
+        }
+        if matches!(set, ValueSet::PosReals) {
+            return Err(format!(
+                "Float64 conversion of {} is outside {set}",
+                shown()
+            ));
+        }
+    }
+    if x == 1.0 && matches!(set, ValueSet::UnitInterval) {
+        let (digits, places) = parts(text);
+        if places == Some(1) && digits.len() > 1 {
+            return Err(format!("{} is outside {set}", shown()));
+        }
+    }
+    Ok(Constant::Real(x))
 }
 
 /// Fill `data` from nested lists in row-major order. §07 lets a vector read its
@@ -340,10 +479,11 @@ fn array_prefix(
     shape: &[u32],
     rank: usize,
     elem: &Type,
+    set: &ValueSet,
     data: &mut Entries,
 ) -> Result<(), String> {
     let Some((&n, rest)) = shape.split_first() else {
-        data.push(selected_value(module, datum, elem)?);
+        data.push(selected_value(module, datum, elem, set)?);
         return Ok(());
     };
     let available = match datum {
@@ -371,13 +511,13 @@ fn array_prefix(
     match datum {
         Datum::List(values) => {
             for value in &values[..n as usize] {
-                array_prefix(module, value, rest, rank, elem, data)?;
+                array_prefix(module, value, rest, rank, elem, element_set(set), data)?;
             }
         }
         Datum::Leaves(values) => {
             for i in 0..n as usize {
                 let value = values.get(i).expect("index below len");
-                array_prefix(module, &value, rest, rank, elem, data)?;
+                array_prefix(module, &value, rest, rank, elem, element_set(set), data)?;
             }
         }
         _ => unreachable!("checked above"),
@@ -413,7 +553,7 @@ fn tensor_prefix(
         let leaf = leaves
             .get(i)
             .ok_or("the tensor holds fewer leaves than its shape")?;
-        data.push(selected_value(module, &leaf, elem)?);
+        data.push(selected_value(module, &leaf, elem, &ValueSet::Unknown)?);
     }
     Ok(())
 }

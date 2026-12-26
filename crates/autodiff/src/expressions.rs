@@ -392,6 +392,9 @@ fn nested(module: &Module, occurrences: &[(NodeId, Option<NodeId>)]) -> HashSet<
         .map(|&(site, _)| site)
         .filter(|&site| is_product(module, site))
         .collect();
+    if products.len() < 2 {
+        return HashSet::new();
+    }
     let operands = |site: NodeId| {
         let Node::Call(call) = module.node(site) else {
             unreachable!()

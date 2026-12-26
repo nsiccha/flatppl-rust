@@ -569,18 +569,18 @@ y2 = draw(Normal(mu = z, sigma = 1.3))
     }
 }
 
-// Absorbing the draws before function reification gives a closed kernel whose
-// law is the same correlated record law.
 #[test]
 fn a_reified_shared_latent_record_reaches_the_same_joint_law() {
     let model = "\
-z = draw(Normal(mu = 0.0, sigma = 1.0))
+mu = elementof(reals)
+z = draw(Normal(mu = mu, sigma = 1.0))
 y1 = draw(Normal(mu = z, sigma = 1.0))
 y2 = draw(Normal(mu = z, sigma = 1.0))
 ";
+    let fixed = model.replace("mu = elementof(reals)", "mu = 0.0");
     let plain = pir_binding(
         &pir(&format!(
-            "{model}lp = logdensityof(lawof(record(y1 = y1, y2 = y2)), \
+            "{fixed}lp = logdensityof(lawof(record(y1 = y1, y2 = y2)), \
              record(y1 = 0.5, y2 = 0.7))"
         )),
         "lp",
@@ -590,11 +590,11 @@ y2 = draw(Normal(mu = z, sigma = 1.0))
         "the plain spelling must be the joint, or the parity below proves nothing:\n{plain}"
     );
     for query in [
-        // Named closed reification.
-        "M = functionof(lawof(record(y1 = y1, y2 = y2)))\n\
-         lp = logdensityof(M, record(y1 = 0.5, y2 = 0.7))",
+        // Named reification.
+        "M = functionof(lawof(record(y1 = y1, y2 = y2)), mu = mu)\n\
+         lp = logdensityof(M(mu = 0.0), record(y1 = 0.5, y2 = 0.7))",
         // Inline.
-        "lp = logdensityof(functionof(lawof(record(y1 = y1, y2 = y2))), \
+        "lp = logdensityof(functionof(lawof(record(y1 = y1, y2 = y2)), mu = mu)(mu = 0.0), \
          record(y1 = 0.5, y2 = 0.7))",
     ] {
         let lp = pir_binding(&pir(&format!("{model}{query}")), "lp");

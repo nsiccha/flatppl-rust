@@ -240,7 +240,7 @@ fn portable_rule_masks_reach_the_measure_lowering_front_end() {
 
 #[cfg(feature = "stablehlo")]
 #[test]
-fn stablehlo_rule_masks_reach_the_cpu_scan_demand_planner() {
+fn stablehlo_rule_masks_reach_the_scan_demand_planner() {
     // Twelve steps keep the scans in a loop on the CPU target.
     let source = r#"seed = external(cartpow(reals, 2))
 xs = external(cartpow(reals, 12))
@@ -295,7 +295,13 @@ outputs = (terminal[12], histories.wanted)
     assert_eq!(signature(&regular), signature(&all_kept));
 
     let gpu = emit("gpu", None);
-    assert_eq!(gpu, emit("gpu", Some("ruleset:scan-demand")));
+    let gpu_full = emit("gpu", Some("ruleset:scan-demand"));
+    // The vector carry needs a loop even on GPU. Scalar affine scans
+    // retain the parallel prefix lowering.
+    assert!(gpu.contains("tensor<1x2xf64>"));
+    assert!(!gpu.contains("tensor<12x2xf64>"));
+    assert!(gpu_full.contains("tensor<12x2xf64>"));
+    assert_eq!(signature(&gpu), signature(&gpu_full));
     assert_eq!(regular, emit("cpu", None));
 }
 

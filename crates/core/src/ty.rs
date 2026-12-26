@@ -127,28 +127,42 @@ pub enum Type {
 impl Type {
     /// Real derivative coordinates, preserving tuple positions and ordered real fields.
     pub fn tangent_components(&self) -> Option<Type> {
+        self.components(false)
+    }
+
+    /// The host query ABI can also pair complex coordinates with complex
+    /// sensitivities under the real inner product. Keep language tangents real.
+    pub fn query_tangent_components(&self) -> Option<Type> {
+        self.components(true)
+    }
+
+    fn components(&self, complex: bool) -> Option<Type> {
         match self {
+            Type::Scalar(ScalarType::Complex) if complex => Some(self.clone()),
             Type::Scalar(ScalarType::Real) => Some(self.clone()),
             Type::Array { shape, elem } => Some(Type::Array {
                 shape: shape.clone(),
-                elem: Box::new(elem.tangent_components()?),
+                elem: Box::new(elem.components(complex)?),
             }),
             Type::TVector { len, elem } => Some(Type::TVector {
                 len: *len,
-                elem: Box::new(elem.tangent_components()?),
+                elem: Box::new(elem.components(complex)?),
             }),
-            Type::Record(fields) => Some(Type::Record(Self::tangent_fields(fields)?)),
+            Type::Record(fields) => Some(Type::Record(Self::tangent_fields(fields, complex)?)),
             Type::Table { columns, nrows } => Some(Type::Table {
-                columns: Self::tangent_fields(columns)?,
+                columns: Self::tangent_fields(columns, complex)?,
                 nrows: *nrows,
             }),
             Type::Tuple(parts) => Some(Type::Tuple(
                 parts
                     .iter()
-                    .map(Type::tuple_tangent_component)
+                    .map(|ty| {
+                        ty.components(complex)
+                            .or_else(|| ty.discrete_zero_components())
+                    })
                     .collect::<Option<Box<[_]>>>()?,
             )),
-            Type::Tangent(inner) | Type::Cotangent(inner) => inner.tangent_components(),
+            Type::Tangent(inner) | Type::Cotangent(inner) => inner.components(complex),
             _ => None,
         }
     }
@@ -159,11 +173,11 @@ impl Type {
             .or_else(|| self.discrete_zero_components())
     }
 
-    fn tangent_fields(fields: &[(Symbol, Type)]) -> Option<Box<[(Symbol, Type)]>> {
+    fn tangent_fields(fields: &[(Symbol, Type)], complex: bool) -> Option<Box<[(Symbol, Type)]>> {
         fields
             .iter()
             .filter(|(_, ty)| !ty.is_discrete())
-            .map(|(name, ty)| Some((*name, ty.tangent_components()?)))
+            .map(|(name, ty)| Some((*name, ty.components(complex)?)))
             .collect()
     }
 
@@ -358,6 +372,8 @@ impl ValueSet {
     pub fn of_literal(s: &crate::Scalar) -> Self {
         use crate::Scalar;
         match s {
+            Scalar::BigInt(_) => ValueSet::PosIntegers,
+            Scalar::Decimal(_) => ValueSet::PosReals,
             Scalar::Int(n) if *n > 0 => ValueSet::PosIntegers,
             Scalar::Int(n) if *n == 0 => ValueSet::NonNegIntegers,
             Scalar::Int(_) => ValueSet::Integers,

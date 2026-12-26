@@ -143,7 +143,7 @@ fn typed(module: &mut Module, result: NodeId, expected: &Type) -> Option<()> {
 
 /// The state of one scan step.
 enum State {
-    /// A real scalar or fixed-shape real array.
+    /// A scalar or fixed-shape tensor of real or complex values.
     Value(Type),
     /// A record of such values.
     Record(Vec<(Symbol, Type)>),
@@ -195,9 +195,8 @@ fn init_promotes(init: &Type, state: &Type) -> bool {
     }
 }
 
-fn real_tensor(ty: &Type) -> bool {
-    tensor::real_shape_of(ty)
-        .is_some_and(|shape| shape.iter().all(|dim| matches!(dim, Dim::Static(_))))
+fn scan_tensor(ty: &Type) -> bool {
+    tensor::tangent_axes_of(ty).is_some_and(tensor::fixed)
 }
 
 impl Scan {
@@ -250,10 +249,10 @@ impl Scan {
             }
             _ => return None,
         };
-        let leaves_real = match &state {
-            State::Value(ty) => real_tensor(ty),
-            State::Record(fields) => fields.iter().all(|(_, ty)| real_tensor(ty)),
-            State::Tuple(items) => items.iter().all(real_tensor),
+        let supported_state = match &state {
+            State::Value(ty) => scan_tensor(ty),
+            State::Record(fields) => fields.iter().all(|(_, ty)| scan_tensor(ty)),
+            State::Tuple(items) => items.iter().all(scan_tensor),
         };
         let element = match module.type_of(sequence)? {
             Type::Array { shape, elem } if **shape == [Dim::Static(length)] => (**elem).clone(),
@@ -263,7 +262,7 @@ impl Scan {
             } if *rows == length => Type::Record(columns.clone()),
             _ => return None,
         };
-        if length == 0 || !leaves_real || !init_promotes(module.type_of(initial)?, &row) {
+        if length == 0 || !supported_state || !init_promotes(module.type_of(initial)?, &row) {
             return None;
         }
         let (body, formals) = recurrence::callback(module, inputs, callback)?;
@@ -325,7 +324,7 @@ impl Scan {
     }
 
     fn check_sequence(&self, active: bool) -> Result<(), Error> {
-        if active && !real_tensor(&self.element) {
+        if active && !scan_tensor(&self.element) {
             return Err(Error::new(
                 Some(self.node),
                 "a scan over table rows cannot differentiate its rows",
@@ -592,7 +591,11 @@ impl Scan {
             .parameters
             .iter()
             .filter(|&&p| self.differentiable(m, p))
-            .map(|&p| m.type_of(p).cloned().ok_or_else(|| self.refused()))
+            .map(|&p| {
+                m.type_of(p)
+                    .and_then(record::tangent_type)
+                    .ok_or_else(|| self.refused())
+            })
             .collect::<Result<_, _>>()?;
         let mut body_fields = vec![(symbols.state, state_bar)];
         if let Some(carry_params) = carry_params {
@@ -634,8 +637,10 @@ impl Scan {
         let scan = emitter.primal(scan);
         let m = &mut emitter.module;
         let last = tensor::int(m, i64::from(self.length));
-        let state_series = field(m, scan, symbols.state);
-        let state = at(m, state_series, last);
+        // A terminal row needs only the carry, even for nested parameter
+        // records. Sequence derivatives also read the full item history.
+        let terminal = at(m, scan, last);
+        let state = field(m, terminal, symbols.state);
         let mut result = vec![Some(self.returned(m, state))];
         result.push(if sequence_active {
             let items = field(m, scan, symbols.time);
@@ -646,8 +651,7 @@ impl Scan {
         let params = if differentiable.is_empty() {
             None
         } else {
-            let series = field(m, scan, symbols.params);
-            Some(at(m, series, last))
+            Some(field(m, terminal, symbols.params))
         };
         let mut adjoints = differentiable.iter();
         for &parameter in &self.parameters {
@@ -663,7 +667,7 @@ impl Scan {
         Ok(result)
     }
 
-    /// A real zero of the (promoted) state type, in the scan's own state form.
+    /// A zero of the (promoted) state type, in the scan's own state form.
     fn state_zero(&self, module: &mut Module) -> NodeId {
         match &self.state {
             State::Value(ty) => zero_of(module, ty),
@@ -1068,10 +1072,28 @@ fn named(module: &mut Module, names: &[Symbol], values: &[NodeId]) -> NodeId {
     build_record(module, &fields)
 }
 
-/// A real zero of a real scalar or fixed-shape real array type.
+/// A zero with the type and axes of a scan cell.
 fn zero_of(module: &mut Module, ty: &Type) -> NodeId {
     let zero = module.alloc(Node::Lit(Scalar::Real(0.0)));
     module.set_type(zero, Type::Scalar(flatppl_core::ScalarType::Real));
+    if let Some(shape) = tensor::complex_axes_of(ty) {
+        let value = graph::call(module, BuiltinId::Complex, &[zero, zero]);
+        module.set_type(value, Type::Scalar(flatppl_core::ScalarType::Complex));
+        if shape.is_empty() {
+            return value;
+        }
+        let shape = shape
+            .iter()
+            .map(|dim| {
+                let Dim::Static(n) = dim else {
+                    unreachable!("fixed scan state")
+                };
+                tensor::int(module, i64::from(*n))
+            })
+            .collect::<Vec<_>>();
+        let dims = graph::call(module, BuiltinId::Vector, &shape);
+        return graph::call(module, BuiltinId::Fill, &[value, dims]);
+    }
     let Some(shape) = tensor::real_shape_of(ty) else {
         return zero;
     };

@@ -4,7 +4,9 @@ use super::super::multivariate::{dot, entry, real_shape, vector};
 use super::super::{
     Expr, Reducer, ReductionPolicy, call, map, materialize, num, op, operation, resolve,
 };
-use super::{Design, Regression, Term, collect, data_shape, fixed_column, normal_at_zero, setup};
+use super::{
+    Design, Regression, coefficients, collect, data_shape, fixed_column, normal_at_zero, setup,
+};
 use flatppl_core::{Module, Node, NodeId, Scalar};
 
 pub(super) fn collect_product(
@@ -30,11 +32,9 @@ pub(super) fn collect_product(
                 )
             };
             design
-                .terms
-                .extend(inner.terms.into_iter().map(|term| Term {
-                    column: scaled(term.column),
-                    coefficient: term.coefficient,
-                }));
+                .columns
+                .extend(inner.columns.into_iter().map(&mut scaled));
+            design.coefficients.extend(inner.coefficients);
             design.offsets.extend(
                 inner
                     .offsets
@@ -111,7 +111,7 @@ pub(super) fn score(
     sigma: NodeId,
     count: usize,
 ) -> Option<Expr> {
-    let p = design.terms.len();
+    let p = design.columns.len();
     if count <= 2 * (p + 1) {
         return None;
     }
@@ -125,11 +125,7 @@ pub(super) fn score(
             [response, map("mul", [num(sign), Expr::Node(offset)])],
         );
     }
-    let columns = design
-        .terms
-        .iter()
-        .map(|t| Expr::Node(t.column))
-        .chain([response]);
+    let columns = design.columns.into_iter().map(Expr::Node).chain([response]);
     let matrix = setup(m, op("colstack", [vector(columns)]));
     let r = setup(m, op("get", [op("qr", [matrix.clone()]), Expr::Text("R")]));
     magnitudes.push(op("maximum", [map("abs", [matrix])]));
@@ -157,12 +153,9 @@ pub(super) fn score(
     reducer
         .browser_checks
         .push(op("lt", [conditioning, num(1.0 / f64::EPSILON.sqrt())]));
-    let coefficients = vector(
-        design
-            .terms
-            .into_iter()
-            .map(|t| t.coefficient)
-            .chain([num(-1.0)]),
+    let coefficients = op(
+        "cat",
+        [coefficients(design.coefficients), vector([num(-1.0)])],
     );
     // Each compressed coordinate is an orthogonal projection. Work at the
     // per-row RMS scale so the triangular product cannot grow by sqrt(count)

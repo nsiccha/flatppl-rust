@@ -3,39 +3,37 @@
 //! `flatppl-data`. Decoding infers no FlatPPL shape. The declared value set
 //! selects and checks the value ([`crate::data`]).
 
-use std::collections::BTreeMap;
-
 use flatppl_data::safetensors::{self, TensorValues};
 use flatppl_data::{ColumnValues, Table};
-use serde::de::{Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::value::RawValue;
 
 /// A decoded source, before the declared value set selects from it.
 #[derive(Clone, Debug)]
-pub(crate) enum Datum {
+pub(crate) enum Datum<'a> {
     /// A missing cell: an empty delimited field, an Arrow null, a JSON null.
     Null,
     Bool(bool),
     Int(i64),
     Real(f64),
-    /// A JSON number written with a fraction or an exponent. JSON has one
-    /// number type, so its value, not its spelling, decides its set.
-    Number(f64),
+    /// A JSON number outside the compact integer representation or
+    /// with a sign on zero. Keep the token until its domain is known.
+    Number(&'a str),
     /// A binary32 (or narrower) value, kept at its source precision.
     Real32(f32),
     /// A delimited cell, parsed only once its scalar set is known.
     Text(String),
-    List(Vec<Datum>),
+    List(Vec<Datum<'a>>),
     /// A list of scalars of one kind, unboxed: the [`Datum::List`] of
-    /// those scalars at eight bytes or less per entry.
-    Leaves(Leaves),
-    /// A JSON object or a Safetensors record, fields in source order.
-    Map(Vec<(String, Datum)>),
+    /// those scalars without one enum per entry.
+    Leaves(Leaves<'a>),
+    /// A JSON object or a Safetensors record.
+    Map(Vec<(String, Datum<'a>)>),
     /// Named columns of a delimited or Arrow table.
-    Columns(Vec<(String, Datum)>),
+    Columns(Vec<(String, Datum<'a>)>),
     /// A Safetensors tensor: row-major leaves of a fixed shape.
     Tensor {
         shape: Vec<usize>,
-        data: Leaves,
+        data: Leaves<'a>,
     },
     /// A column no value set can select, with the reason. It refuses only when
     /// selected.
@@ -44,172 +42,41 @@ pub(crate) enum Datum {
 
 /// Scalars of one kind; entry `i` reads as the scalar [`Datum`] of that kind.
 #[derive(Clone, Debug)]
-pub(crate) enum Leaves {
+pub(crate) enum Leaves<'a> {
     Bool(Vec<bool>),
     Int(Vec<i64>),
     Real(Vec<f64>),
-    /// JSON numbers. A JSON list mixing integers and numbers holds its
-    /// integers here as the equal numbers when every one is exact in binary64.
-    Number(Vec<f64>),
+    /// Numeric JSON arrays borrow the original tokens. Selecting an integer
+    /// after a decimal must never round the integer through a float.
+    Number(Vec<&'a RawValue>),
     Real32(Vec<f32>),
 }
 
-impl Leaves {
+impl<'a> Leaves<'a> {
     pub(crate) fn len(&self) -> usize {
         match self {
             Leaves::Bool(v) => v.len(),
             Leaves::Int(v) => v.len(),
-            Leaves::Real(v) | Leaves::Number(v) => v.len(),
+            Leaves::Real(v) => v.len(),
+            Leaves::Number(v) => v.len(),
             Leaves::Real32(v) => v.len(),
         }
     }
 
-    pub(crate) fn get(&self, i: usize) -> Option<Datum> {
+    pub(crate) fn get(&self, i: usize) -> Option<Datum<'a>> {
         Some(match self {
             Leaves::Bool(v) => Datum::Bool(*v.get(i)?),
             Leaves::Int(v) => Datum::Int(*v.get(i)?),
             Leaves::Real(v) => Datum::Real(*v.get(i)?),
-            Leaves::Number(v) => Datum::Number(*v.get(i)?),
+            Leaves::Number(v) => json_number(v.get(i)?.get()),
             Leaves::Real32(v) => Datum::Real32(*v.get(i)?),
         })
     }
 }
 
-/// Integers up to this magnitude are exact in binary64.
-const EXACT_INT: i64 = 1 << 53;
-
-/// A list being decoded: unboxed while its entries are scalars of one kind.
-enum ListBuilder {
-    Leaves(Leaves),
-    General(Vec<Datum>),
-}
-
-impl ListBuilder {
-    fn push(&mut self, item: Datum) {
-        let leaves = match self {
-            ListBuilder::General(items) => {
-                items.push(item);
-                return;
-            }
-            ListBuilder::Leaves(leaves) => leaves,
-        };
-        match (leaves, item) {
-            (Leaves::Bool(v), Datum::Bool(b)) => v.push(b),
-            (Leaves::Int(v), Datum::Int(i)) => v.push(i),
-            (Leaves::Number(v), Datum::Number(x)) => v.push(x),
-            (Leaves::Number(v), Datum::Int(i)) if (-EXACT_INT..=EXACT_INT).contains(&i) => {
-                v.push(i as f64);
-            }
-            (Leaves::Int(v), Datum::Number(x))
-                if v.iter().all(|i| (-EXACT_INT..=EXACT_INT).contains(i)) =>
-            {
-                let mut numbers: Vec<f64> = v.iter().map(|&i| i as f64).collect();
-                numbers.push(x);
-                *self = ListBuilder::Leaves(Leaves::Number(numbers));
-            }
-            (leaves, item) => {
-                let mut items: Vec<Datum> = (0..leaves.len())
-                    .map(|i| leaves.get(i).expect("index below len"))
-                    .collect();
-                items.push(item);
-                *self = ListBuilder::General(items);
-            }
-        }
-    }
-
-    fn finish(self) -> Datum {
-        match self {
-            ListBuilder::Leaves(leaves) => Datum::Leaves(leaves),
-            ListBuilder::General(items) => Datum::List(items),
-        }
-    }
-}
-
-/// Decodes JSON straight into a [`Datum`], with no intermediate document tree.
-struct JsonDatum;
-
-impl<'de> Visitor<'de> for JsonDatum {
-    type Value = Datum;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("a JSON value")
-    }
-
-    fn visit_unit<E>(self) -> Result<Datum, E> {
-        Ok(Datum::Null)
-    }
-
-    fn visit_bool<E>(self, b: bool) -> Result<Datum, E> {
-        Ok(Datum::Bool(b))
-    }
-
-    fn visit_i64<E>(self, i: i64) -> Result<Datum, E> {
-        Ok(Datum::Int(i))
-    }
-
-    fn visit_u64<E>(self, u: u64) -> Result<Datum, E> {
-        Ok(match i64::try_from(u) {
-            Ok(i) => Datum::Int(i),
-            Err(_) => Datum::Unreadable(format!("integer {u} exceeds int64")),
-        })
-    }
-
-    fn visit_f64<E>(self, x: f64) -> Result<Datum, E> {
-        Ok(Datum::Number(x))
-    }
-
-    // JSON types its values, and a string is not a number.
-    fn visit_str<E>(self, s: &str) -> Result<Datum, E> {
-        Ok(Datum::Unreadable(format!(
-            "JSON string {s:?} is not a number or a boolean"
-        )))
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Datum, A::Error> {
-        let mut list = None::<ListBuilder>;
-        while let Some(item) = seq.next_element_seed(JsonSeed)? {
-            match &mut list {
-                Some(list) => list.push(item),
-                None => {
-                    list = Some(match item {
-                        Datum::Bool(b) => ListBuilder::Leaves(Leaves::Bool(vec![b])),
-                        Datum::Int(i) => ListBuilder::Leaves(Leaves::Int(vec![i])),
-                        Datum::Number(x) => ListBuilder::Leaves(Leaves::Number(vec![x])),
-                        item => ListBuilder::General(vec![item]),
-                    })
-                }
-            }
-        }
-        Ok(list.map_or(Datum::List(Vec::new()), ListBuilder::finish))
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Datum, A::Error> {
-        // Fields in key order, a repeated key keeping its last value, as a
-        // JSON object document reads.
-        // A tree keeps insertion logarithmic even when keys arrive in reverse
-        // order; inserting into a sorted vector would shift every earlier field.
-        let mut fields = BTreeMap::new();
-        while let Some(key) = map.next_key::<String>()? {
-            let value = map.next_value_seed(JsonSeed)?;
-            fields.insert(key, value);
-        }
-        Ok(Datum::Map(fields.into_iter().collect()))
-    }
-}
-
-struct JsonSeed;
-
-impl<'de> serde::de::DeserializeSeed<'de> for JsonSeed {
-    type Value = Datum;
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Datum, D::Error> {
-        deserializer.deserialize_any(JsonDatum)
-    }
-}
-
-impl Datum {
+impl<'a> Datum<'a> {
     /// The named entry of a record-like datum.
-    pub(crate) fn field(&self, name: &str) -> Option<&Datum> {
+    pub(crate) fn field(&self, name: &str) -> Option<&Datum<'a>> {
         match self {
             Datum::Map(fields) | Datum::Columns(fields) => {
                 fields.iter().find(|(n, _)| n == name).map(|(_, v)| v)
@@ -255,16 +122,11 @@ pub(crate) fn format(source: &str) -> Result<Format, String> {
 }
 
 /// Decode `bytes` in `format`.
-pub(crate) fn decode(format: Format, bytes: &[u8]) -> Result<Datum, String> {
+pub(crate) fn decode(format: Format, bytes: &[u8]) -> Result<Datum<'_>, String> {
     match format {
-        Format::Json => {
-            let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-            let datum = deserializer
-                .deserialize_any(JsonDatum)
-                .and_then(|datum| deserializer.end().map(|()| datum))
-                .map_err(|e| format!("JSON: {e}"))?;
-            Ok(datum)
-        }
+        Format::Json => serde_json::from_slice(bytes)
+            .and_then(|v| json_datum(v, 0))
+            .map_err(|e| format!("JSON: {e}")),
         Format::Csv => flatppl_data::read_csv(bytes)
             .map(text_columns)
             .map_err(|e| e.0),
@@ -280,8 +142,62 @@ pub(crate) fn decode(format: Format, bytes: &[u8]) -> Result<Datum, String> {
     }
 }
 
+// Keep numeric tokens intact until selection. In particular JSON -0 must
+// survive when the requested column holds reals.
+fn json_datum(json: &RawValue, depth: usize) -> serde_json::Result<Datum<'_>> {
+    use serde::de::Error;
+    if depth >= 128 {
+        return Err(serde_json::Error::custom("recursion limit exceeded"));
+    }
+    let text = json.get();
+    Ok(match text.as_bytes()[0] {
+        b'n' => Datum::Null,
+        b't' | b'f' => Datum::Bool(text == "true"),
+        b'"' => Datum::Unreadable(format!("JSON string {text} is not a number or a boolean")),
+        b'[' => {
+            let items = serde_json::from_str::<Vec<&RawValue>>(text)?;
+            if !items.is_empty()
+                && items
+                    .iter()
+                    .all(|v| matches!(v.get().as_bytes()[0], b'-' | b'0'..=b'9'))
+            {
+                Datum::Leaves(Leaves::Number(items))
+            } else if !items.is_empty() && items.iter().all(|v| matches!(v.get(), "true" | "false"))
+            {
+                Datum::Leaves(Leaves::Bool(
+                    items.iter().map(|v| v.get() == "true").collect(),
+                ))
+            } else {
+                Datum::List(
+                    items
+                        .into_iter()
+                        .map(|v| json_datum(v, depth + 1))
+                        .collect::<Result<_, _>>()?,
+                )
+            }
+        }
+        b'{' => Datum::Map(
+            serde_json::from_str::<std::collections::BTreeMap<String, &RawValue>>(text)?
+                .into_iter()
+                .map(|(k, v)| Ok((k, json_datum(v, depth + 1)?)))
+                .collect::<serde_json::Result<_>>()?,
+        ),
+        _ => json_number(text),
+    })
+}
+
+fn json_number(text: &str) -> Datum<'_> {
+    if text != "-0"
+        && let Ok(i) = text.parse()
+    {
+        Datum::Int(i)
+    } else {
+        Datum::Number(text)
+    }
+}
+
 /// Columns of text cells from a delimited source. An empty cell is missing.
-fn text_columns(table: flatppl_data::TextTable) -> Datum {
+fn text_columns(table: flatppl_data::TextTable) -> Datum<'static> {
     Datum::Columns(
         table
             .names
@@ -304,7 +220,7 @@ fn text_columns(table: flatppl_data::TextTable) -> Datum {
     )
 }
 
-fn arrow_columns(table: Table) -> Datum {
+fn arrow_columns(table: Table) -> Datum<'static> {
     let mut columns: Vec<(String, Datum)> = table
         .columns
         .into_iter()
@@ -355,7 +271,7 @@ fn arrow_columns(table: Table) -> Datum {
 }
 
 /// A Safetensors record tree, each tensor's leaves at their source kind.
-fn safetensors_entry(entry: safetensors::Entry) -> Datum {
+fn safetensors_entry(entry: safetensors::Entry) -> Datum<'static> {
     match entry {
         safetensors::Entry::Record(fields) => Datum::Map(
             fields

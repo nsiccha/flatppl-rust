@@ -3,12 +3,76 @@
 use super::multivariate::{dot, shared, vector};
 use super::{Expr, Factor, Reducer, call, fixed_values, map, materialize, num, op, resolve};
 use flatppl_core::{Dim, Module, Node, NodeId, Scalar, ScalarType, Symbol, Type};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 mod materialized;
 pub(super) use materialized::fold;
 
 const MAX_CATEGORIES: u32 = 1 << 24;
+
+/// Occupied (row, label) pairs in encounter order, with exact multiplicities.
+/// Compress only when at least half the observations are redundant.
+pub fn repeated_pairs(rows: &[i64], labels: &[i64]) -> Option<Vec<(i64, i64, u32)>> {
+    if rows.len() != labels.len() || !(64..=65_536).contains(&rows.len()) {
+        return None;
+    }
+    let mut positions = HashMap::new();
+    let mut pairs = Vec::new();
+    for (&i, &j) in rows.iter().zip(labels) {
+        let at = *positions.entry((i, j)).or_insert_with(|| {
+            pairs.push((i, j, 0));
+            pairs.len() - 1
+        });
+        pairs[at].2 += 1;
+        if 2 * pairs.len() > rows.len() {
+            return None;
+        }
+    }
+    Some(pairs)
+}
+
+// Count before reverse AD builds a cotangent for every selected row. Keep
+// the categorical kernel itself so its simplex and support checks survive.
+pub(super) fn selected(r: &Reducer, m: &mut Module, id: NodeId, f: &Factor) -> Option<Expr> {
+    use crate::fixed_values::fixed_indices;
+    use flatppl_core::{BuiltinId, ConstRef, graph};
+    if !matches!(m.resolve(f.constructor), "Categorical" | "Categorical0") {
+        return None;
+    }
+    let [mapped] = *call(m, id, "sum")?.args else {
+        return None;
+    };
+    let mapped = resolve(m, mapped, &r.boundary);
+    let [head, kernel, params, observed] = *call(m, mapped, "broadcast")?.args else {
+        return None;
+    };
+    if m.const_ref(head) != Some(ConstRef::Builtin(BuiltinId::BuiltinLogdensityof)) {
+        return None;
+    }
+    let params = resolve(m, params, &r.boundary);
+    let record = call(m, params, "broadcast")?;
+    let [record_head] = *record.args else {
+        return None;
+    };
+    let [(_, field)] = *f.parameters else {
+        return None;
+    };
+    let field = resolve(m, field, &r.boundary);
+    let gather = call(m, field, "get").or_else(|| call(m, field, "get0"))?;
+    let [table, ids] = *gather.args else {
+        return None;
+    };
+    let rows = fixed_indices(m, ids, &r.boundary)?;
+    let labels = fixed_indices(m, observed, &r.boundary)?;
+    let pairs = repeated_pairs(&rows, &labels)?;
+    let rows = materialize(m, vector(pairs.iter().map(|p| Expr::Integer(p.0))));
+    let labels = materialize(m, vector(pairs.iter().map(|p| Expr::Integer(p.1))));
+    let probs = graph::rebuild_with_children(m, field, &[table, rows]);
+    let params = graph::rebuild_with_children(m, params, &[record_head, probs]);
+    let cells = graph::call(m, BuiltinId::Broadcast, &[head, kernel, params, labels]);
+    let weights = vector(pairs.into_iter().map(|p| num(f64::from(p.2))));
+    Some(dot(weights, Expr::Node(cells)))
+}
 
 fn fixed_counts(
     values: Vec<f64>,

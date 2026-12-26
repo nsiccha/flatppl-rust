@@ -22,5 +22,5 @@ flatppl-formula = { path = "../formula", features = ["arrow"] }
 flatppl-data = { path = "../data", features = ["arrow-compression", "safetensors"] }
 flatppl-mathdoc = { path = "../mathdoc", default-features = false }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true

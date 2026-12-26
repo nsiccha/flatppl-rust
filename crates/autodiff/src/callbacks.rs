@@ -26,14 +26,14 @@ pub(super) fn legalize(
         module: &mut module,
         visited: HashSet::new(),
         rewritten: HashMap::new(),
-        splines: HashMap::new(),
+        expansions: HashMap::new(),
         inputs: &query.boundary.inputs,
         originals: Vec::new(),
     };
     walker.binding(query.output, 0);
-    let changed = !walker.originals.is_empty() || !walker.splines.is_empty();
-    let splines = walker.splines;
-    changed.then_some((module, splines))
+    let changed = !walker.originals.is_empty() || !walker.expansions.is_empty();
+    let expansions = walker.expansions;
+    changed.then_some((module, expansions))
 }
 
 pub(super) fn has_expansions(module: &Module) -> bool {
@@ -45,7 +45,12 @@ pub(super) fn has_expansions(module: &Module) -> bool {
         {
             return true;
         }
-        if normal_row_operands(module, id).is_some() || retained_spline(module, id).is_some() {
+        if let Some((BuiltinId::Get | BuiltinId::Get0 | BuiltinId::Ifelse, args, _)) = crate::pointwise_call(module, id)
+            && args.iter().any(|&arg| matches!(crate::pointwise_call(module, resolve_ref(module,arg).0), Some((BuiltinId::Invlogit | BuiltinId::Exp, ..)))) {
+            return true;
+        }
+        if normal_row_operands(module, id).is_some() || retained_spline(module, id).is_some()
+            || matches!(crate::pointwise_call(module, id), Some((BuiltinId::BuiltinLogdensityof,[tag,..],true)) if module.const_ref(*tag) == Some(ConstRef::Builtin(BuiltinId::Dist(DistId::MvNormal)))) {
             return true;
         }
         graph::expect_call(module, id, BuiltinId::Broadcast)
@@ -53,7 +58,7 @@ pub(super) fn has_expansions(module: &Module) -> bool {
             .is_some_and(|&head| {
                 let head = resolve_ref(module, head).0;
                 graph::expect_call(module, head, BuiltinId::Functionof).is_some()
-                    || matches!(module.const_ref(head), Some(ConstRef::Builtin(op)) if cumulative(op))
+                    || matches!(module.const_ref(head), Some(ConstRef::Builtin(op)) if cumulative(op) || matrix_map(op))
             })
     })
 }
@@ -70,7 +75,7 @@ pub(super) fn expand_graph(
         inputs,
         visited: HashSet::new(),
         rewritten: HashMap::new(),
-        splines: HashMap::new(),
+        expansions: HashMap::new(),
         originals: Vec::new(),
     };
     walker.expression(root, 0);
@@ -80,7 +85,7 @@ pub(super) fn expand_graph(
     walker
         .rewritten
         .retain(|original, expanded| original != expanded);
-    walker.rewritten.extend(walker.splines);
+    walker.rewritten.extend(walker.expansions);
     walker.rewritten
 }
 
@@ -88,7 +93,7 @@ struct Walker<'a> {
     module: &'a mut Module,
     visited: HashSet<BindingId>,
     rewritten: HashMap<NodeId, NodeId>,
-    splines: HashMap<NodeId, NodeId>,
+    expansions: HashMap<NodeId, NodeId>,
     inputs: &'a HashSet<BindingId>,
     originals: Vec<(BindingId, NodeId)>,
 }
@@ -137,7 +142,15 @@ impl Walker<'_> {
                     rebuilt
                 };
                 let replacement = lift_broadcast(self.module, self.inputs, current)
-                    .or_else(|| lift_matrix_vector_map(self.module, self.inputs, current))
+                    .map(|lift| match lift {
+                        Lift::Both(value) => value,
+                        Lift::Derivative(value) => {
+                            self.expansions.insert(current, value);
+                            current
+                        }
+                    })
+                    .or_else(|| selected_product(self.module, self.inputs, current))
+                    .or_else(|| selected_link(self.module, self.inputs, current))
                     .or_else(|| expand_static_cells(self.module, self.inputs, current))
                     .or_else(|| metric::lower(self.module, current))
                     .or_else(|| affine_scan::square_scan(self.module, self.inputs, current))
@@ -146,7 +159,7 @@ impl Walker<'_> {
                     .or_else(|| scan::canonical(self.module, self.inputs, current))
                     .unwrap_or(current);
                 if let Some(expanded) = expand_spline(self.module, replacement) {
-                    self.splines.insert(replacement, expanded);
+                    self.expansions.insert(replacement, expanded);
                 }
                 replacement
             }
@@ -270,16 +283,25 @@ fn lift_normal_rows(
     annotate_equivalent(scope.module, row.value, &expected)
 }
 
+pub(super) enum Lift {
+    Both(NodeId),
+    Derivative(NodeId),
+}
+
 pub(super) fn lift_broadcast(
     module: &mut Module,
     inputs: &HashSet<BindingId>,
     node: NodeId,
-) -> Option<NodeId> {
+) -> Option<Lift> {
     if let Some(result) = lift_normal_rows(module, inputs, node) {
-        return Some(result);
+        return Some(Lift::Both(result));
     }
     if packed_vectors(module, node).is_some() || packed_rows(module, node).is_some() {
         return None;
+    }
+    // Keep a shared matrix product intact before expanding the event into columns.
+    if let Some(result) = lift_matrix_vector_map(module, inputs, node) {
+        return Some(Lift::Both(result));
     }
     let call = graph::expect_call(module, node, BuiltinId::Broadcast)?.clone();
     let (&head, positional) = call.args.split_first()?;
@@ -323,7 +345,72 @@ pub(super) fn lift_broadcast(
         expand(scope.module, result, shape, elem)?.value
     };
     let result = annotate_equivalent(scope.module, result, &expected)?;
-    Some(bind_shared_terms(scope.module, result, &scope.shared))
+    let result = bind_shared_terms(scope.module, result, &scope.shared);
+    Some(if scope.retain_primal {
+        Lift::Derivative(result)
+    } else {
+        Lift::Both(result)
+    })
+}
+
+// A selected link still has a logit or log rate, even after its probability
+// rounds to zero. Never look through a declared input.
+fn selected_link(module: &mut Module, inputs: &HashSet<BindingId>, node: NodeId) -> Option<NodeId> {
+    let (op, args, mapped) = crate::pointwise_call(module, node)?;
+    let link = |id| {
+        let id = resolve_unpromoted(module, inputs, id)?;
+        let (f @ (BuiltinId::Exp | BuiltinId::Invlogit), &[x], _) =
+            crate::pointwise_call(module, id)?
+        else {
+            return None;
+        };
+        Some((f, x))
+    };
+    let (f, inner) = match (op, args) {
+        (BuiltinId::Get | BuiltinId::Get0, [values, ..]) if !mapped => {
+            let (f, x) = link(*values)?;
+            let mut args = args.to_vec();
+            args[0] = x;
+            (f, graph::call(module, op, &args))
+        }
+        (BuiltinId::Ifelse, &[cond, a, b]) => {
+            let (f, x, left) =
+                [(a, b, true), (b, a, false)]
+                    .into_iter()
+                    .find_map(|(branch, other, left)| {
+                        let (f, x) = link(branch)?;
+                        matches!(
+                            (f, module.node(other)),
+                            (
+                                BuiltinId::Exp,
+                                Node::Lit(Scalar::Real(1.0) | Scalar::Int(1))
+                            ) | (BuiltinId::Invlogit, Node::Lit(Scalar::Real(0.5)))
+                        )
+                        .then_some((f, x, left))
+                    })?;
+            let zero = crate::real(module, 0.0);
+            let args = if left {
+                [cond, x, zero]
+            } else {
+                [cond, zero, x]
+            };
+            let select = if mapped {
+                tensor::broadcast
+            } else {
+                graph::call
+            };
+            (f, select(module, op, &args))
+        }
+        _ => return None,
+    };
+    let apply = if tensor::real_shape(module, node)?.is_empty() {
+        graph::call
+    } else {
+        tensor::broadcast
+    };
+    let expected = module.type_of(node)?.clone();
+    let result = apply(module, f, &[inner]);
+    annotate_equivalent(module, result, &expected)
 }
 
 pub(super) fn annotate_equivalent(
@@ -460,6 +547,7 @@ struct Scope<'a> {
     lifted: HashMap<NodeId, Cell>,
     vectors: HashMap<NodeId, Event>,
     shared: HashSet<NodeId>,
+    retain_primal: bool,
 }
 
 impl Scope<'_> {
@@ -472,6 +560,7 @@ impl Scope<'_> {
             lifted: HashMap::new(),
             vectors: HashMap::new(),
             shared: HashSet::new(),
+            retain_primal: false,
         }
     }
 
@@ -1157,6 +1246,7 @@ impl Scope<'_> {
                     .push((*target, Operand::Scalar(operand.item(index)?)));
             }
             result.push(nested.expression(body)?);
+            self.retain_primal |= nested.retain_primal;
             self.shared.extend(nested.shared);
         }
         Some(Event {
@@ -1442,6 +1532,9 @@ impl Scope<'_> {
             }
             let probabilities = self.vector(probabilities)?.into_vector()?;
             let observation = self.expression(observation)?;
+            // The selected log probability gives the derivative. Only the
+            // original density checks every component of the simplex.
+            self.retain_primal = true;
             return self.categorical(observation, probabilities, base);
         }
         if self.module.const_ref(tag) == Some(ConstRef::Builtin(BuiltinId::Dirac))
@@ -1878,6 +1971,106 @@ fn held_matrix_argument(module: &Module, node: NodeId) -> Option<(NodeId, bool)>
     Some((node, false))
 }
 
+// Keep packed index buffers packed. The inverse map always indexes the new
+// product with one-based get, even when the source used get0.
+fn distinct_rows(module: &Module, indices: NodeId) -> Option<(Vec<i64>, Vec<i64>)> {
+    let mut ids = HashMap::new();
+    let mut rows = Vec::new();
+    let mut positions = Vec::new();
+    let mut add = |k| {
+        let position = ids.entry(k).or_insert_with(|| {
+            rows.push(k);
+            rows.len() as i64
+        });
+        positions.push(*position);
+    };
+    if let Node::Packed(flatppl_core::Packed::Int(xs)) = module.node(indices) {
+        for &k in xs.iter() {
+            add(k);
+        }
+    } else {
+        for &id in &graph::expect_call(module, indices, BuiltinId::Vector)?.args {
+            let Node::Lit(Scalar::Int(k)) = module.node(id) else {
+                return None;
+            };
+            add(*k);
+        }
+    }
+    Some((rows, positions))
+}
+
+// Select before multiplying when the consumer reads only a small subset
+// of the rows. The transpose then scatters into the narrow input instead
+// of forming a dense cotangent for every column of the product.
+fn selected_product(
+    module: &mut Module,
+    inputs: &HashSet<BindingId>,
+    node: NodeId,
+) -> Option<NodeId> {
+    let (op @ (BuiltinId::Get | BuiltinId::Get0), &[source, indices], false) =
+        crate::pointwise_call(module, node)?
+    else {
+        return None;
+    };
+    let (selected, cols) = tensor::nested_vector(module, node)?;
+    let source = resolve_unpromoted(module, inputs, source)?;
+    let (rows, _) = tensor::nested_vector(module, source)?;
+    if selected == 0 || selected > rows / 2 {
+        return None;
+    }
+    let product = packed_rows(module, source)?;
+    let [a, b] = *graph::expect_call(module, product, BuiltinId::Mul)?.args else {
+        return None;
+    };
+    let [Dim::Static(m), Dim::Static(inner)] = *tensor::real_shape(module, a)? else {
+        return None;
+    };
+    if m != rows
+        || inner >= cols
+        || tensor::real_shape(module, b)? != [Dim::Static(inner), Dim::Static(cols)]
+    {
+        return None;
+    }
+    let expected = module.type_of(node)?.clone();
+    let all = module.intern("all");
+    let all = module.alloc(Node::Const(all));
+    // Repeated fixed indices need only one product per distinct row.
+    let mut selected = selected;
+    let (indices, positions) = if matches!(module.node(indices), Node::Packed(_))
+        || graph::expect_call(module, indices, BuiltinId::Vector).is_some()
+    {
+        let (rows, positions) = distinct_rows(module, indices)?;
+        if rows.len() < positions.len() {
+            selected = rows.len() as u32;
+            let make = |module: &mut Module, values: Vec<i64>| {
+                if matches!(module.node(indices), Node::Packed(_)) {
+                    module.alloc_packed(flatppl_core::Packed::Int(values.into()))
+                } else {
+                    let items = values
+                        .into_iter()
+                        .map(|k| tensor::int(module, k))
+                        .collect::<Vec<_>>();
+                    graph::call(module, BuiltinId::Vector, &items)
+                }
+            };
+            (make(module, rows), Some(make(module, positions)))
+        } else {
+            (indices, None)
+        }
+    } else {
+        (indices, None)
+    };
+    let lhs = graph::call(module, op, &[a, indices, all]);
+    let small = graph::call(module, BuiltinId::Mul, &[lhs, b]);
+    let result = pack_rows(module, small, selected);
+    let result = if let Some(positions) = positions {
+        graph::call(module, BuiltinId::Get, &[result, positions])
+    } else {
+        result
+    };
+    annotate_equivalent(module, result, &expected)
+}
+
 fn multiply_rows(module: &mut Module, lhs: NodeId, matrix: NodeId, transposed: bool) -> NodeId {
     let rhs = if transposed {
         matrix
@@ -1931,6 +2124,13 @@ fn lift_matrix_vector_map(
     let vectors = args[vector_slot];
     let (count, inner) = tensor::nested_vector(module, vectors)?;
     if count != rows {
+        return None;
+    }
+    // Component lifting calculates a repeated product once, then broadcasts it.
+    if inner.max(cols) <= MAX_EXPLICIT_EVENT_WIDTH
+        && let Some(root) = resolve_unpromoted(module, inputs, vectors)
+        && graph::expect_call(module, root, BuiltinId::Fill).is_some()
+    {
         return None;
     }
     let repeated = args[matrix_slot];
@@ -2133,6 +2333,13 @@ pub(super) fn density_operands(module: &Module, node: NodeId) -> Option<DensityO
     })
 }
 
+fn matrix_map(op: BuiltinId) -> bool {
+    matches!(
+        op,
+        BuiltinId::Det | BuiltinId::Logabsdet | BuiltinId::LowerCholesky | BuiltinId::Inv
+    )
+}
+
 fn cumulative(name: BuiltinId) -> bool {
     matches!(
         name,
@@ -2153,7 +2360,12 @@ fn expand_static_cells(
     let expected = module.type_of(node)?.clone();
     let length = match tensor::real_shape_of(&expected) {
         Some([Dim::Static(length)]) => *length,
-        _ => tensor::nested_vector_type(&expected)?.0,
+        _ => {
+            let ([Dim::Static(n)], _) = tensor::array_of_arrays(&expected)? else {
+                return None;
+            };
+            *n
+        }
     };
     if !(1..=MAX_EXPLICIT_CELLS).contains(&length) {
         return None;
@@ -2162,11 +2374,47 @@ fn expand_static_cells(
     let (&head, args) = call.args.split_first()?;
     let head = resolve_unpromoted(module, inputs, head)?;
     let mut cells = Vec::with_capacity(length as usize);
-    if let Some(ConstRef::Builtin(op)) = module.const_ref(head) {
+    if module.const_ref(head) == Some(ConstRef::Builtin(BuiltinId::BuiltinLogdensityof)) {
+        let [tag, params, observation] = *args else {
+            return None;
+        };
+        if module.const_ref(tag) != Some(ConstRef::Builtin(BuiltinId::Dist(DistId::MvNormal))) {
+            return None;
+        }
+        let params = resolve_unpromoted(module, inputs, params)?;
+        let record = graph::expect_call(module, params, BuiltinId::Broadcast)?;
+        let [f] = *record.args else { return None };
+        if module.const_ref(f) != Some(ConstRef::Builtin(BuiltinId::Record)) {
+            return None;
+        }
+        let fields = record.named.clone();
+        for index in 0..length {
+            let params = fields
+                .iter()
+                .map(|field| {
+                    Some((
+                        field.name,
+                        pick_cell(module, inputs, field.value, index, length)?,
+                    ))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let row = graph::build_record(module, &params);
+            let value = pick_cell(module, inputs, observation, index, length)?;
+            cells.push(graph::call(
+                module,
+                BuiltinId::BuiltinLogdensityof,
+                &[tag, row, value],
+            ));
+        }
+    } else if let Some(ConstRef::Builtin(op)) = module.const_ref(head) {
         let [operand] = *args else {
             return None;
         };
-        if !cumulative(op) || !call.named.is_empty() {
+        let matrix_cells = matrix_map(op)
+            && module
+                .type_of(operand)
+                .is_some_and(|ty| tensor::vector_of_arrays(ty).is_some());
+        if (!cumulative(op) && !matrix_cells) || !call.named.is_empty() {
             return None;
         }
         for index in 0..length {
@@ -2329,4 +2577,20 @@ fn expand(module: &mut Module, cell: Cell, shape: &[Dim], elem: &Type) -> Option
         value,
         shape: shape.to_vec(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_rows_keep_order_and_multiplicity_with_either_index_storage() {
+        let mut m = flatppl_syntax::parse("ids = [2,0,2,4,0]").unwrap();
+        let name = m.intern("ids");
+        let ids = m.binding(m.binding_by_name(name).unwrap()).rhs;
+        let expected = (vec![2, 0, 4], vec![1, 2, 1, 3, 2]);
+        assert_eq!(distinct_rows(&m, ids).unwrap(), expected);
+        assert_eq!(m.pack_literal_vectors(), 1);
+        assert_eq!(distinct_rows(&m, ids).unwrap(), expected);
+    }
 }

@@ -11,6 +11,17 @@ struct Demand {
     column_base: i64,
 }
 
+/// Count only occupied pairs. The logarithm of an unobserved, zero
+/// probability must never enter the score, even with zero weight.
+struct Pairs(Vec<(i64, i64, u32)>);
+
+impl Pairs {
+    fn column(&self, e: &mut Emitter, f: impl Fn(&(i64, i64, u32)) -> Scalar) -> Option<Value> {
+        let ty = MlirTy::Ranked(vec![Some(self.0.len() as u64)]);
+        e.folded_constant(self.0.iter().map(f).collect(), ty, Axes::default())
+    }
+}
+
 impl Emitter<'_> {
     /// The dense product, including broadcast((row, P) -> transpose(P) * row,
     /// rows, fill(P, n)).
@@ -93,7 +104,7 @@ impl Emitter<'_> {
             row_base,
             column_base: category_base,
         };
-        self.selected_product(sum, cells, demand, true)
+        self.selected_product(sum, cells, demand, Some(parameter))
     }
 
     /// The public paired-read spelling, get.(fill(A * B, n), rows, columns).
@@ -126,7 +137,44 @@ impl Emitter<'_> {
             row_base: base,
             column_base: base,
         };
-        self.selected_product(id, id, demand, false)
+        self.selected_product(id, id, demand, None)
+    }
+
+    // Even when the whole table is already available, count repeated cells
+    // before gathering. Keep simplex checks on the original selected rows.
+    fn counted_table(
+        &mut self,
+        field: NodeId,
+        demand: Demand,
+        shape: [u32; 2],
+        pairs: &Pairs,
+        weights: &Value,
+    ) -> Result<Option<Value>, EmitError> {
+        let [m, v] = shape;
+        let extent = u64::from(m) * u64::from(v);
+        if extent > i32::MAX as u64 {
+            return Ok(None);
+        }
+        let Some(ids) = pairs.column(self, |&(i, j, _)| {
+            Scalar::Int((i - demand.row_base) * i64::from(v) + (j - demand.column_base))
+        }) else {
+            return Ok(None);
+        };
+        let ctor = if demand.column_base == 0 {
+            "Categorical0"
+        } else {
+            "Categorical"
+        };
+        self.check_parameter_domains(ctor, &[("p", field, flatppl_infer::ParamSet::StdSimplex)])?;
+        let table = self.lower_node(demand.product)?;
+        if self.batch_rank(&table) != 0 {
+            return Ok(None);
+        }
+        let flat = self.reshape(&table, MlirTy::Ranked(vec![Some(extent)]));
+        let selected = self.gather(&flat, &ids, 0);
+        let logs = self.log(&selected);
+        let terms = self.mul(weights, &logs);
+        Ok(Some(self.reduce_sum(&terms)))
     }
 
     fn selected_product(
@@ -134,7 +182,7 @@ impl Emitter<'_> {
         consumer: NodeId,
         cells: NodeId,
         demand: Demand,
-        score: bool,
+        parameter: Option<NodeId>,
     ) -> Result<Option<Value>, EmitError> {
         // The CPU host batch maps this scalar cell. On GPU the native
         // tensorized forward is faster than serializing its guarded cells.
@@ -143,9 +191,11 @@ impl Emitter<'_> {
             || !self.call_frame.is_empty()
             || !self.broadcast_frame.is_empty()
             || !self.rules.enables_ruleset("selected-product")
+            || self.rules.disables_rule("selected-product.paired-dots")
         {
             return Ok(None);
         }
+        let score = parameter.is_some();
         let Demand {
             product,
             rows: row_ids,
@@ -156,66 +206,126 @@ impl Emitter<'_> {
         let Some([m, v]) = self.product_dims(product, ElemKind::Real) else {
             return Ok(None);
         };
-        let Some((left, right)) = self.product_factors(product, m) else {
-            return Ok(None);
-        };
-        let Some([lrows, k]) = self.product_dims(left, ElemKind::Real) else {
-            return Ok(None);
-        };
         let Some([n]) = self.product_dims(observed, ElemKind::Int) else {
             return Ok(None);
         };
-        // The native checker accepts 8 V eps. Reserve the rest of that
-        // allowance for rounding the factor sums, products and result rows.
+        if self.product_dims(row_ids, ElemKind::Int) != Some([n]) {
+            return Ok(None);
+        }
+        // Only a sparse product bypasses the native simplex check.
         let tolerance = param_domains::simplex_tolerance(v as usize, self.dtype) / 16.0;
-        if m != lrows
-            || self.product_dims(right, ElemKind::Real) != Some([k, v])
-            || score && (k > v || tolerance > 0.005)
-        {
+        let factors = self.product_factors(product, m).and_then(|(left, right)| {
+            let [lrows, k] = self.product_dims(left, ElemKind::Real)?;
+            (m == lrows
+                && self.product_dims(right, ElemKind::Real) == Some([k, v])
+                && (!score || k <= v && tolerance <= 0.005))
+                .then_some((left, right, k))
+        });
+        let plan = |count| {
+            factors.is_some_and(|(left, right, k)| {
+                flatppl_optimise::plan_selected_product(
+                    [product, left, right],
+                    [row_ids, observed],
+                    [m, v, k, count],
+                    &self.rules,
+                )
+            })
+        };
+        // One small GPU gather and reduction costs less than the extra
+        // launches for multiplying by counts. Keep its original plan.
+        let count_pairs =
+            score && (64..=65_536).contains(&n) && (self.target != crate::Target::Gpu || n >= 2048);
+        if !count_pairs && !plan(n) {
             return Ok(None);
         }
-        if !flatppl_optimise::plan_selected_product(
-            [product, left, right],
-            [row_ids, observed],
-            [m, v, k, n],
-            &self.rules,
-        ) {
-            return Ok(None);
-        }
-
-        // Match only after ABI binding. A promoted literal is a runtime input.
+        // Bind before grouping. A promoted literal selector is a live input.
         let mut trial = self.clone();
-        let rows = trial.lower_node(row_ids)?;
-        let labels = trial.lower_node(observed)?;
-        let valid_indices = |value: &Value, base: i64, size: u32| {
-            trial.constant_integer_vector(value).is_some_and(|indices| {
+        let mut rows = trial.lower_node(row_ids)?;
+        let mut labels = trial.lower_node(observed)?;
+        if trial.runtime_status != self.runtime_status {
+            return Ok(None);
+        }
+        let indices = |value: &Value, base: i64, size: u32| {
+            trial.constant_integer_vector(value).filter(|indices| {
                 indices.len() == n as usize
                     && indices
                         .iter()
-                        .all(|&index| index >= base && index - base < i64::from(size))
+                        .all(|&i| i >= base && i - base < i64::from(size))
             })
         };
-        if !valid_indices(&rows, row_base, m) || !valid_indices(&labels, column_base, v) {
+        let (Some(row_values), Some(label_values)) = (
+            indices(&rows, row_base, m),
+            indices(&labels, column_base, v),
+        ) else {
+            return Ok(None);
+        };
+        let pairs = if count_pairs {
+            flatppl_determinizer::repeated_pairs(&row_values, &label_values).map(Pairs)
+        } else {
+            None
+        };
+        let unique = pairs.as_ref().map_or(n, |p| p.0.len() as u32);
+        // On GPU the checked sparse branch has a synchronization cost.
+        // Count its work after choosing the product layout, not before.
+        let selected = !count_pairs
+            || plan(if self.target == crate::Target::Gpu {
+                n
+            } else {
+                unique
+            });
+        if !selected && pairs.is_none() {
             return Ok(None);
         }
-
-        // A second output or consumer already pays for the dense matrix.
-        // Running this before lowering outputs makes the choice order independent.
         let source = self.resolve_ref_one(product);
-        if let Some(other) = self.shared_dense_product(source, consumer) {
-            if other != source {
-                let dense = match trial.memo.get(&other) {
-                    Some(value) => value.clone(),
-                    None => trial.lower_node(source)?,
-                };
-                if trial.runtime_status == self.runtime_status {
-                    trial.memo.insert(source, dense.clone());
-                    trial.memo.insert(other, dense);
+        let other = factors.and_then(|_| self.shared_dense_product(source, consumer));
+        // Prefer a product that another output already needs. Share the
+        // materialized dense value even for structurally equal expressions.
+        if let Some(other) = other
+            && other != source
+        {
+            let dense = match trial.memo.get(&other) {
+                Some(value) => value.clone(),
+                None => trial.lower_node(source)?,
+            };
+            if trial.runtime_status != self.runtime_status {
+                return Ok(None);
+            }
+            trial.memo.insert(source, dense.clone());
+            trial.memo.insert(other, dense);
+        }
+        let weights = if let (Some(pairs), Some(field)) = (&pairs, parameter) {
+            let Some(weights) = pairs.column(&mut trial, |&(_, _, n)| Scalar::Real(n.into()))
+            else {
+                return Ok(None);
+            };
+            if !selected || other.is_some() {
+                let result = trial.counted_table(field, demand, [m, v], pairs, &weights)?;
+                if result.is_some() {
                     *self = trial;
                 }
+                return Ok(result);
             }
+            let (Some(i), Some(j)) = (
+                pairs.column(&mut trial, |&(i, _, _)| Scalar::Int(i)),
+                pairs.column(&mut trial, |&(_, j, _)| Scalar::Int(j)),
+            ) else {
+                return Ok(None);
+            };
+            rows = i;
+            labels = j;
+            Some(weights)
+        } else {
+            if let Some(other) = other {
+                if other != source {
+                    *self = trial;
+                }
+                return Ok(None);
+            }
+            None
+        };
+        let Some((left, right, k)) = factors else {
             return Ok(None);
-        }
+        };
         let left_value = trial.lower_node(left)?;
         let right_value = trial.lower_node(right)?;
         // A checked operand must retain its written order among the native
@@ -292,7 +402,11 @@ impl Emitter<'_> {
                 );
                 let value = if score {
                     let logs = e.log(&p);
-                    e.reduce_sum(&logs)
+                    let terms = match &weights {
+                        Some(counts) => e.mul(counts, &logs),
+                        None => logs,
+                    };
+                    e.reduce_sum(&terms)
                 } else {
                     p
                 };

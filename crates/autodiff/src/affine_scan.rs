@@ -80,7 +80,11 @@ pub(super) fn square_scan(
         0,
     )?;
     callbacks::annotate_equivalent(module, offsets, &expected)?;
-    let offsets = callbacks::lift_broadcast(module, inputs, offsets).unwrap_or(offsets);
+    let offsets = match callbacks::lift_broadcast(module, inputs, offsets) {
+        Some(callbacks::Lift::Both(value)) => value,
+        Some(callbacks::Lift::Derivative(_)) => return None,
+        None => offsets,
+    };
     let initial = graph::call(module, BuiltinId::Abs2, &[initial]);
     let variance = scan(module, initial, offsets, scale);
     let result = tensor::broadcast(module, BuiltinId::Sqrt, &[variance]);

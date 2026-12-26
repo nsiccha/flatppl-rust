@@ -133,7 +133,8 @@ fn multi_dimensional_normalizer_is_never() {
 #[test]
 fn projection_pushforward_is_never() {
     let r = refuse_with(
-        "m = relabel(iid(Normal(mu = 0.0, sigma = 1.0), 3), [\"a\", \"b\", \"c\"])\n\
+        "mu = elementof(reals)\n\
+         m = relabel(iid(Normal(mu = mu, sigma = 1.0), 3), [\"a\", \"b\", \"c\"])\n\
          L = likelihoodof(functionof(pushfwd(fn(get(_, [\"a\", \"c\"])), m)), record(a = 0.1, c = 0.3))\n",
         Some("L"),
     );

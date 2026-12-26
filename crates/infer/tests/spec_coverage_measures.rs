@@ -426,7 +426,7 @@ z = kernelof(k, mu = mu)";
 fn kernelof_of_a_value_and_functionof_of_a_measure_stay_legal() {
     for src in [
         "mu = elementof(reals)\ny ~ Normal(mu = mu, sigma = 1.0)\nz = kernelof(record(y = y), mu = mu)",
-        "a = draw(Normal(mu = 0.0, sigma = 1.0))\nz = kernelof(a)",
+        "mu = elementof(reals)\na = draw(Normal(mu = mu, sigma = 1.0))\nz = kernelof(a)",
         "mu = elementof(reals)\nz = functionof(Normal(mu = mu, sigma = 1.0), mu = mu)",
     ] {
         assert!(
@@ -543,6 +543,10 @@ fn draw_rejects_a_measure_that_is_not_a_probability() {
 fn draw_accepts_a_mixture_whose_weights_provably_sum_to_one() {
     for (label, src) in [
         (
+            "the last digit of the written weights matters",
+            "n = Normal(0.0, 1.0)\nsp = superpose(weighted(0.30000000000000001, n), weighted(0.69999999999999999, n))\ny = draw(sp)",
+        ),
+        (
             "literal halves",
             "\
 n = Normal(mu = 0.0, sigma = 1.0)
@@ -608,6 +612,10 @@ y = draw(iid(sp, 10))",
 #[test]
 fn the_sum_to_one_proof_rejects_everything_it_cannot_decide() {
     for (label, src) in [
+        (
+            "the last digit of the written weights matters",
+            "n = Normal(0.0, 1.0)\nsp = superpose(weighted(0.30000000000000001, n), weighted(0.7, n))\ny = draw(sp)",
+        ),
         (
             "not a complement: 1 - 2e",
             "\

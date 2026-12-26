@@ -549,11 +549,20 @@ impl Emitter<'_> {
         &mut self,
         reader: NodeId,
         args: &[NodeId],
-    ) -> Option<Result<Value, EmitError>> {
+    ) -> Option<Result<Components, EmitError>> {
         if !self.in_scan_demand_scope()
             || !matches!(args, [operand, _] if self.has_scan_operand(*operand))
         {
             return None;
+        }
+        // Keep scalar carries eligible for a parallel affine prefix. Array
+        // carries always need a loop, so their final state can skip history.
+        if !self.target.serial_scans() {
+            let mut fields = Vec::new();
+            leaf_types(self.type_of(reader)?, &mut fields);
+            if fields.iter().all(|ty| matches!(ty, Type::Scalar(_))) {
+                return None;
+            }
         }
         let scan = self.scan_output_demand().terminal_scan(reader)?;
         if let Some(value) = self.scan_terminals.get(&scan) {
@@ -569,7 +578,6 @@ impl Emitter<'_> {
         };
         Some(
             self.lower_sequence_outputs(scan, &call.args, false, SequenceOutputs::Terminal)
-                .and_then(|output| output.tensor(scan))
                 .inspect(|value| {
                     self.scan_terminals.insert(scan, value.clone());
                 }),
@@ -581,7 +589,8 @@ impl Emitter<'_> {
         reader: NodeId,
         args: &[NodeId],
     ) -> Option<Result<Value, EmitError>> {
-        if !self.in_scan_demand_scope()
+        if !self.target.serial_scans()
+            || !self.in_scan_demand_scope()
             || !matches!(args, [_, operand] if self.has_scan_operand(*operand))
         {
             return None;
@@ -602,7 +611,8 @@ impl Emitter<'_> {
         scan: NodeId,
         args: &[NodeId],
     ) -> Result<Components, EmitError> {
-        if self.in_scan_demand_scope()
+        if self.target.serial_scans()
+            && self.in_scan_demand_scope()
             && let Some(fields) = self
                 .scan_output_demand()
                 .histories(scan)
@@ -916,7 +926,7 @@ impl Emitter<'_> {
         // affine in the carry.
         let computed = if fixed.is_some() {
             fixed
-        } else if reduce || self.target.serial_scans() || keys.iter().any(|&k| k) {
+        } else if terminal || reduce || self.target.serial_scans() || keys.iter().any(|&k| k) {
             None
         } else {
             let mut types = vec![state_type.clone()];
@@ -959,7 +969,7 @@ impl Emitter<'_> {
             debug_assert!(!terminal && selected.is_none());
             buffers = values;
         } else if n > first {
-            let width = if reduce {
+            let width = if terminal || reduce {
                 1
             } else {
                 self.scan_block_width(body, &state, xs, n)
@@ -1063,7 +1073,14 @@ impl Emitter<'_> {
                         .zip(&sequence.values)
                         .map(|(value, original)| {
                             let value = e.axes_view(value, e.axes_of(original));
-                            e.scan_row(&value, &index)
+                            let row = e.scan_row(&value, &index);
+                            // Carry producer bounds through the loop. Literal
+                            // positions use the ordered scan proof above,
+                            // which preserves the lookup's status slot.
+                            if let Some(&range) = e.index_ranges.get(&original.ssa) {
+                                e.set_range(&row, range);
+                            }
+                            row
                         })
                         .collect::<Vec<_>>();
                     sequence_items.push(sequence.with_values(&items));
@@ -1177,7 +1194,7 @@ impl Emitter<'_> {
             };
             let results = if let Some(mut rows) = guarded {
                 if terminal {
-                    return Ok(Components::flat(None, vec![rows[start].clone()]));
+                    return Ok(state.with_values(&rows[start..out_start]));
                 }
                 for (offset, &leaf) in histories.iter().enumerate() {
                     rows[out_start + offset] = self.fill_frozen_scan_tail(
@@ -1209,17 +1226,22 @@ impl Emitter<'_> {
                 self.scan_blocks(&inits, &types, 0..steps, width, &block)?
             };
             if terminal {
-                let buffer = &results[out_start];
-                let limits: Vec<_> = shape(&buffer.ty).iter().map(|dim| dim.unwrap()).collect();
-                let row = self.slice(
-                    buffer,
-                    &vec![0; limits.len()],
-                    &limits,
-                    &vec![1; limits.len()],
-                );
-                let carry = &state.values[0];
-                let value = self.reshape_axes(&row, carry.ty.clone(), self.axes_of(carry));
-                return Ok(Components::flat(None, vec![value]));
+                let values = results[out_start..]
+                    .iter()
+                    .zip(&state.values)
+                    .map(|(buffer, carry)| {
+                        let limits: Vec<_> =
+                            shape(&buffer.ty).iter().map(|dim| dim.unwrap()).collect();
+                        let row = self.slice(
+                            buffer,
+                            &vec![0; limits.len()],
+                            &limits,
+                            &vec![1; limits.len()],
+                        );
+                        self.reshape_axes(&row, carry.ty.clone(), self.axes_of(carry))
+                    })
+                    .collect::<Vec<_>>();
+                return Ok(state.with_values(&values));
             }
             buffers = if reduce {
                 results[start..out_start].to_vec()

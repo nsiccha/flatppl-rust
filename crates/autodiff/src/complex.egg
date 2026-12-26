@@ -1,5 +1,4 @@
-; Scalar complex intermediates use the real inner product Re(conj(bar) * dz).
-; The public query inputs, outputs, and seeds are still real.
+; Complex coordinates use the real inner product Re(conj(bar) * dz).
 (rewrite (Pullback "complex identity" 1 0) (Bar) :ruleset pullbacks)
 (rewrite (Pullback "complex neg" 1 0) (Unary "neg" (Bar)) :ruleset pullbacks)
 (rewrite (Pullback "complex conj" 1 0) (Unary "conj" (Bar)) :ruleset pullbacks)
@@ -21,6 +20,37 @@
 (rewrite (Pushforward "complex abs2" 1 0)
   (Binary "mul" (Real 2.0) (Unary "real" (Binary "mul" (Unary "conj" (Arg 0)) (Bar))))
   :ruleset pullbacks)
+
+; transpose(a)*b is bilinear. adjoint(a)*b conjugates its first argument.
+(rewrite (Pullback "complex inner product" 2 0)
+  (Binary "mul" (Bar) (MapUnary "conj" (Arg 1))) :ruleset pullbacks)
+(rewrite (Pullback "complex inner product" 2 1)
+  (Binary "mul" (Bar) (MapUnary "conj" (Arg 0))) :ruleset pullbacks)
+(rewrite (Pushforward "complex inner product" 2 0) (MathDot (Bar) (Arg 1)) :ruleset pullbacks)
+(rewrite (Pushforward "complex inner product" 2 1) (MathDot (Arg 0) (Bar)) :ruleset pullbacks)
+(rewrite (Pullback "complex adjoint product" 2 0)
+  (Binary "mul" (Unary "conj" (Bar)) (Arg 1)) :ruleset pullbacks)
+(rewrite (Pullback "complex adjoint product" 2 1)
+  (Binary "mul" (Bar) (Arg 0)) :ruleset pullbacks)
+(rewrite (Pushforward "complex adjoint product" 2 0)
+  (MathDot (MapUnary "conj" (Bar)) (Arg 1)) :ruleset pullbacks)
+(rewrite (Pushforward "complex adjoint product" 2 1)
+  (MathDot (MapUnary "conj" (Arg 0)) (Bar)) :ruleset pullbacks)
+
+; For Y = A*B the two cotangents are dY*B' and A'*dY.
+(rewrite (Pullback "complex matrix product" 2 0)
+  (Binary "mul" (Bar) (Unary "adjoint" (Arg 1))) :ruleset pullbacks)
+(rewrite (Pullback "complex matrix product" 2 1)
+  (Binary "mul" (Unary "adjoint" (Arg 0)) (Bar)) :ruleset pullbacks)
+(rewrite (Pushforward "complex matrix product" 2 slot) (ForwardCall "mul" slot) :ruleset pullbacks)
+
+; Cofactors and exclusive products are polynomial even at rank loss or zeros.
+(rewrite (Pullback "complex det" 1 0)
+  (Binary "mul" (Bar) (MapUnary "conj" (DetCofactors))) :ruleset pullbacks)
+(rewrite (Pushforward "complex det" 1 0) (MathDot (Bar) (DetCofactors)) :ruleset pullbacks)
+(rewrite (Pullback "complex prod" 1 0)
+  (Binary "mul" (Bar) (MapUnary "conj" (ProductPartials))) :ruleset pullbacks)
+(rewrite (Pushforward "complex prod" 1 0) (MathDot (Bar) (ProductPartials)) :ruleset pullbacks)
 
 ; For a holomorphic operation, reverse mode conjugates the local partial.
 (rewrite (Pullback "complex mul" 2 0)

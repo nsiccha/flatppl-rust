@@ -5,6 +5,12 @@
 (relation check-occupied-rows (i64 i64))
 (ruleset simplex-row-checks)
 
+; A full ordered selection needs no gather, however short the input.
+(rule ((fixed-row-partition extent selected extent 1)
+       (> extent 0) (>= selected extent))
+      ((check-occupied-rows extent 1))
+  :ruleset simplex-row-checks :name "simplex-row-checks.full-coverage")
+
 (rule ((fixed-row-partition extent selected occupied identity)
        (> occupied 0) (<= occupied extent)
        (>= selected 64) (>= selected (* 3 occupied)))

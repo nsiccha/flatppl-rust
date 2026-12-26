@@ -209,22 +209,26 @@ pub(super) fn propagate(
         return Some(affine_cells(m, initial, offsets, state_slope));
     }
 
-    // At q_i, the next transition uses the slope from step i + 1.
-    let mut next_slopes = vec![graph::call(m, BuiltinId::Vector, &[zero])];
-    if length > 1 {
-        let length = tensor::int(m, i64::from(length - 1));
-        let shape = graph::call(m, BuiltinId::Zeros, &[length]);
-        let indices = graph::call(m, BuiltinId::Indicesof, &[shape]);
-        let one = tensor::int(m, 1);
-        let indices = tensor::broadcast(m, BuiltinId::Add, &[indices, one]);
-        let tail = graph::call(m, BuiltinId::Get, &[state_slope, indices]);
-        next_slopes.insert(0, tail);
-    }
-    let next_slopes = graph::call(m, BuiltinId::Cat, &next_slopes);
-    let coefficients = graph::call(m, BuiltinId::Reverse, &[next_slopes]);
-    let offsets = graph::call(m, BuiltinId::Reverse, &[seed]);
-    let reverse = affine_cells(m, zero, offsets, coefficients);
-    let adjoints = graph::call(m, BuiltinId::Reverse, &[reverse]);
+    let adjoints = emitter.scan_bar(step, seed, |emitter| {
+        let m = &mut emitter.module;
+        // At q_i, the next transition uses the slope from step i + 1.
+        let mut next_slopes = vec![graph::call(m, BuiltinId::Vector, &[zero])];
+        if length > 1 {
+            let length = tensor::int(m, i64::from(length - 1));
+            let shape = graph::call(m, BuiltinId::Zeros, &[length]);
+            let indices = graph::call(m, BuiltinId::Indicesof, &[shape]);
+            let one = tensor::int(m, 1);
+            let indices = tensor::broadcast(m, BuiltinId::Add, &[indices, one]);
+            let tail = graph::call(m, BuiltinId::Get, &[state_slope, indices]);
+            next_slopes.insert(0, tail);
+        }
+        let next_slopes = graph::call(m, BuiltinId::Cat, &next_slopes);
+        let coefficients = graph::call(m, BuiltinId::Reverse, &[next_slopes]);
+        let offsets = graph::call(m, BuiltinId::Reverse, &[seed]);
+        let reverse = affine_cells(m, zero, offsets, coefficients);
+        Some(graph::call(m, BuiltinId::Reverse, &[reverse]))
+    })?;
+    let m = &mut emitter.module;
     if slot == 0 {
         let one = tensor::int(m, 1);
         let adjoint = graph::call(m, BuiltinId::Get, &[adjoints, one]);

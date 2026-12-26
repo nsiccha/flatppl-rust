@@ -80,7 +80,7 @@ pub(super) fn visit<'a>(
     if empty {
         return Ok(Some(false));
     }
-    let mut plan = Plan::new(outer.module, outer.query, outer.splines);
+    let mut plan = Plan::new(outer.module, outer.query, outer.expansions);
     let root = outer.query.key(outer.module, body)?;
     let mut inputs = Vec::with_capacity(sites.len());
     let mut targets = Vec::with_capacity(sites.len());
@@ -92,7 +92,8 @@ pub(super) fn visit<'a>(
             continue;
         }
         let target = outer.query.key(outer.module, site.primal)?;
-        let depends = outer.visit(target, depth + 1)?;
+        let depends = tensor::real_shape(outer.module, site.primal).is_some()
+            && outer.visit(target, depth + 1)?;
         plan.activity.insert(local, depends);
         active |= depends;
         targets.push(depends.then_some(target));
@@ -224,10 +225,14 @@ impl<'a> Scope<'a> {
                 // The local derivative can remove an axis present in the primal.
                 // Carry its extent so the same finite sum counts every cell.
                 let one = real(&mut emitter.module, 1.0);
-                let ones = tensor::fill_like(emitter, one, site.primal).ok_or_else(|| {
-                    Error::new(Some(site.primal), "aggregate needs a fixed extent")
-                })?;
+                let shape =
+                    tensor::numeric_shape(self.plan.module, site.primal).ok_or_else(|| {
+                        Error::new(Some(site.primal), "aggregate needs a fixed extent")
+                    })?;
+                let size = tensor::shape_arg(emitter, site.primal, shape)
+                    .ok_or_else(|| Error::new(Some(site.primal), "missing aggregate axis size"))?;
                 let m = &mut emitter.module;
+                let ones = graph::call(m, BuiltinId::Fill, &[one, size]);
                 let cell = indexed(m, ones, &site.axes);
                 body = graph::call(m, BuiltinId::Mul, &[body, cell]);
             }
@@ -311,10 +316,7 @@ fn read(module: &Module, args: &[NodeId]) -> Option<Aggregate> {
                     return None;
                 }
             }
-            // An integer cell only sets the extent of its axes.
-            if tensor::real_shape(module, *primal).is_none() {
-                continue;
-            }
+            // Passive integer cells can be the only source of an axis extent.
             sites.push(Site {
                 local: node,
                 primal: *primal,

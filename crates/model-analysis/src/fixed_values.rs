@@ -17,7 +17,7 @@
 //! A query input is never read: its value is the caller's, not the literal the
 //! source writes.
 
-use flatppl_core::{CallHead, Module, Node, NodeId, RefNs, Scalar, Symbol};
+use flatppl_core::{CallHead, Module, Node, NodeId, Scalar, Symbol};
 use std::collections::HashSet;
 
 /// A fixed value in C order. A scalar has an empty shape.
@@ -82,40 +82,78 @@ fn checked(x: f64) -> Option<f64> {
     (rounded.is_finite() && rounded.abs() <= LIMIT).then_some(rounded)
 }
 
-/// Follow bindings that are not query inputs, and fields of literal records.
-fn follow(m: &Module, mut id: NodeId, boundary: &HashSet<Symbol>) -> Option<NodeId> {
-    for _ in 0..DEPTH {
-        match m.node(id) {
-            Node::Ref(r) if r.ns == RefNs::SelfMod => {
-                if boundary.contains(&r.name) {
-                    return None;
-                }
-                id = m.binding(m.binding_by_name(r.name)?).rhs;
-            }
-            Node::Call(c) if builtin(m, c.head) == Some("get") => {
-                let [record, key] = c.args[..] else {
-                    return Some(id);
-                };
-                let Node::Lit(Scalar::Str(field)) = m.node(key) else {
-                    return Some(id);
-                };
-                let record = follow(m, record, boundary)?;
-                let Node::Call(r) = m.node(record) else {
-                    return None;
-                };
-                if !matches!(builtin(m, r.head), Some("record" | "table")) {
-                    return None;
-                }
-                id = r
-                    .named
-                    .iter()
-                    .find(|arg| m.resolve(arg.name) == field.as_ref())?
-                    .value;
-            }
-            _ => return Some(id),
-        }
+fn follow(m: &Module, id: NodeId, boundary: &HashSet<Symbol>) -> Option<NodeId> {
+    let source = crate::sufficient_statistics::resolve_record_field(m, id, boundary);
+    (!matches!(m.node(source), Node::Ref(_))).then_some(source)
+}
+
+/// Keep selectors in integer arithmetic. The rounded finiteness proof must
+/// never decide which element is selected.
+pub(crate) fn fixed_indices(
+    m: &Module,
+    id: NodeId,
+    boundary: &HashSet<Symbol>,
+) -> Option<Vec<i64>> {
+    let id = follow(m, id, boundary)?;
+    if let Node::Packed(flatppl_core::Packed::Int(xs)) = m.node(id) {
+        return Some(xs.to_vec());
     }
-    None
+    let Node::Call(c) = m.node(id) else {
+        return integer(m, id, boundary).map(|i| vec![i]);
+    };
+    if !c.named.is_empty() {
+        return None;
+    }
+    let name = builtin(m, c.head)?;
+    match (name, &c.args[..]) {
+        ("vector", items) => items.iter().map(|&x| integer(m, x, boundary)).collect(),
+        ("indicesof" | "indicesof0", [x]) => {
+            let v = fixed_values(m, *x, boundary)?;
+            let [n] = *v.shape else { return None };
+            let start = i64::from(name == "indicesof");
+            Some((start..start.checked_add(i64::try_from(n).ok()?)?).collect())
+        }
+        ("broadcast", [op, indices, offset]) => {
+            let Node::Const(op) = m.node(*op) else {
+                return None;
+            };
+            let offset = integer(m, *offset, boundary)?;
+            let shift = match m.resolve(*op) {
+                "add" => i64::checked_add,
+                "sub" => i64::checked_sub,
+                _ => return None,
+            };
+            let mut values = fixed_indices(m, *indices, boundary)?;
+            for i in &mut values {
+                *i = shift(*i, offset)?;
+            }
+            Some(values)
+        }
+        ("get" | "get0", [array, selector]) => {
+            let values = fixed_indices(m, *array, boundary)?;
+            select(&values, fixed_indices(m, *selector, boundary)?, name)
+        }
+        _ => None,
+    }
+}
+
+fn integer(m: &Module, id: NodeId, boundary: &HashSet<Symbol>) -> Option<i64> {
+    match m.node(follow(m, id, boundary)?) {
+        Node::Lit(Scalar::Int(k)) => Some(*k),
+        _ => None,
+    }
+}
+
+fn select<T: Copy>(values: &[T], indices: Vec<i64>, name: &str) -> Option<Vec<T>> {
+    let base = i64::from(name == "get");
+    indices
+        .into_iter()
+        .map(|i| {
+            values
+                .get(usize::try_from(i.checked_sub(base)?).ok()?)
+                .copied()
+        })
+        .collect()
 }
 
 fn builtin(m: &Module, head: CallHead) -> Option<&str> {
@@ -132,7 +170,15 @@ fn eval(m: &Module, id: NodeId, boundary: &HashSet<Symbol>, depth: usize) -> Opt
     let id = follow(m, id, boundary)?;
     let c = match m.node(id) {
         Node::Lit(Scalar::Real(x)) => return checked(*x).map(FixedValues::scalar),
-        Node::Lit(Scalar::Int(x)) => return checked(*x as f64).map(FixedValues::scalar),
+        Node::Lit(Scalar::Int(x)) if x.unsigned_abs() <= 1 << 24 => {
+            return Some(FixedValues::scalar(*x as f64));
+        }
+        // The same exact-in-f32 bound applies to each packed integer.
+        Node::Packed(flatppl_core::Packed::Int(xs))
+            if xs.iter().any(|x| x.unsigned_abs() > 1 << 24) =>
+        {
+            return None;
+        }
         // A packed vector reads as its `vector` call of literals.
         Node::Packed(packed) => {
             return packed
@@ -170,6 +216,18 @@ fn eval(m: &Module, id: NodeId, boundary: &HashSet<Symbol>, depth: usize) -> Opt
             .map(|&x| sub(x).filter(|v| v.shape.is_empty()).map(|v| v.data[0]))
             .collect::<Option<Vec<_>>>()
             .map(FixedValues::vector),
+        ("get" | "get0", [array, selector]) if !cellwise_call => {
+            let values = sub(*array).filter(|v| v.shape.len() == 1)?;
+            let indices = fixed_indices(m, *selector, boundary)?;
+            let result = select(&values.data, indices, name)?;
+            match m.type_of(*selector)? {
+                flatppl_core::Type::Array { shape, .. } if shape.len() == 1 => {
+                    Some(FixedValues::vector(result))
+                }
+                flatppl_core::Type::Scalar(_) => Some(FixedValues::scalar(*result.first()?)),
+                _ => None,
+            }
+        }
         ("array", [flat, sizes, order]) => {
             let flat = sub(*flat)?;
             let sizes = integers(m, follow(m, *sizes, boundary)?)?;
@@ -337,7 +395,7 @@ fn cellwise(
         _ if a.shape == b.shape => a.shape.clone(),
         _ => return None,
     };
-    let n = a.data.len().max(b.data.len());
+    let n = shape.iter().product::<usize>();
     let at = |v: &FixedValues, i: usize| {
         if v.data.len() == 1 {
             v.data[0]
@@ -412,8 +470,5 @@ fn integers(m: &Module, id: NodeId) -> Option<Vec<usize>> {
 
 /// A count written as a literal integer, through bindings that are not inputs.
 fn count_of(m: &Module, id: NodeId, boundary: &HashSet<Symbol>) -> Option<usize> {
-    match m.node(follow(m, id, boundary)?) {
-        Node::Lit(Scalar::Int(k)) => usize::try_from(*k).ok(),
-        _ => None,
-    }
+    usize::try_from(integer(m, id, boundary)?).ok()
 }

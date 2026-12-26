@@ -34,6 +34,50 @@ fn named_source_is_never_a_module_locator() {
 }
 
 #[test]
+fn closed_law_scores_can_supply_external_inputs() {
+    let mut bundle = ModuleBundle::new();
+    bundle.insert(
+        "dep.flatppl",
+        std::sync::Arc::new(flatppl_syntax::parse("c = external(reals)\ny = c + 1.0").unwrap()),
+    );
+    for (body, point) in [
+        (
+            "f(t) = t * 2.0\na ~ Normal(mu = f(1.0), sigma = 1.0)",
+            "0.5",
+        ),
+        ("f(t) = t * 2.0\na ~ Normal(f(1.0), 1.0)", "0.5"),
+        (
+            "sf = standard_module(\"special-functions\", \"0.1\")\na ~ Normal(mu = sf.erf(0.5), sigma = 1.0)",
+            "0.5",
+        ),
+        (
+            "g(m, s) = record(shape = m^2/s^2, rate = m/s^2)\na ~ Gamma(g(2.0, 1.0))",
+            "1.5",
+        ),
+    ] {
+        let src = format!(
+            "{body}\nlp = logdensityof(lawof(record(a = a)), record(a = {point}))\n\
+             M = load_module(\"dep.flatppl\", c = lp)\nout = M.y"
+        );
+        let mut m = flatppl_syntax::parse(&src).unwrap();
+        let diags = infer_module(&mut m, &bundle, Level::Shape);
+        assert!(
+            diags.iter().all(|d| d.severity != Severity::Error),
+            "{src}: {diags:?}"
+        );
+        let (_, lp) = m
+            .bindings()
+            .find(|(_, b)| m.resolve(b.name) == "lp")
+            .unwrap();
+        assert_eq!(
+            m.phase_of(lp.rhs),
+            Some(flatppl_core::Phase::Fixed),
+            "{src}"
+        );
+    }
+}
+
+#[test]
 fn fixed_source_aliases_keep_substitution_validation() {
     let mut bundle = ModuleBundle::new();
     bundle.insert(

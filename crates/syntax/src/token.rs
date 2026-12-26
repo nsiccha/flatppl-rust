@@ -15,6 +15,7 @@
 //!   statement separator.
 
 use crate::error::{Error, Result};
+use flatppl_core::Scalar;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Token {
@@ -28,8 +29,7 @@ pub struct Token {
 #[derive(Clone, Debug, PartialEq)]
 pub enum TokenKind {
     // Literals and identifiers.
-    Int(i64),
-    Real(f64),
+    Number(Scalar),
     Str(String),
     Name(String),
 
@@ -357,8 +357,7 @@ impl Lexer {
         };
         matches!(
             before.kind,
-            TokenKind::Int(_)
-                | TokenKind::Real(_)
+            TokenKind::Number(_)
                 | TokenKind::Str(_)
                 | TokenKind::Name(_)
                 | TokenKind::RParen
@@ -371,8 +370,7 @@ impl Lexer {
         // Track whether this token can end an expression (a value).
         self.after_value = matches!(
             kind,
-            TokenKind::Int(_)
-                | TokenKind::Real(_)
+            TokenKind::Number(_)
                 | TokenKind::Str(_)
                 | TokenKind::Name(_)
                 | TokenKind::RParen
@@ -649,9 +647,10 @@ impl Lexer {
                 return Err(self.err_span(start, line, format!("invalid hex integer `{text}`")));
             }
             let digits: String = text[2..].chars().filter(|&c| c != '_').collect();
-            let v = i64::from_str_radix(&digits, 16)
-                .map_err(|_| self.err_span(start, line, format!("invalid hex integer `{text}`")))?;
-            self.push(TokenKind::Int(v), start, line);
+            let v = Scalar::integer_magnitude(&digits, true).ok_or_else(|| {
+                self.err_span(start, line, format!("invalid hex integer `{text}`"))
+            })?;
+            self.push(TokenKind::Number(v), start, line);
             return Ok(());
         }
 
@@ -702,18 +701,13 @@ impl Lexer {
 
         let text: String = self.chars[begin..self.pos].iter().collect();
         let cleaned: String = text.chars().filter(|&c| c != '_').collect();
-        let kind = if is_real {
-            let v: f64 = cleaned.parse().map_err(|_| {
-                self.err_span(start, line, format!("invalid real literal `{text}`"))
-            })?;
-            TokenKind::Real(v)
+        let scalar = if is_real {
+            Scalar::real_magnitude(&cleaned)
         } else {
-            let v: i64 = cleaned.parse().map_err(|_| {
-                self.err_span(start, line, format!("invalid integer literal `{text}`"))
-            })?;
-            TokenKind::Int(v)
-        };
-        self.push(kind, start, line);
+            Scalar::integer_magnitude(&cleaned, false)
+        }
+        .ok_or_else(|| self.err_span(start, line, format!("invalid numeric literal `{text}`")))?;
+        self.push(TokenKind::Number(scalar), start, line);
         Ok(())
     }
 
@@ -980,11 +974,11 @@ mod tests {
             vec![
                 TokenKind::Name("x".into()),
                 TokenKind::Assign,
-                TokenKind::Real(3.5)
+                TokenKind::Number(Scalar::Real(3.5))
             ]
         );
-        assert_eq!(kinds("0xF7"), vec![TokenKind::Int(0xF7)]);
-        assert_eq!(kinds("1_000"), vec![TokenKind::Int(1000)]);
+        assert_eq!(kinds("0xF7"), vec![TokenKind::Number(Scalar::Int(0xF7))]);
+        assert_eq!(kinds("1_000"), vec![TokenKind::Number(Scalar::Int(1000))]);
     }
 
     #[test]
@@ -996,9 +990,9 @@ mod tests {
             );
         }
 
-        assert_eq!(kinds("0xF_F"), vec![TokenKind::Int(255)]);
-        assert_eq!(kinds("1.2_5"), vec![TokenKind::Real(1.25)]);
-        assert_eq!(kinds("1e1_0"), vec![TokenKind::Real(1e10)]);
+        assert_eq!(kinds("0xF_F"), vec![TokenKind::Number(Scalar::Int(255))]);
+        assert_eq!(kinds("1.2_5"), vec![TokenKind::Number(Scalar::Real(1.25))]);
+        assert_eq!(kinds("1e1_0"), vec![TokenKind::Number(Scalar::Real(1e10))]);
     }
 
     #[test]
@@ -1066,7 +1060,7 @@ mod tests {
             vec![
                 TokenKind::Name("x".into()),
                 TokenKind::Assign,
-                TokenKind::Int(1),
+                TokenKind::Number(Scalar::Int(1)),
                 TokenKind::Plus,
                 TokenKind::Semi,
                 TokenKind::Name("y".into()),
@@ -1123,12 +1117,12 @@ mod tests {
             vec![
                 TokenKind::Name("x".into()),
                 TokenKind::Assign,
-                TokenKind::Int(1),
+                TokenKind::Number(Scalar::Int(1)),
                 TokenKind::Plus,
                 TokenKind::Semi,
                 TokenKind::Name("y".into()),
                 TokenKind::Assign,
-                TokenKind::Int(2),
+                TokenKind::Number(Scalar::Int(2)),
             ]
         );
     }
@@ -1145,11 +1139,11 @@ mod tests {
             vec![
                 TokenKind::Name("x".into()),
                 TokenKind::Assign,
-                TokenKind::Int(1),
+                TokenKind::Number(Scalar::Int(1)),
                 TokenKind::Newline,
                 TokenKind::Name("y".into()),
                 TokenKind::Assign,
-                TokenKind::Int(2),
+                TokenKind::Number(Scalar::Int(2)),
             ]
         );
     }
@@ -1231,7 +1225,7 @@ mod tests {
             vec![
                 TokenKind::Name("a".into()),
                 TokenKind::Assign,
-                TokenKind::Real(1.0),
+                TokenKind::Number(Scalar::Real(1.0)),
             ]
         );
         assert!(kinds("# one; two").is_empty());
@@ -1275,11 +1269,11 @@ x = 1"
             vec![
                 TokenKind::Name("x".into()),
                 TokenKind::Assign,
-                TokenKind::Int(1),
+                TokenKind::Number(Scalar::Int(1)),
                 TokenKind::Newline,
                 TokenKind::Name("y".into()),
                 TokenKind::Assign,
-                TokenKind::Int(2),
+                TokenKind::Number(Scalar::Int(2)),
                 TokenKind::Newline,
             ]
         );

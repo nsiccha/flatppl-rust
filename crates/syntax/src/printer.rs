@@ -567,7 +567,7 @@ impl<'m> Printer<'m> {
     }
 
     fn expression_parts(&self, expr: &PrintExpr) -> (Vec<PrintPiece>, u8) {
-        let (text, prec) = match self.module.node(expr.id) {
+        let (text, prec) = match self.module.authored_node(expr.id) {
             Node::Lit(s) => (print_scalar(s), scalar_prec(s)),
             Node::Const(sym) => (self.builtin_name(*sym), ATOM),
             Node::Hole => ("_".to_string(), ATOM),
@@ -750,6 +750,7 @@ impl<'m> Printer<'m> {
     fn dot_parts(&self, expr: &PrintExpr, id: NodeId) -> Vec<PrintPiece> {
         let numeric = match self.module.node(id) {
             Node::Lit(Scalar::Int(n)) => *n >= 0,
+            Node::Lit(Scalar::BigInt(_) | Scalar::Decimal(_)) => true,
             Node::Lit(Scalar::Real(r)) => !r.is_sign_negative(),
             _ => false,
         };
@@ -1125,6 +1126,7 @@ fn print_axis(module: &Module, a: &Axis) -> String {
 
 fn print_scalar(s: &Scalar) -> String {
     match s {
+        Scalar::BigInt(text) | Scalar::Decimal(text) => text.to_string(),
         Scalar::Int(n) => n.to_string(),
         // NaN is an internal real value, not a surface-language identifier.
         Scalar::Real(r) if r.is_nan() => "divide(0.0, 0.0)".to_string(),

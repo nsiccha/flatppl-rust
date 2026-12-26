@@ -43,7 +43,7 @@ pub(super) fn fill(
     items: &[Type],
     at: Option<(usize, NodeId)>,
 ) -> Option<NodeId> {
-    let Type::Tuple(components) = Type::Tuple(items.into()).tangent_components()? else {
+    let Type::Tuple(components) = Type::Tuple(items.into()).query_tangent_components()? else {
         unreachable!()
     };
     let values = components
@@ -72,7 +72,7 @@ pub(super) fn construct_tangent(
         return Err(Error::new(Some(primal), "missing tuple constructor type"));
     };
     let Type::Tuple(components) = Type::Tuple(items.clone())
-        .tangent_components()
+        .query_tangent_components()
         .ok_or_else(|| Error::new(Some(primal), "unsupported tuple derivative component"))?
     else {
         unreachable!()

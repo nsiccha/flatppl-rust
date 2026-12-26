@@ -55,6 +55,41 @@
       ((math-written-size s (MathDim n (MathNil)))) :ruleset mathematical :name "mathematical.scalar-block-size")
 (rule ((math-int-list s dims)) ((math-written-size s dims)) :ruleset mathematical :name "mathematical.vector-block-size")
 
+; A literal in-bounds read of a fill keeps its value, including any checks.
+(rule ((= r (B op a (Integer k))) (math-index-base op base)
+       (= a (B "fill" x s)) (math-written-size s (MathDim n (MathNil)))
+       (real-vector a n) (real-value x) (real-value r)
+       (>= k base) (< k (+ n base)))
+      ((union r x)) :ruleset mathematical :name "mathematical.fill-cell")
+
+; The power pullback writes the exponent as 2 - 1.0. Both literals
+; and their difference are exact in either precision.
+(relation math-one (Expr))
+(rule ((= a (Integer 1))) ((math-one a)) :ruleset mathematical :name "mathematical.integer-one")
+(rule ((= a (Real 4607182418800017408))) ((math-one a)) :ruleset mathematical :name "mathematical.real-one")
+(rule ((= a (B "sub" (Integer 2) (Real 4607182418800017408))))
+      ((math-one a)) :ruleset mathematical :name "mathematical.square-exponent-minus-one")
+(rule ((= a (B "sub" (Real 4611686018427387904) (Real 4607182418800017408))))
+      ((math-one a)) :ruleset mathematical :name "mathematical.real-square-exponent-minus-one")
+(rule ((= r (B "pow" x a)) (real-value x) (math-one a))
+      ((union r x)) :ruleset mathematical :name "mathematical.first-power")
+(rule ((= r (B "broadcast.pow" x a)) (math-flat-shape x dims) (math-one a)
+       (type-id x ty) (type-id r ty))
+      ((union r x)) :ruleset mathematical :name "mathematical.broadcast-first-power")
+
+; Sum pullbacks often supply a filled 1.0. The other argument must already
+; have the full broadcast shape. A matrix product is never a cellwise map.
+(relation math-ones (Expr))
+(rule ((= a (B "fill" one s)) (math-one one)
+       (math-written-size s dims) (math-flat-shape a dims))
+      ((math-ones a)) :ruleset mathematical :name "mathematical.filled-ones")
+(rule ((= r (B "broadcast.mul" a x)) (math-ones a)
+       (math-flat-shape x dims) (type-id x ty) (type-id r ty))
+      ((union r x)) :ruleset mathematical :name "mathematical.left-ones")
+(rule ((= r (B "broadcast.mul" x a)) (math-ones a)
+       (math-flat-shape x dims) (type-id x ty) (type-id r ty))
+      ((union r x)) :ruleset mathematical :name "mathematical.right-ones")
+
 (relation math-rank (MathDims i64))
 (relation math-unit-counts (MathDims))
 (math-rank (MathNil) 0)

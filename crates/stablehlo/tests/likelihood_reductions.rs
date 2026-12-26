@@ -507,3 +507,38 @@ fn continued_poisson_takes_the_poisson_reduction() {
     );
     assert!(emit(&large, Dtype::F64).contains("stablehlo.reduce"));
 }
+
+#[test]
+fn binomial_design_preserves_each_trial_coefficient() {
+    // At the first logit the two coefficients multiply to 2*6, not choose(6,3).
+    let source = "b=elementof(reals)\nx=[1.0,1.0,2.0,2.0]\nn=[2,4,1,3]\ny=[1,2,0,0]\n\
+        inputs=b\noutputs=logdensityof(Binomial.(n,invlogit.(b .* x)),y)";
+    for dtype in [Dtype::F32, Dtype::F64] {
+        let grouped = |src: &str| {
+            emit(src, dtype)
+                .lines()
+                .any(|line| evaluates_logit(line) && line.contains("tensor<2xf"))
+        };
+        assert!(grouped(source), "{}", emit(source, dtype));
+        assert!(!emit(source, dtype).contains("stablehlo.gather"));
+        let bad = model(&source.replace("[2,4,1,3]", "[2,4,0,3]"));
+        let error = flatppl_stablehlo::emit(
+            &bad,
+            Mode::LogDensity,
+            &EmitOptions {
+                dtype,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(error.msg.contains("posintegers"));
+        for other in [
+            source.replace("inputs=b", "inputs=(b,n)"),
+            source.replace("inputs=b", "inputs=(b,y)"),
+            source.replace("[1,2,0,0]", "[1,2,2,0]"),
+            source.replace("[1.0,1.0,2.0,2.0]", "[1.0,2.0,3.0,4.0]"),
+        ] {
+            assert!(!grouped(&other), "{other}");
+        }
+    }
+}

@@ -265,6 +265,15 @@ impl Emitter<'_> {
             }
             // §03 "Tables": `t[i]` is row `i` as a record.
             _ if matches!(self.type_of(inner), Some(Type::Table { .. })) => {
+                if let Some(parts) = self.lower_scan_terminal(id, &[inner, selector]) {
+                    let parts = parts?;
+                    let index = parts
+                        .fields
+                        .as_ref()
+                        .and_then(|fields| fields.iter().position(|&f| self.m.resolve(f) == name))
+                        .ok_or_else(|| unknown_field(id, name))?;
+                    return Ok(parts.field_parts().swap_remove(index));
+                }
                 let column = self.lower_field(inner, name)?;
                 self.index_rows(id, column, selector, base)
             }

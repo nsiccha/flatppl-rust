@@ -3775,17 +3775,7 @@ fn domain_is_matrix(domain: &Type) -> bool {
 /// Recognise the surface shape of a `pushfwd`'s (ref-resolved) forward argument:
 /// a bare builtin value (`Const`), or a one-input `functionof` lambda `x -> body`
 /// whose boundary is exactly one `%local` placeholder.
-///
-/// A CLOSED reification wrapping either of those — `functionof(v -> get(v, [1]))`,
-/// which has no boundary input of its own — is unwrapped first and recognised as
-/// what it wraps. §04 forbids a nullary callable "as this would make them
-/// equivalent to known values", so the wrapper carries no meaning the shapes below
-/// need; without this the reified spelling misses the recogniser its plain spelling
-/// reaches, and refuses with a bijection-annotation misdiagnosis.
-/// [`crate::kernel::classify_reification`] unwraps nested wrappers to a fixpoint, so
-/// no recursion is needed here.
 fn recognise(m: &Module, f: NodeId) -> Recognized {
-    let f = crate::kernel::resolve_closed_reification(m, f).unwrap_or(f);
     match m.node(f) {
         Node::Const(sym) => Recognized::BareConst {
             op: match m.const_ref(f) {

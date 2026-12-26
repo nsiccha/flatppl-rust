@@ -12,6 +12,7 @@ fn emit(source: &str) -> Result<String, String> {
         Mode::LogDensity,
         &EmitOptions {
             dtype: Dtype::F64,
+            restrict_enzyme_compatible: false,
             ..Default::default()
         },
     )
@@ -21,6 +22,11 @@ fn emit(source: &str) -> Result<String, String> {
 #[test]
 fn every_selector_kind_lowers_to_one_scatter_add() {
     for (inputs, call, result) in [
+        (
+            "x = elementof(cartpow(complexes, 3))",
+            "scatter(x, 4, [2, 4, 2])",
+            "tensor<4xcomplex<f64>>",
+        ),
         (
             "x = elementof(cartpow(reals, 3))",
             "scatter(x, 4, [2, 4, 2])",

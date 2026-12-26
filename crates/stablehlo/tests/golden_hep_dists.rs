@@ -167,8 +167,7 @@ fn landau_and_voigtian_accept_runtime_parameters() {
 //
 // `ContinuedPoisson` is a `%finite` measure, not a probability measure, so
 // `lawof` refuses it (§04: "an unnormalized measure is not its own law"). Every
-// shape below therefore reaches the density the way HistFactory's own converter
-// output does: `functionof(...)` + `likelihoodof(...)`.
+// score the fixed rate directly and reify the parameterised rate below.
 //
 // Executed, not merely pinned. Under the suite's IREE executor
 // (`unified/stablehlo_exec.py`), against the §09 closed form
@@ -204,9 +203,7 @@ fn landau_and_voigtian_accept_runtime_parameters() {
 const CONTINUED_POISSON_SRC: &str = "\
 hep = standard_module(\"particle-physics\", \"0.1\")
 x = elementof(nonnegreals)
-aux = functionof(hep.ContinuedPoisson(rate = 4.5))
-aux_lik = likelihoodof(aux, x)
-lp = logdensityof(aux_lik, record(x = x))
+lp = logdensityof(hep.ContinuedPoisson(rate = 4.5), x)
 inputs = (x)
 outputs = (lp)";
 

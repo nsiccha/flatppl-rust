@@ -1,4 +1,4 @@
-//! Cotangents for records with fixed-shape real leaves.
+//! Cotangents for records with fixed-shape numeric fields.
 
 use flatppl_core::BuiltinId;
 use flatppl_core::graph;
@@ -26,7 +26,10 @@ pub(super) fn is_differentiable(ty: &Type) -> bool {
             nrows: Dim::Static(_),
             ..
         } => table::columns(ty).is_some_and(|columns| fields_are_differentiable(&columns)),
-        _ => tensor::real_shape_of(ty).is_some() || tensor::array_of_arrays(ty).is_some(),
+        _ => {
+            tensor::tangent_axes_of(ty).is_some_and(tensor::fixed)
+                || tensor::array_of_arrays(ty).is_some()
+        }
     }
 }
 
@@ -58,7 +61,7 @@ pub(super) fn is_passive(ty: &Type) -> bool {
 
 pub(super) fn tangent_type(ty: &Type) -> Option<Type> {
     is_differentiable(ty)
-        .then(|| ty.tangent_components())
+        .then(|| ty.query_tangent_components())
         .flatten()
 }
 

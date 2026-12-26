@@ -9,7 +9,7 @@ use crate::sufficient_statistics::{
 use flatppl_core::{Dim, Module, NodeId, ScalarType, Symbol, Type};
 
 /// Keep the rounding error of a partial sum when adding terms of different magnitude.
-fn compensated_sum(terms: impl Iterator<Item = f64>) -> (f64, f64) {
+pub(super) fn compensated_sum(terms: impl Iterator<Item = f64>) -> (f64, f64) {
     let mut sum = 0.0_f64;
     let mut correction = 0.0;
     for term in terms {

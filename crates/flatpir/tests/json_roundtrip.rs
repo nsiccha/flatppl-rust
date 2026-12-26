@@ -853,3 +853,17 @@ fn rejects_an_empty_name() {
         { "name": "", "expr": { "int": 1 } }]}});
     assert!(from_json(&doc).is_err());
 }
+
+#[test]
+fn numeric_wrappers_in_files_require_json_numbers() {
+    for invalid in [
+        r#"{"int":"9223372036854775808"}"#,
+        r#"{"real":"1e309"}"#,
+        r#"{"int":1.25}"#,
+    ] {
+        let file = format!(
+            r#"{{"%module":{{"public":["x"],"binds":[{{"name":"x","expr":{invalid}}}]}}}}"#
+        );
+        assert!(flatppl_flatpir::read_json(&file).is_err(), "{file}");
+    }
+}

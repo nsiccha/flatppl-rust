@@ -7,6 +7,7 @@
 //! [`LoadedModule::compile`] lowers explicit FlatPPL `inputs` and `outputs` to
 //! StableHLO plus a tensor ABI. The host chooses execution and differentiation.
 
+pub use flatppl_autodiff::Mode as DerivativeMode;
 pub use flatppl_determinizer::InspectionTerm;
 mod analysis;
 mod compiler;
@@ -28,7 +29,7 @@ pub use compiler::{
     PreparedLikelihood,
 };
 pub use constants::{ArrayData, Constant};
-pub use data::{DataError, load_fixed_data, resolve_data_sources};
+pub use data::{DataError, load_fixed_data, load_fixed_data_for_dtype, resolve_data_sources};
 pub use export::{Export, Field, RuntimeStatus, Schema};
 pub use flatppl_determinizer::PreparationOptions;
 pub use flatppl_determinizer::{
