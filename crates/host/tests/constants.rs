@@ -36,6 +36,45 @@ fn simultaneous_sizes_and_nested_table_constants_keep_column_values()
 }
 
 #[test]
+fn record_size_validates_a_simultaneously_bound_array() -> Result<(), Box<dyn std::error::Error>> {
+    let mut context = Context::default();
+    let query = context.parse(
+        "d = external(cartprod(t = posintegers))\n\
+         x = external(cartpow(reals, d.t - 1))\n\
+         y = external(reals)\ninputs = (d, x, y)\noutputs = sum(x) + y",
+        None,
+        None,
+    )?;
+    let constants = |t| {
+        [
+            (
+                "x".into(),
+                Constant::Array {
+                    shape: vec![2],
+                    data: vec![Constant::Real(1.0), Constant::Real(2.0)].into(),
+                },
+            ),
+            (
+                "d".into(),
+                Constant::Record(vec![("t".into(), Constant::Integer(t))]),
+            ),
+        ]
+    };
+    let bound = context.set(&query, &constants(3))?;
+    let expected = context.parse(
+        "y = external(reals)\ninputs = y\noutputs = sum([1.0, 2.0]) + y",
+        None,
+        None,
+    )?;
+    assert_eq!(
+        bound.compile(&EmitOptions::default())?.stablehlo,
+        expected.compile(&EmitOptions::default())?.stablehlo
+    );
+    assert!(context.set(&query, &constants(4)).is_err());
+    Ok(())
+}
+
+#[test]
 fn bound_sizes_match_literal_sources_without_changing_the_original()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut context = Context::default();

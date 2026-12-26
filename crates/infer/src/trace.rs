@@ -5,6 +5,7 @@
 //! cycle is an error (the module is not a DAG); the offending binding gets a
 //! `(%failed …)` type so the gap is visible in annotated output.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -35,6 +36,7 @@ enum Work {
 
 /// Mutable annotations belong to one substitution context, not to the graph.
 struct Scope {
+    promoted_inputs: OnceCell<HashSet<Symbol>>,
     diags: Vec<Diagnostic>,
     inferred: HashMap<NodeId, (Type, Phase)>,
     vsets: HashMap<NodeId, ValueSet>,
@@ -219,6 +221,8 @@ struct ImportedCallFrame {
 
 pub(crate) struct Inferencer<'m, 's> {
     pub(crate) module: &'m mut Module,
+    // Collect the query boundary only when a fixed-value read follows a name.
+    promoted_inputs: OnceCell<HashSet<Symbol>>,
     pub(crate) level: Level,
     pub(crate) concrete_empty_axes: bool,
     body_memos: BodyMemos,
@@ -324,6 +328,7 @@ impl<'m, 's> Inferencer<'m, 's> {
     ) -> Self {
         Inferencer {
             module,
+            promoted_inputs: OnceCell::new(),
             level,
             concrete_empty_axes: false,
             session,
@@ -359,6 +364,7 @@ impl<'m, 's> Inferencer<'m, 's> {
 
     fn suspend_scope(&mut self) -> Scope {
         Scope {
+            promoted_inputs: std::mem::take(&mut self.promoted_inputs),
             diags: std::mem::take(&mut self.diags),
             inferred: std::mem::take(&mut self.inferred),
             vsets: std::mem::take(&mut self.vsets),
@@ -374,6 +380,7 @@ impl<'m, 's> Inferencer<'m, 's> {
     }
 
     fn restore_scope(&mut self, scope: Scope) {
+        self.promoted_inputs = scope.promoted_inputs;
         self.diags = scope.diags;
         self.inferred = scope.inferred;
         self.vsets = scope.vsets;
@@ -820,6 +827,12 @@ impl<'m, 's> Inferencer<'m, 's> {
 
     pub(crate) fn is_substituted(&self, id: NodeId) -> bool {
         self.seeds.contains_key(&id)
+    }
+
+    pub(crate) fn is_promoted_input(&self, name: Symbol) -> bool {
+        self.promoted_inputs
+            .get_or_init(|| flatppl_core::query::promoted_input_names(self.module))
+            .contains(&name)
     }
 
     fn drain_work(&mut self, work: &mut Vec<Work>) {

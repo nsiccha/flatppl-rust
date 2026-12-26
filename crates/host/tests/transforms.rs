@@ -1,5 +1,49 @@
-use flatppl_host::{Context, EmitOptions};
+use flatppl_host::{Constant, Context, EmitOptions};
 use serde_json::json;
+
+#[test]
+fn coordinate_sizes_follow_each_record_binding() -> Result<(), Box<dyn std::error::Error>> {
+    let mut context = Context::default();
+    let options = EmitOptions::default();
+    for (size, offset) in [("d.t", 0), ("d.t - 1", 1)] {
+        let query = context.parse(
+            &format!(
+                "d = external(cartprod(t = posintegers))\n\
+                 point = elementof(cartprod(x = cartpow(posreals, {size})))\n\
+                 inputs = point\noutputs = 0.0"
+            ),
+            None,
+            None,
+        )?;
+        for t in [4, 7] {
+            let data = Constant::Record(vec![("t".into(), Constant::Integer(t))]);
+            let bound = context.set(&query, &[("d".into(), data)])?;
+            let maps = context.transform(&bound, true)?;
+            let original = serde_json::to_value(bound.compile(&options)?)?;
+            let free = serde_json::to_value(maps.unconstrained.compile(&options)?)?;
+            let forward = serde_json::to_value(maps.constrain.compile(&options)?)?;
+            let inverse = serde_json::to_value(maps.unconstrain.compile(&options)?)?;
+            let input = &original["inputs"][0]["value"];
+            let coords = &free["inputs"][0]["value"];
+            for schema in [input, coords] {
+                assert_eq!(schema["fields"][0]["value"]["shape"], json!([t - offset]));
+            }
+            assert_eq!(&forward["inputs"][0]["value"], coords);
+            assert_eq!(&forward["output"], input);
+            assert_eq!(&inverse["inputs"][0]["value"], input);
+            assert_eq!(&inverse["output"], coords);
+        }
+        // The unbound external still has no size for a coordinate chart.
+        let Err(error) = context.transform(&query, true) else {
+            panic!("accepted unbound size {size}");
+        };
+        assert!(
+            error.message.contains("point.x: bind domain sizes"),
+            "{error}"
+        );
+    }
+    Ok(())
+}
 
 #[test]
 fn transformed_density_runs_model_checks_inside_its_chart() -> Result<(), Box<dyn std::error::Error>>

@@ -53,6 +53,46 @@ fn runtime_size_vector_retains_its_known_rank() {
     );
 }
 
+/// A field projection (§03) demands only that field's fixed value (§17.1).
+/// An unrelated, still-unbound external must not hide a known shape.
+#[test]
+fn fixed_record_fields_supply_scalar_and_vector_sizes() {
+    let src = r#"
+        count = 8
+        sizes = record(n = count - 1, axes = [2, 5])
+        data = record(other = external(posintegers), sizes = sizes)
+        alias = data.sizes
+        x = zeros([alias.n, get0(data.sizes, "n") - 3])
+        y = zeros(data.sizes.axes)
+    "#;
+    let out = ir_at(src, Level::Shape);
+    for (name, dims) in [("x", "7 4"), ("y", "2 5")] {
+        assert!(
+            out.contains(&format!(
+                "(%bind {name} (%meta ((%array 2 ({dims}) (%scalar real))"
+            )),
+            "{out}"
+        );
+    }
+    assert!(diags_at(src, Level::Shape).is_empty());
+}
+
+#[test]
+fn promoted_record_or_field_dependency_cannot_fix_a_size() {
+    for input in ["alias", "count"] {
+        let src = format!(
+            "count = 8\ndata = record(n = count - 1)\nalias = data\n\
+             inputs = {input}\nx = zeros(data.n)"
+        );
+        let out = ir_at(&src, Level::Shape);
+        assert!(
+            out.contains("(%bind x (%meta ((%array 1 (%dynamic) (%scalar real))"),
+            "{out}"
+        );
+        assert!(diags_at(&src, Level::Shape).is_empty());
+    }
+}
+
 /// A reduction over a fixed shape vector resolves a scalar dim: `prod(sizeof(M))`
 /// = 2·5 = 10 (the total element count), driving an `iid` length. Exercises the
 /// value-domain past scalars — a `prod` folding a `FixedValue::Vec`.

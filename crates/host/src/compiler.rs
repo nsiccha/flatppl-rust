@@ -1275,32 +1275,8 @@ impl Context {
             let node = value.alloc(&mut parsed).map_err(fail)?;
             parsed.set_binding_rhs(bid, node);
         }
-        // Resolve every declaration after simultaneous substitution, including
-        // dimensions supplied in this call. Keep these roots out of the snapshot.
-        let mut validation = parsed.clone();
-        for (i, &(_, rhs)) in declarations.iter().enumerate() {
-            let name = validation.intern(&format!("<constant-domain-{i}>"));
-            validation.add_binding(Binding {
-                name,
-                rhs,
-                synthetic: true,
-                public: false,
-                doc: None,
-            });
-        }
-        if let Some(d) = flatppl_infer::infer_module(&mut validation, &module.bundle, Level::Shape)
-            .into_iter()
-            .find(|d| d.severity == Severity::Error)
-        {
-            return Err(fail(d.message));
-        }
-        for ((name, value), (bid, declaration)) in constants.iter().zip(declarations) {
-            let value = value
-                .validated(&validation, declaration)
-                .map_err(|error| fail(format!("constant `{name}`: {error}")))?;
-            let node = value.alloc(&mut parsed).map_err(fail)?;
-            parsed.set_binding_rhs(bid, node);
-        }
+        // A newly bound size is already fixed when validating other constants
+        // in this call. Remove it from the runtime inputs before inference.
         let inputs = parsed
             .public_bindings()
             .find(|(_, b)| parsed.resolve(b.name) == "inputs")
@@ -1330,6 +1306,32 @@ impl Context {
                     parsed.set_binding_rhs(bid, rhs);
                 }
             }
+        }
+        // Resolve every declaration after simultaneous substitution, including
+        // dimensions supplied in this call. Keep these roots out of the snapshot.
+        let mut validation = parsed.clone();
+        for (i, &(_, rhs)) in declarations.iter().enumerate() {
+            let name = validation.intern(&format!("<constant-domain-{i}>"));
+            validation.add_binding(Binding {
+                name,
+                rhs,
+                synthetic: true,
+                public: false,
+                doc: None,
+            });
+        }
+        if let Some(d) = flatppl_infer::infer_module(&mut validation, &module.bundle, Level::Shape)
+            .into_iter()
+            .find(|d| d.severity == Severity::Error)
+        {
+            return Err(fail(d.message));
+        }
+        for ((name, value), (bid, declaration)) in constants.iter().zip(declarations) {
+            let value = value
+                .validated(&validation, declaration)
+                .map_err(|error| fail(format!("constant `{name}`: {error}")))?;
+            let node = value.alloc(&mut parsed).map_err(fail)?;
+            parsed.set_binding_rhs(bid, node);
         }
         let identity = format!("bound:{}", self.next_inline);
         self.next_inline += 1;
