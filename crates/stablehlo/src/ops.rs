@@ -3206,15 +3206,7 @@ fn get_literal_value_at(
         let sliced = e.slice(&v, &[idx], &[idx + 1], &[1]);
         return Ok(e.reshape(&sliced, MlirTy::Scalar));
     }
-    let mut limits = match &v.ty {
-        MlirTy::Ranked(dims) => dims.iter().copied().collect::<Option<Vec<_>>>(),
-        _ => None,
-    }
-    .ok_or_else(|| EmitError::at(id, "get/get0: indexing needs a static shape"))?;
-    let mut starts = vec![0; limits.len()];
-    starts[batch] = idx;
-    limits[batch] = idx + 1;
-    let sliced = e.slice(&v, &starts, &limits, &vec![1; limits.len()]);
+    let sliced = slice_outer_axis(e, id, &v, idx, idx + 1)?;
     let mut result_dims = match &v.ty {
         MlirTy::Ranked(dims) => dims.clone(),
         _ => unreachable!(),
@@ -3222,6 +3214,26 @@ fn get_literal_value_at(
     result_dims.remove(batch);
     let result = e.reshape(&sliced, MlirTy::Ranked(result_dims));
     Ok(e.with_typed_axes(id, result))
+}
+
+/// Slice the first cell axis, retaining the batch prefix and even a singleton axis.
+fn slice_outer_axis(
+    e: &mut Emitter,
+    id: NodeId,
+    v: &Value,
+    start: u64,
+    end: u64,
+) -> Result<Value, EmitError> {
+    let mut limits = match &v.ty {
+        MlirTy::Ranked(dims) => dims.iter().copied().collect::<Option<Vec<_>>>(),
+        _ => None,
+    }
+    .ok_or_else(|| EmitError::at(id, "slicing needs a static shape"))?;
+    let axis = e.batch_rank(v);
+    let mut starts = vec![0; limits.len()];
+    starts[axis] = start;
+    limits[axis] = end;
+    Ok(e.slice(v, &starts, &limits, &vec![1; limits.len()]))
 }
 
 /// The runtime-index fallback — see [`lower_get`]. Reached once
@@ -3382,8 +3394,8 @@ enum ElemSet {
 /// `in(v, S)` (spec §06 membership predicate `_ in R`) over a §03 element set,
 /// or over `cartpow(S, n)` of one for a vector variate.
 ///
-/// Positional `cartprod` checks each scalar coordinate against its own
-/// element set. Named `cartprod` checks the corresponding record fields.
+/// Positional `cartprod` checks consecutive scalar or vector components.
+/// Named `cartprod` checks the corresponding record fields.
 fn lower_in(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, EmitError> {
     let [v_id, set_id] = args_exact(id, args)?;
     // The ABI represents a table by its columns. Treating those columns as
@@ -3462,48 +3474,19 @@ fn lower_membership(
         ));
     };
 
-    if let Node::Call(c) = e.node(set_id)
-        && matches!(c.head, CallHead::Builtin(s) if e.resolve(s) == "cartprod")
-        && c.named.is_empty()
-    {
-        let sets = c.args.clone();
-        if e.cell_ty(v) != MlirTy::Ranked(vec![Some(sets.len() as u64)]) {
-            return Err(EmitError::at(
-                id,
-                "'in' over cartprod needs a vector with one scalar per set",
-            ));
-        }
-        let mut members = Vec::with_capacity(sets.len());
-        for (i, set) in sets.into_iter().enumerate() {
-            let set = classify_elem_set(e, id, set)?;
-            let index = e.int_value_const(i as i64);
-            let cell = e.gather_cells(v, &index, 0);
-            members.push(elem_membership(e, id, &cell, set)?);
-        }
-        return members
-            .into_iter()
-            .reduce(|a, b| e.and(&a, &b))
-            .ok_or_else(|| EmitError::at(id, "'in' over an empty cartprod is unsupported"));
+    if let Some(sets) = positional_sets(e, set_id) {
+        let pending = sets.iter().rev().copied().collect();
+        return product_membership(e, id, v, pending);
     }
 
     // §03 `cartpow(S, size)`: "the Cartesian power of `S` with shape `size`" —
     // membership holds when EVERY cell is in `S`, so the per-cell predicate is
     // all-reduced to the scalar `i1` the enclosing `ifelse` needs.
     if let Some((elem_id, n_id)) = cartpow_parts(e, set_id) {
-        let dims = match &v.ty {
-            MlirTy::Ranked(dims) if dims.len() == 1 => dims.clone(),
-            other => {
-                return Err(EmitError::at(
-                    id,
-                    format!(
-                        "'in' over cartpow: only a rank-1 (vector) point is supported, got {other:?}"
-                    ),
-                ));
-            }
-        };
+        let len = membership_vector_len(e, id, v, "cartpow")?;
         // A literal power that disagrees with the point's own static length is a
         // type error upstream, not something to lower against one of the two.
-        if let (Node::Lit(Scalar::Int(n)), Some(len)) = (e.node(n_id), dims[0])
+        if let (Node::Lit(Scalar::Int(n)), Some(len)) = (e.node(n_id), len)
             && (*n < 0 || (*n as u64) != len)
         {
             return Err(EmitError::at(
@@ -3526,6 +3509,88 @@ fn lower_membership(
 
     let set = classify_elem_set(e, id, set_id)?;
     elem_membership(e, id, v, set)
+}
+
+/// A batch prefix belongs to the caller, outside the point tested by `in`.
+fn membership_vector_len(
+    e: &Emitter,
+    id: NodeId,
+    v: &Value,
+    set: &str,
+) -> Result<Option<u64>, EmitError> {
+    match e.cell_ty(v) {
+        MlirTy::Ranked(dims) if dims.len() == 1 => Ok(dims[0]),
+        other => Err(EmitError::at(
+            id,
+            format!("'in' over {set}: only a rank-1 (vector) point is supported, got {other:?}"),
+        )),
+    }
+}
+
+fn positional_sets<'a>(e: &'a Emitter, set: NodeId) -> Option<&'a [NodeId]> {
+    let Node::Call(c) = e.node(set) else {
+        return None;
+    };
+    (c.head == CallHead::Builtin(BuiltinId::Cartprod) && c.named.is_empty()).then_some(&c.args)
+}
+
+/// §03: a positional product concatenates the members of its component sets.
+/// Walk nested products in order, consuming each leaf's width exactly once.
+fn product_membership(
+    e: &mut Emitter,
+    id: NodeId,
+    v: &Value,
+    mut pending: Vec<NodeId>,
+) -> Result<Value, EmitError> {
+    let Some(len) = membership_vector_len(e, id, v, "cartprod")? else {
+        return Err(EmitError::at(
+            id,
+            "'in' over cartprod needs a statically sized vector",
+        ));
+    };
+    let mismatch = || {
+        EmitError::at(
+            id,
+            format!("'in' over cartprod: component sizes do not match point length {len}"),
+        )
+    };
+    let mut start = 0u64;
+    let mut members = Vec::with_capacity(pending.len());
+    while let Some(set) = pending.pop() {
+        let set = e.resolve_ref_one(set);
+        if let Some(parts) = positional_sets(e, set) {
+            pending.extend(parts.iter().rev().copied());
+            continue;
+        }
+        let size = cartpow_parts(e, set)
+            .map(|(_, size)| size)
+            .or_else(|| vector_set_parts(e, set).map(|(_, size)| size));
+        let point = if let Some(size) = size {
+            let width = crate::arrays::fixed_vector_extent(e, size, "cartprod")?;
+            let end = start
+                .checked_add(width)
+                .filter(|&n| n <= len)
+                .ok_or_else(mismatch)?;
+            let block = slice_outer_axis(e, id, v, start, end)?;
+            start = end;
+            block
+        } else {
+            if start >= len {
+                return Err(mismatch());
+            }
+            let index = e.int_value_const(start as i64);
+            start += 1;
+            e.gather_cells(v, &index, 0)
+        };
+        members.push(lower_membership(e, id, &Lowered::Tensor(point), set)?);
+    }
+    if start != len {
+        return Err(mismatch());
+    }
+    members
+        .into_iter()
+        .reduce(|a, b| e.and(&a, &b))
+        .ok_or_else(|| EmitError::at(id, "'in' over an empty cartprod is unsupported"))
 }
 
 /// The §03 sets of real n-vectors that `in` tests as a whole.
@@ -3572,23 +3637,7 @@ fn vector_set_membership(
     set: VectorSet,
     n_id: NodeId,
 ) -> Result<Value, EmitError> {
-    let point_ty = if matches!(set, VectorSet::StdSimplex) {
-        e.cell_ty(v)
-    } else {
-        v.ty.clone()
-    };
-    let len = match &point_ty {
-        MlirTy::Ranked(dims) if dims.len() == 1 => dims[0],
-        other => {
-            return Err(EmitError::at(
-                id,
-                format!(
-                    "'in' over a vector set: only a rank-1 (vector) point is supported, got {other:?}"
-                ),
-            ));
-        }
-    };
-    let Some(len) = len else {
+    let Some(len) = membership_vector_len(e, id, v, "a vector set")? else {
         return Err(EmitError::at(
             id,
             "'in' over a vector set: the point's length must be static",
@@ -3612,8 +3661,8 @@ fn vector_set_membership(
         VectorSet::Ordered if len < 2 => real,
         VectorSet::Ordered => {
             // `NaN` makes a difference `NaN`, and `NaN > 0` is false.
-            let upper = e.slice(v, &[1], &[len], &[1]);
-            let lower = e.slice(v, &[0], &[len - 1], &[1]);
+            let upper = slice_outer_axis(e, id, v, 1, len)?;
+            let lower = slice_outer_axis(e, id, v, 0, len - 1)?;
             let gap = e.sub(&upper, &lower);
             let zero = e.constant_like(0.0, &gap);
             e.compare("GT", &gap, &zero)
