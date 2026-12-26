@@ -52,6 +52,37 @@ fn imported_json_uses_its_source_path_and_declared_fields_and_prefixes()
 }
 
 #[test]
+fn module_integer_sizes_a_scan_over_loaded_weights() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = directory("conditional-size");
+    std::fs::write(dir.join("data.json"), r#"{"w":[1.0,1.5,1.0]}"#)?;
+    let main = r#"m = load_module("shape.flatppl", n = 3)
+point = elementof(cartprod(x = cartpow(reals, 3)))
+inputs = point
+outputs = m.result(point.x)"#;
+    let compile = |size: &str| -> Result<_, Box<dyn std::error::Error>> {
+        std::fs::write(
+            dir.join("shape.flatppl"),
+            format!(
+                r#"n = external(integers)
+bound = load_data("data.json", cartprod(w = cartpow(reals, 3)))
+q(a, b) = div(a, b) + ifelse(((a < 0) != (b < 0)) && (mod(a, b) != 0), 1, 0)
+add(a, b) = a + b
+score(x, k) = sum(scan(add, 0.0, x[indicesof(zeros({size}))]) .* bound.w)
+result(x) = score(x, n)"#
+            ),
+        )?;
+        let query = Context::default().parse(main, None, dir.join("main.flatppl").to_str())?;
+        Ok(query.compile(&EmitOptions::default())?.stablehlo)
+    };
+    let expected = compile("div(k * (k - 1), 2)")?;
+    for size in ["ifelse(k < 2, 1, 3)", "q(k * (k - 1), 2)", "-q(-7, 2)"] {
+        assert_eq!(compile(size)?, expected, "{size}");
+    }
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn a_long_decimal_bound_still_checks_the_loaded_value() -> Result<(), Box<dyn std::error::Error>> {
     let dir = directory("decimal-bound");
     let path = dir.join("query.flatppl");
