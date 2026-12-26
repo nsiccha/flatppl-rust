@@ -1,0 +1,1332 @@
+{
+  "schema": 1,
+  "line": {
+    "repo": "nsiccha/flatppl-rust",
+    "ref": "dogfood",
+    "sha": "00852355b000ce6c425fa6ac3d3252318450c993"
+  },
+  "upstream": {
+    "repo": "flatppl/flatppl-rust",
+    "ref": "main",
+    "sha": "4c9e4a35071b3686e1c48c8f6be90fe57ac19a2b"
+  },
+  "prepared_at": "2026-12-26T07:49:16Z",
+  "problems": [
+    {
+      "id": "odesolve",
+      "role": "fix",
+      "title": "No ODE solver: add odesolve with Stan rk45-equivalent dense output",
+      "summary": "FlatPPL could not express models whose likelihood needs an ODE solution (PosteriorDB lotka_volterra, one_comp_mm_elim_abs, soil_incubation). odesolve(f, y0, t0, ts[, p]; rtol, atol, max_steps) lowers to an adaptive Dormand-Prince 5(4) integrator that reproduces Boost.Odeint's dense-output integrate_times as Stan's ode_rk45 drives it. Enzyme-JAX forward mode differentiates it; reverse mode needs an Enzyme-JAX build that can reverse data-dependent loops.",
+      "repairs": [],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "1247e3e07e56d213bdcd75dc52d72ddbfc7d0a5d",
+          "bd3b502dc7377b912932030da1ce695b516d6880",
+          "1ee0455063ceabc03b09346b940f009e5bea9fe4",
+          "5cd91e9095287f17650a24091c45e3e2b2216f5c",
+          "e88371b9b09e061e0800d38b04528712cc283709"
+        ],
+        "why_together": "The builtin, its inference rule, the Stan-matching integrator, the doc of its AD boundary, and a rewrite that emits every stage row and error norm through one path without changing the emitted program."
+      },
+      "validation": [
+        {
+          "base": "a7cd995d27de64c8368fd228eac5aaad0cadbf2c",
+          "tests": [
+            "crates/stablehlo/tests/odesolve.rs"
+          ],
+          "result": "passed",
+          "detail": "Lotka-Volterra log density within 4.3e-12 of BridgeStan 2.9.0 log_density at three points; one-compartment Michaelis-Menten and two-pool soil within ~1e-9 of exact solutions; forward-mode derivatives within 5e-8 of central differences of an exact solve."
+        },
+        {
+          "base": "f5508b32904b09fd561ac0255322c4747c171a85",
+          "tests": [
+            "crates/stablehlo/tests/odesolve.rs"
+          ],
+          "result": "passed",
+          "detail": "At 08da2bb: Lotka-Volterra log density within 4.5e-13 of BridgeStan 2.9.0 log_density at three points; at tight tolerances within 8.4e-10 of an exact solve; one-compartment Michaelis-Menten trajectories within 1.5e-9 and two-pool soil pools within 9.1e-10 of exact solutions. The branch's test suites pass at 08da2bb, on upstream f5508b3."
+        },
+        {
+          "base": "34c739211d5de66181b521404fb815ae15e33359",
+          "tests": [
+            "crates/stablehlo/tests/odesolve.rs"
+          ],
+          "result": "passed",
+          "detail": "At 39b770d: Lotka-Volterra log density within 4.5e-13 of BridgeStan 2.9.0 log_density at three points; at tight tolerances within 8.4e-10 of an exact solve; one-compartment Michaelis-Menten trajectories within 1.5e-9 and two-pool soil pools within 9.1e-10 of exact solutions. The branch's test suites pass at 39b770d, on upstream 34c7392."
+        },
+        {
+          "base": "dc532937006fe433507f994c289ba4a0b079c37d",
+          "tests": [
+            "crates/stablehlo/tests/odesolve.rs"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass on upstream dc53293 (core crates at b35d249, all other crates one commit earlier at ad3520a). The comparisons with BridgeStan and exact solutions were not repeated."
+        },
+        {
+          "base": "4c9e4a35071b3686e1c48c8f6be90fe57ac19a2b",
+          "tests": [
+            "crates/stablehlo/tests/odesolve.rs"
+          ],
+          "result": "passed",
+          "detail": "At bdcdeb1b, the ODE emission tests passed. At three public Lotka-Volterra points the maximum absolute difference in log density from BridgeStan 2.9.0 was 7.11e-13 (limit 1e-11). Float64 states differed from independent solutions by at most 4.28e-10 for tight Lotka-Volterra and 6.66e-11 for the two-pool system. Two absorption checks at 1e-10 tolerances exceeded a 4e-9 diagnostic limit against a smooth reference (7.12e-9 and 6.71e-9 upper bounds). The model sets the input to zero at t=0. The previous branch emitted identical code. Across six checks, using the same input rule and tolerances as Boost.Odeint gave agreement within 1.25e-14. Tightening tolerances to 1e-12 reduced the differences from the smooth reference below 6.57e-11."
+        }
+      ]
+    },
+    {
+      "id": "record-set-membership",
+      "role": "regression",
+      "title": "'in' over a record set refused record-valued points that are not written out",
+      "summary": "A truncated record-set Lebesgue prior queried with one whole record input refused with \"'in' over a record set needs a written record point\" (PosteriorDB uk_drivers-state_space_stochastic_level_stochastic_seasonal). Record points are now tested field by field. Upstream fixed this itself (#726). From upstream f5508b3 on the branch runs upstream's lowering and keeps only its regression test of the whole-record query.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/pull/726",
+          "relation": "superseded-by"
+        }
+      ],
+      "fix": {
+        "originals": [
+          "fdc0e1a3807560fee44df8a0caad1ecf7f374953"
+        ],
+        "why_together": "One lowering change and its test."
+      },
+      "validation": [
+        {
+          "base": "a7cd995d27de64c8368fd228eac5aaad0cadbf2c",
+          "tests": [
+            "crates/stablehlo/tests/record_set_membership.rs"
+          ],
+          "result": "passed",
+          "detail": "Values and Enzyme gradients bit-identical to the written-record query at the three testsuite oracle points; gradients within 4.2e-11 of the BridgeStan-derived expectations."
+        },
+        {
+          "base": "f5508b32904b09fd561ac0255322c4747c171a85",
+          "tests": [
+            "crates/stablehlo/tests/record_set_membership.rs"
+          ],
+          "result": "passed",
+          "detail": "With upstream's lowering: values and Enzyme gradients are bit-identical between the whole-record and the written-record query at the three testsuite oracle points; gradients within 4.2e-11 of the BridgeStan-derived expectations."
+        },
+        {
+          "base": "34c739211d5de66181b521404fb815ae15e33359",
+          "tests": [
+            "crates/stablehlo/tests/record_set_membership.rs"
+          ],
+          "result": "passed",
+          "detail": "With upstream's lowering: values and Enzyme gradients are bit-identical between the whole-record and the written-record query at the three testsuite oracle points; gradients within 4.2e-11 of the BridgeStan-derived expectations."
+        },
+        {
+          "base": "dc532937006fe433507f994c289ba4a0b079c37d",
+          "tests": [
+            "crates/stablehlo/tests/record_set_membership.rs"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass on upstream dc53293 (core crates at b35d249, all other crates one commit earlier at ad3520a)."
+        },
+        {
+          "base": "4c9e4a35071b3686e1c48c8f6be90fe57ac19a2b",
+          "tests": [
+            "crates/stablehlo/tests/record_set_membership.rs"
+          ],
+          "result": "passed",
+          "detail": "The emission regression passed. In Float64, the positive ordered pair scored 0. Three ordered inputs with a zero or negative coordinate scored negative infinity."
+        }
+      ]
+    },
+    {
+      "id": "lognormal-cdf",
+      "role": "regression",
+      "title": "Truncated LogNormal could not be normalized (no LogNormal CDF)",
+      "summary": "normalize(truncate(LogNormal(mu, sigma), interval(a, b))) refused because builtin_touniform had no LogNormal CDF. Upstream added the CDF itself (#749). From upstream f5508b3 on the branch runs upstream's and keeps only its regression test of the truncated law.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/pull/749",
+          "relation": "superseded-by"
+        }
+      ],
+      "fix": {
+        "originals": [
+          "520bcd24e138287d53d68395f71c0e96317d0cf4"
+        ],
+        "why_together": "One registry entry and its test."
+      },
+      "validation": [
+        {
+          "base": "a7cd995d27de64c8368fd228eac5aaad0cadbf2c",
+          "tests": [
+            "crates/stablehlo/tests/lognormal_cdf.rs"
+          ],
+          "result": "passed",
+          "detail": "Log densities within 4.4e-16 of scipy.stats.lognorm; Enzyme gradients within ~1e-10 of central differences."
+        },
+        {
+          "base": "f5508b32904b09fd561ac0255322c4747c171a85",
+          "tests": [
+            "crates/stablehlo/tests/lognormal_cdf.rs"
+          ],
+          "result": "passed",
+          "detail": "With upstream's CDF: log densities within 4.4e-16 of scipy.stats.lognorm; Enzyme gradients within 5e-10 of central differences."
+        },
+        {
+          "base": "34c739211d5de66181b521404fb815ae15e33359",
+          "tests": [
+            "crates/stablehlo/tests/lognormal_cdf.rs"
+          ],
+          "result": "passed",
+          "detail": "With upstream's CDF: log densities within 4.4e-16 of scipy.stats.lognorm; Enzyme gradients within 4.8e-10 of central differences."
+        },
+        {
+          "base": "dc532937006fe433507f994c289ba4a0b079c37d",
+          "tests": [
+            "crates/stablehlo/tests/lognormal_cdf.rs"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass on upstream dc53293 (core crates at b35d249, all other crates one commit earlier at ad3520a)."
+        },
+        {
+          "base": "4c9e4a35071b3686e1c48c8f6be90fe57ac19a2b",
+          "tests": [
+            "crates/stablehlo/tests/lognormal_cdf.rs"
+          ],
+          "result": "passed",
+          "detail": "The normalizer test passed. The sum of log densities for two truncated LogNormal laws agreed with SciPy to within 1.78e-15 at four Float64 points."
+        }
+      ]
+    },
+    {
+      "id": "logit-scale-bernoulli-binomial",
+      "role": "fix",
+      "title": "Bernoulli/Binomial densities with an invlogit probability saturate at large logits",
+      "summary": "Bernoulli/Binomial densities with an invlogit probability are scored on the logit scale in StableHLO (finite values and gradients at large logits). Upstream fixed this itself (#725): it scores both outcomes from the smaller probability and the log odds. From upstream f5508b3 on the branch runs upstream's code and carries none of its own for this.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/pull/725",
+          "relation": "superseded-by"
+        }
+      ],
+      "fix": {
+        "originals": [
+          "fa5ffd65853df07f3494c225bcf40d0dd9dd4da1"
+        ],
+        "why_together": "One lowering change across the density and likelihood-summary paths, with its tests."
+      },
+      "validation": [
+        {
+          "base": "a7cd995d27de64c8368fd228eac5aaad0cadbf2c",
+          "tests": [
+            "crates/stablehlo/tests/logit_link_densities.rs"
+          ],
+          "result": "passed",
+          "detail": "Finite values and gradients at logits of +-1000; full-model SAT 2PL scores within 7e-10 of BridgeStan at abilities +-50."
+        },
+        {
+          "base": "f5508b32904b09fd561ac0255322c4747c171a85",
+          "tests": [
+            "crates/host/tests/repeated_predictors.rs",
+            "crates/stablehlo/tests/golden.rs"
+          ],
+          "result": "passed",
+          "detail": "With upstream's scoring: grouped logit Bernoulli and Binomial scores within 6.3e-16 of the unreduced program at six points with logits up to 800, all finite; PosteriorDB wells and GLM binomial queries finite at eight reference points with gradients within 2.9e-15 relative."
+        },
+        {
+          "base": "34c739211d5de66181b521404fb815ae15e33359",
+          "tests": [
+            "crates/host/tests/repeated_predictors.rs",
+            "crates/stablehlo/tests/golden.rs"
+          ],
+          "result": "passed",
+          "detail": "With upstream's scoring: grouped logit Bernoulli and Binomial scores within 6.3e-16 of the unreduced program at six points with logits up to 800, all finite; PosteriorDB wells and GLM binomial queries finite at eight reference points with gradients within 2.9e-15 relative of the Wren oracle."
+        },
+        {
+          "base": "dc532937006fe433507f994c289ba4a0b079c37d",
+          "tests": [
+            "crates/host/tests/repeated_predictors.rs",
+            "crates/stablehlo/tests/golden.rs"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass on upstream dc53293 (core crates at b35d249, all other crates one commit earlier at ad3520a)."
+        },
+        {
+          "base": "4c9e4a35071b3686e1c48c8f6be90fe57ac19a2b",
+          "tests": [
+            "crates/host/tests/repeated_predictors.rs",
+            "crates/stablehlo/tests/golden.rs"
+          ],
+          "result": "passed",
+          "detail": "At bdcdeb1b, 4,397 Rust tests passed across 18 crates. One optional corpus test was ignored. The public StableHLO suite at 5728b1e1 gave identical outcomes on this branch and pure upstream (1,390 passes and six expected failures each)."
+        }
+      ]
+    },
+    {
+      "id": "corrcholesky",
+      "role": "fix",
+      "title": "No set for Cholesky correlation factors (support of LKJCholesky)",
+      "summary": "Models with Cholesky-factor correlation parameters (PosteriorDB dogs-dogs_nonhierarchical, sat-hier_2pl, synthetic_grid_RBF_kernels-kronecker_gp) could not declare or chart them. corrcholesky(n) adds the set with Stan's chart and n(n-1)/2 free coordinates. Upstream now counts the free coordinates of LKJ and LKJCholesky laws (#867); corrcholesky(n) of static size reports the same count, so laws supported on it can be scaled and combined like upstream's own.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/pull/867",
+          "relation": "related"
+        }
+      ],
+      "fix": {
+        "originals": [
+          "d61c641b0def5d39619b7320b583fdf770733c21",
+          "b35d2490ae1ab7fbb0e1444f0bd50bb45beb4eca"
+        ],
+        "why_together": "The set across core, inference, FlatPIR, host chart, StableHLO membership, Stan emission and tooling, and its count of free coordinates for upstream's rules on lower-dimensional laws."
+      },
+      "validation": [
+        {
+          "base": "a7cd995d27de64c8368fd228eac5aaad0cadbf2c",
+          "tests": [
+            "crates/infer",
+            "crates/host",
+            "crates/stablehlo",
+            "crates/stan"
+          ],
+          "result": "passed",
+          "detail": "LKJCholesky log densities within 8.3e-16 relative of Stan math at 60 digits; chart log-Jacobian within 2.3e-13 of Stan's; free-coordinate gradients match."
+        },
+        {
+          "base": "f5508b32904b09fd561ac0255322c4747c171a85",
+          "tests": [
+            "crates/infer",
+            "crates/host",
+            "crates/stablehlo",
+            "crates/stan"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass at 08da2bb, on upstream f5508b3."
+        },
+        {
+          "base": "34c739211d5de66181b521404fb815ae15e33359",
+          "tests": [
+            "crates/infer",
+            "crates/host",
+            "crates/stablehlo",
+            "crates/stan"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass at 39b770d, on upstream 34c7392."
+        },
+        {
+          "base": "dc532937006fe433507f994c289ba4a0b079c37d",
+          "tests": [
+            "crates/core",
+            "crates/infer",
+            "crates/host",
+            "crates/stablehlo",
+            "crates/stan"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass on upstream dc53293 (core crates at b35d249, all other crates one commit earlier at ad3520a)."
+        },
+        {
+          "base": "4c9e4a35071b3686e1c48c8f6be90fe57ac19a2b",
+          "tests": [
+            "crates/core",
+            "crates/infer",
+            "crates/host",
+            "crates/stablehlo",
+            "crates/stan"
+          ],
+          "result": "passed",
+          "detail": "At bdcdeb1b, 4,397 Rust tests passed across 18 crates. One optional corpus test was ignored. The public StableHLO suite at 5728b1e1 gave identical outcomes on this branch and pure upstream (1,390 passes and six expected failures each)."
+        }
+      ]
+    },
+    {
+      "id": "nested-product-charts",
+      "role": "fix",
+      "title": "Coordinate transforms refused powers of array sets (nested product leaves)",
+      "summary": "Free-coordinate charts refused records with fields such as cartpow(stdsimplex(3), 3) or arrays of vectors (\"coordinate transforms require scalar or scalar-array leaves in records and table rows\"), and inspection domains flattened arrays of arrays to matrices (PosteriorDB hmm_gaussian, iohmm_reg, ldaK2/ldaK5). Powers of array sets are now charted element by element and keep their nesting; linfnorm lowers per cell inside a broadcast. Arrays of positional products such as cartpow(cartprod(reals, posreals), 3) are charted cell by cell too; building an array of non-scalar cells keeps leading batch axes apart from the cell axes. Upstream has since fixed the array construction itself (#864), and the branch runs upstream's code for it; the charts, the domains and the per-cell linfnorm are still only here.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/issues/897",
+          "relation": "reports"
+        },
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/issues/898",
+          "relation": "reports"
+        },
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/pull/864",
+          "relation": "related"
+        }
+      ],
+      "fix": {
+        "originals": [
+          "b2f5579fddbc2df6d479c6e3f6ab385195825b9e",
+          "2fa1bf2eab09612ec00fd5d1fe8f47d0bdcaaffe",
+          "12a5f6c86f418e050561fd393ddaeb4618a52e1b",
+          "37d97c67762d88030360a0c2df30f81ca6e6bcc4"
+        ],
+        "why_together": "A StableHLO prerequisite (per-cell linfnorm) and the host chart and domain changes it enables. The last commit extends the charts to arrays of positional products and keeps batch axes in array construction of such cells."
+      },
+      "validation": [
+        {
+          "base": "a7cd995d27de64c8368fd228eac5aaad0cadbf2c",
+          "tests": [
+            "crates/host",
+            "crates/stablehlo/tests/golden_norms.rs",
+            "crates/stablehlo/tests/golden_order.rs"
+          ],
+          "result": "passed",
+          "detail": "Constrained densities within 1.3e-14 (hmm_gaussian), 7.9e-16 (iohmm_reg) and 4.7e-14 (three_men1-ldaK2) relative of BridgeStan 2.9.0 at its oracle points; round trips within 5.6e-16; log volumes and gradients agree with finite differences."
+        },
+        {
+          "base": "f5508b32904b09fd561ac0255322c4747c171a85",
+          "tests": [
+            "crates/host",
+            "crates/stablehlo/tests/golden_order.rs"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass at 08da2bb, on upstream f5508b3."
+        },
+        {
+          "base": "34c739211d5de66181b521404fb815ae15e33359",
+          "tests": [
+            "crates/host",
+            "crates/stablehlo/tests/golden_order.rs"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass at 39b770d, on upstream 34c7392."
+        },
+        {
+          "base": "dc532937006fe433507f994c289ba4a0b079c37d",
+          "tests": [
+            "crates/host",
+            "crates/stablehlo/tests/golden_order.rs"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass on upstream dc53293 (core crates at b35d249, all other crates one commit earlier at ad3520a)."
+        },
+        {
+          "base": "4c9e4a35071b3686e1c48c8f6be90fe57ac19a2b",
+          "tests": [
+            "crates/host",
+            "crates/stablehlo/tests/golden_order.rs"
+          ],
+          "result": "passed",
+          "detail": "At bdcdeb1b, 4,397 Rust tests passed across 18 crates. One optional corpus test was ignored. The public StableHLO suite at 5728b1e1 gave identical outcomes on this branch and pure upstream (1,390 passes and six expected failures each)."
+        }
+      ]
+    },
+    {
+      "id": "fixed-data-reduction-overhead",
+      "role": "fix",
+      "title": "Likelihood reductions with fixed data re-ran their data-only setup on every call",
+      "summary": "With fixed data, the sufficient-statistic reductions emitted their data-only setup into the scoring program, and XLA does not fold loops over constants: a regression's bounded QR ran on every value and gradient call (PosteriorDB earnings-earn_height, nes1984-nes), and grouped summaries scored each group with its own scalar term (radon partially pooled, 85 groups). LoadedModule::compile_prepared returns the data-only preparation as Export::preparation for a host to run once per compile (python-api: export(..., prepare_fixed_data=True); the default ABI is unchanged), and same-shape group terms are scored as one broadcast plus a sum. Upstream added the prepared compile with the same interface (LoadedModule::compile_prepared, Export::preparation) and its own group vectorizer (#727). From upstream f5508b3 on the branch runs upstream's code and carries none of its own for this.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/pull/727",
+          "relation": "superseded-by"
+        }
+      ],
+      "fix": {
+        "originals": [
+          "77df07a7051195c9a2d24eb8fea253c042c8d04d",
+          "9949b2a39e782a05ed440dee66b1e34547dafc33",
+          "81b081e7a3cbdb8a3b15a66f556dd9eb4d3b43bd"
+        ],
+        "why_together": "The prepared compile and the grouped-term vectorizer address the two halves of the per-call cost of fixed-data reductions; the third commit keeps vectorized invlogit group probabilities on the logit scale."
+      },
+      "validation": [
+        {
+          "base": "a7cd995d27de64c8368fd228eac5aaad0cadbf2c",
+          "tests": [
+            "crates/host/tests/prepared_compile.rs",
+            "crates/determinizer/tests/sufficient_statistics.rs",
+            "crates/host/tests/repeated_predictors.rs"
+          ],
+          "result": "passed",
+          "detail": "Values and gradients agree with the unreduced program within 4.4e-13 relative at four prior points per model, and grouped logit Bernoulli/Binomial scores within 4.3e-16 at logits up to 800. Per jitted value-and-gradient call (one XLA thread, a host running the preparation once): earn_height 135 -> 5.0 us, nes1984 631 -> 4.9 us, radon partially pooled 34 -> 7.6 us, against a 3.9 us jax.jit dispatch floor."
+        },
+        {
+          "base": "f5508b32904b09fd561ac0255322c4747c171a85",
+          "tests": [
+            "crates/host/tests/prepared_compile.rs",
+            "crates/determinizer/tests/sufficient_statistics.rs"
+          ],
+          "result": "passed",
+          "detail": "With upstream's preparation: prepared scores of earnings-earn_height and nes1984-nes agree with the unreduced programs within 8.5e-14 relative in value and gradient at six points, and the per-call programs contain no loop. Inputs, outputs and the preparation interface of 172 host exports are unchanged from the previous tip."
+        },
+        {
+          "base": "34c739211d5de66181b521404fb815ae15e33359",
+          "tests": [
+            "crates/host/tests/prepared_compile.rs",
+            "crates/determinizer/tests/sufficient_statistics.rs"
+          ],
+          "result": "passed",
+          "detail": "With upstream's preparation: prepared scores of earnings-earn_height and nes1984-nes agree with the unreduced programs within 8.5e-14 relative in value and gradient at six points, and the per-call programs contain no loop. Inputs, outputs, runtime statuses and the preparation interface of 180 host exports are unchanged from the previous tip."
+        },
+        {
+          "base": "dc532937006fe433507f994c289ba4a0b079c37d",
+          "tests": [
+            "crates/host/tests/prepared_compile.rs",
+            "crates/determinizer/tests/sufficient_statistics.rs"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass on upstream dc53293 (core crates at b35d249, all other crates one commit earlier at ad3520a)."
+        },
+        {
+          "base": "4c9e4a35071b3686e1c48c8f6be90fe57ac19a2b",
+          "tests": [
+            "crates/host/tests/prepared_compile.rs",
+            "crates/determinizer/tests/sufficient_statistics.rs"
+          ],
+          "result": "passed",
+          "detail": "At bdcdeb1b, 4,397 Rust tests passed across 18 crates. One optional corpus test was ignored. The public StableHLO suite at 5728b1e1 gave identical outcomes on this branch and pure upstream (1,390 passes and six expected failures each)."
+        }
+      ]
+    },
+    {
+      "id": "eigh-jacobi-sweep-cost",
+      "role": "fix",
+      "title": "Real symmetric eigh cost O(n^4) per Jacobi sweep",
+      "summary": "ext-linear-algebra eigh ran its cyclic Jacobi iteration over all n^2 index pairs per sweep and applied every rotation to the whole n x n matrix through masks, carrying a zero imaginary part for real input: O(n^2) per rotation and O(n^4) per sweep. Spectral models were therefore far slower than their dense equivalents (a FlatPPL port of PosteriorDB synthetic_grid_RBF_kernels-kronecker_gp that uses two 30 x 30 eigh calls: 594 ms per log density against 18.7 ms for a dense formulation). Unbatched real input now visits only the pairs p < q in the same cyclic order and updates just rows and columns p and q: O(n) per rotation and O(n^3) per sweep. Rotation formulas, the sweep budget, the convergence and Hermitian checks, sorting and phase canonicalization are unchanged; batched and complex input keep the masked loop. Upstream rewrote the unbatched real loop itself (#724): two-column panels, a signed tangent, and no further rotations after the sweep that follows convergence. From upstream f5508b3 on the branch runs upstream's loop.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/pull/724",
+          "relation": "superseded-by"
+        }
+      ],
+      "fix": {
+        "originals": [
+          "87ebd099b38c69d8a86c24dca2b485a8b6bbc7f9"
+        ],
+        "why_together": "One lowering change and its test."
+      },
+      "validation": [
+        {
+          "base": "a7cd995d27de64c8368fd228eac5aaad0cadbf2c",
+          "tests": [
+            "crates/stablehlo/tests/ext_linalg.rs"
+          ],
+          "result": "passed",
+          "detail": "Eigenvalues within 4.7e-15, eigenvectors (canonical phase) within 8.4e-15 and gradients within 1.2e-12 of numpy and jax.numpy.linalg.eigh for real symmetric n = 1, 2, 3, 5, 8 and 30 (including an RBF kernel with clustered eigenvalues, L L^T of a normalized Cholesky factor, diagonal and rank-one matrices), complex Hermitian n = 3 and 8, and a 4 x 6 x 6 batch. On a score with two 30 x 30 eigendecompositions, one CPU core: value 538-599 -> 6.6-7.1 ms, value and gradient 863-946 -> 254-327 ms."
+        },
+        {
+          "base": "f5508b32904b09fd561ac0255322c4747c171a85",
+          "tests": [
+            "crates/stablehlo/tests/ext_linalg.rs"
+          ],
+          "result": "passed",
+          "detail": "With upstream's loop: eigenvalues within 1.8e-15, residuals within 7.2e-15 and orthogonality within 4.5e-15 of numpy for real symmetric n = 1, 2, 3, 5, 8 and 30 (random, RBF, L L^T, diagonal, rank-one and 1e300-scaled matrices); runtime statuses unchanged. n = 30 value: 0.44 ms against 3.2 ms for the branch's previous 32-sweep loop."
+        },
+        {
+          "base": "34c739211d5de66181b521404fb815ae15e33359",
+          "tests": [
+            "crates/stablehlo/tests/ext_linalg.rs"
+          ],
+          "result": "passed",
+          "detail": "With upstream's loop: eigenvalues within 1.8e-15, residuals within 7.2e-15 and orthogonality within 4.5e-15 of numpy for real symmetric n = 1, 2, 3, 5, 8 and 30 (random, RBF, L L^T, diagonal, rank-one and 1e300-scaled matrices); runtime statuses unchanged. The eight eigh helper programs emitted at 39b770d are byte-identical to those of 08da2bb, where these numbers were measured."
+        },
+        {
+          "base": "dc532937006fe433507f994c289ba4a0b079c37d",
+          "tests": [
+            "crates/stablehlo/tests/ext_linalg.rs"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass on upstream dc53293 (core crates at b35d249, all other crates one commit earlier at ad3520a)."
+        },
+        {
+          "base": "4c9e4a35071b3686e1c48c8f6be90fe57ac19a2b",
+          "tests": [
+            "crates/stablehlo/tests/ext_linalg.rs"
+          ],
+          "result": "passed",
+          "detail": "At bdcdeb1b, 4,397 Rust tests passed across 18 crates. One optional corpus test was ignored. The public StableHLO suite at 5728b1e1 gave identical outcomes on this branch and pure upstream (1,390 passes and six expected failures each)."
+        }
+      ]
+    },
+    {
+      "id": "fixed-data-compile-memory",
+      "role": "fix",
+      "title": "Large fixed load_data exhausted memory at compile time",
+      "summary": "A fixed load_data array became one literal node per value, then one string and one scalar copy per value in the StableHLO emitter, so the 47 million fixed values of PosteriorDB mnist could not be compiled (a run was stopped at 16.9 GiB). Fixed data are now held as packed literal vectors in one shared buffer (Node::Packed), which inference, the emitter and the likelihood reductions treat as the equivalent vector call. load_data borrows JSON number tokens until selection and collects the selected values in typed buffers, and a host Constant::Array keeps its entries in typed buffers (ArrayData, a change to the flatppl-host Rust API). The input format is unchanged. The rules upstream added up to 34c7392 (fixed filter counts, fixed-value proofs, repeated predictor rows, the optimiser's indexed Poisson partition and stacked columns) read the packed form too, and so do those added up to dc53293 (duplicate-event scoring, per-observation trial counts, composed slices and folded scatters). The typed JSON decoder no longer panics on the minimum int64 in a mixed integer and decimal array, and decodes objects in O(n log n) instead of shifting a sorted vector per field (32,000 reverse-ordered keys: 1.2 s to 15 ms). A literal index into a packed vector, such as settings.limits[1] read through its binding name, resolves to its element, so host-prepared inference targets whose bounds come from loaded data stay resolvable. Literal vectors that need exact decimal spellings stay unpacked. Packed arrays now support the Float32 domain checks and shared derivative calculations introduced upstream in #891 and #899.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/pull/891",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/pull/892",
+          "relation": "related"
+        },
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/pull/899",
+          "relation": "related"
+        }
+      ],
+      "fix": {
+        "originals": [
+          "4d7ff67cc0f657e972c7bf2f01a78aae859ff388",
+          "ece73bafccd4ef200f1cc684dee2c4dbab841f87",
+          "d731afce3e85258c0ded24c2aa13b67d232c9267",
+          "284778800cbee3e6c48357e677226b4306e5d32e",
+          "4b4be417ad0cddf37146ebbdc0ab272dfb0f57d3",
+          "b3c470d1eb99d98d7ee8dbd9b09797c57d8a2a7e"
+        ],
+        "why_together": "One representation change across core, inference, the emitter, the reductions and the host data readers, its reading in the fixed-data rules upstream added afterwards, two corrections to its JSON decoder, literal indices into packed vectors through their binding names, which upstream's host-prepared targets read, one shared place that decides how packed literals convert and select, and tests of upstream's newest rules on packed vectors. The readers for those newest rules are part of the merge commit 0a723761. The merge of 4c9e4a35 adapts those readers to exact numbers and the new fixed-data passes."
+      },
+      "validation": [
+        {
+          "base": "a7cd995d27de64c8368fd228eac5aaad0cadbf2c",
+          "tests": [
+            "crates/host/tests/packed_data.rs"
+          ],
+          "result": "passed",
+          "detail": "Every model emits the same StableHLO as before. MNIST-shaped data with 6000 rows (4.7 million values): compile pipeline peak 1.42 -> 0.16 GiB and 24 -> 0.5 s, 586 nodes instead of 4.7 million. The full 47-million-value mnist data compile through the Python bindings at a 2.0 GiB peak in 6 s."
+        },
+        {
+          "base": "f5508b32904b09fd561ac0255322c4747c171a85",
+          "tests": [
+            "crates/host/tests/packed_data.rs"
+          ],
+          "result": "passed",
+          "detail": "At 08da2bb, 114 of the 116 models of the flatppl-testsuite PosteriorDB corpus emit the same StableHLO as upstream f5508b3; the other two differ in a scalar constant reshaped to one element and in value numbering. Values and reverse-mode gradients of all 116 agree with the previous tip within 6.6e-15 and 1.5e-11 relative."
+        },
+        {
+          "base": "34c739211d5de66181b521404fb815ae15e33359",
+          "tests": [
+            "crates/host/tests/packed_data.rs"
+          ],
+          "result": "passed",
+          "detail": "At 39b770d, 114 of the 116 models of the flatppl-testsuite PosteriorDB corpus emit the same StableHLO as upstream 34c7392; the other two differ in a scalar constant reshaped to one element and in value numbering. Values and reverse-mode gradients of all 116 equal pure upstream's and agree with the previous tip within 1.5e-15 and 6.6e-14 relative."
+        },
+        {
+          "base": "dc532937006fe433507f994c289ba4a0b079c37d",
+          "tests": [
+            "crates/host/tests/packed_data.rs"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass on upstream dc53293 (core crates at b35d249, all other crates one commit earlier at ad3520a). All 1,396 StableHLO cases of flatppl-testsuite 2d93f6b give the same outcome as upstream dc53293: 1,390 pass and 6 fail as expected. Of the 489 models in the repository, 100 compile to a StableHLO density, and all but three of these programs equal upstream's: two use corrcholesky, and one scores from logs (softmax-exp-log-scores)."
+        },
+        {
+          "base": "4c9e4a35071b3686e1c48c8f6be90fe57ac19a2b",
+          "tests": [
+            "crates/host/tests/data.rs",
+            "crates/host/tests/packed_data.rs",
+            "crates/host/tests/graph_autodiff.rs",
+            "crates/autodiff/src/callbacks.rs"
+          ],
+          "result": "passed",
+          "detail": "At bdcdeb1b, the host tests checked selected JSON values in both precisions and preserved exact decimal spellings. The derivative tests checked repeated indices in written and packed vectors. All 48 focused host and 30 automatic differentiation tests passed."
+        }
+      ]
+    },
+    {
+      "id": "regression-reduction-unbounded-data",
+      "role": "fix",
+      "title": "Gaussian regressions with data loaded on reals or posreals kept the full likelihood",
+      "summary": "The regression-statistics reduction proved its data finite only from a bounded declared value set or a vector of literals. Data read with load_data on reals or posreals, the usual spelling (PosteriorDB earnings-earn_height, nes1984-nes), therefore kept the per-row likelihood: once loaded, the values arrive as array literals, record field reads, ones(n) and ifelse indicator columns. The finiteness proof and the bounds of the row-scaled regression now read those forms, so the reduction applies once load_data is materialized, whatever value set the source declared. When finiteness alone still blocks it, the reduction report says so. Upstream fixed this itself (#753) by evaluating data-only expressions over the prepared literals, which also covers derived columns such as a logarithm or a product of columns. It applies on the preparing path only: a plain compile of such a regression keeps the per-row likelihood, a prepared compile reduces it. From upstream f5508b3 on the branch runs upstream's code and carries none of its own for this.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/pull/753",
+          "relation": "superseded-by"
+        }
+      ],
+      "fix": {
+        "originals": [
+          "5291a06cd43ddad3a772d791401b370538f1085e"
+        ],
+        "why_together": "One change to the finiteness proof and the bounds reader, with its tests."
+      },
+      "validation": [
+        {
+          "base": "a7cd995d27de64c8368fd228eac5aaad0cadbf2c",
+          "tests": [
+            "crates/determinizer/tests/sufficient_statistics.rs",
+            "crates/cli/tests/sufficient_statistics.rs"
+          ],
+          "result": "passed",
+          "detail": "A reals spelling of a loaded design emits byte-identical StableHLO to its bounded spelling. Reduced against unreduced values and gradients agree within 6.6e-14 relative over 14 points on three modules. Prepared value and gradient per call in a compiled loop: earnings-earn_height 833 -> 20 ns, nes1984-nes 1245 -> 38 ns."
+        },
+        {
+          "base": "f5508b32904b09fd561ac0255322c4747c171a85",
+          "tests": [
+            "crates/host/tests/model_analysis.rs"
+          ],
+          "result": "passed",
+          "detail": "With upstream's proof: prepared compiles of the earnings-earn_height and nes1984-nes queries, whose data are declared on reals, still carry a preparation and no loop in the score; prepared values and gradients within 8.5e-14 relative of the unreduced programs."
+        },
+        {
+          "base": "34c739211d5de66181b521404fb815ae15e33359",
+          "tests": [
+            "crates/host/tests/model_analysis.rs"
+          ],
+          "result": "passed",
+          "detail": "With upstream's proof: prepared compiles of the earnings-earn_height and nes1984-nes queries, whose data are declared on reals, still carry a preparation and no loop in the score; prepared values and gradients within 8.5e-14 relative of the unreduced programs."
+        },
+        {
+          "base": "dc532937006fe433507f994c289ba4a0b079c37d",
+          "tests": [
+            "crates/host/tests/model_analysis.rs"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass on upstream dc53293 (core crates at b35d249, all other crates one commit earlier at ad3520a)."
+        },
+        {
+          "base": "4c9e4a35071b3686e1c48c8f6be90fe57ac19a2b",
+          "tests": [
+            "crates/host/tests/model_analysis.rs"
+          ],
+          "result": "passed",
+          "detail": "At bdcdeb1b, 4,397 Rust tests passed across 18 crates. One optional corpus test was ignored. The public StableHLO suite at 5728b1e1 gave identical outcomes on this branch and pure upstream (1,390 passes and six expected failures each)."
+        }
+      ]
+    },
+    {
+      "id": "odesolve-step-size-derivative",
+      "role": "fix",
+      "title": "odesolve gradients differentiated the adaptive step-size controller (up to 44% off)",
+      "summary": "Each Dormand-Prince step size follows from the error estimate, which depends on the parameters, so differentiating odesolve also differentiated the controller and added d(solution)/d(step size) times d(step size)/d(parameters), a term the ODE's solution does not have. On PosteriorDB lotka_volterra at Stan's rtol 1e-5, atol 1e-3 the gradient's worst coordinate was up to 44% from an exact sensitivity solve. The controller now reads the error norm as floor(err * 2^64) / 2^64: the same value with zero derivative (StableHLO has no stop-gradient), so step sizes and accept/reject decisions carry no derivative, as in Stan. The sensitivities are still not part of the error estimate.",
+      "repairs": [],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "8374d5ada5e182addb91fd3301afcdf99dd0c1ea"
+        ],
+        "why_together": "One lowering change and its test."
+      },
+      "validation": [
+        {
+          "base": "a7cd995d27de64c8368fd228eac5aaad0cadbf2c",
+          "tests": [
+            "crates/stablehlo/tests/odesolve.rs"
+          ],
+          "result": "passed",
+          "detail": "Log densities bit-identical to the previous lowering. Lotka-Volterra (rtol 1e-5, atol 1e-3) against a 1e-13 sensitivity solve at three points: gradient worst coordinate 3.7e-2, 6.3e-2, 4.4e-1 -> 1.8e-3, 3.2e-3, 9.9e-3 (Stan 3.6e-4, 1.4e-4, 2.8e-3). One-compartment Michaelis-Menten: 1.4e-8..1.9e-8 -> 1.3e-9..2.7e-9. Reverse against forward mode within 1.4e-12."
+        },
+        {
+          "base": "f5508b32904b09fd561ac0255322c4747c171a85",
+          "tests": [
+            "crates/stablehlo/tests/odesolve.rs"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass at 08da2bb, on upstream f5508b3."
+        },
+        {
+          "base": "34c739211d5de66181b521404fb815ae15e33359",
+          "tests": [
+            "crates/stablehlo/tests/odesolve.rs"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass at 39b770d, on upstream 34c7392."
+        },
+        {
+          "base": "dc532937006fe433507f994c289ba4a0b079c37d",
+          "tests": [
+            "crates/stablehlo/tests/odesolve.rs"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass on upstream dc53293 (core crates at b35d249, all other crates one commit earlier at ad3520a)."
+        },
+        {
+          "base": "4c9e4a35071b3686e1c48c8f6be90fe57ac19a2b",
+          "tests": [
+            "crates/stablehlo/tests/odesolve.rs"
+          ],
+          "result": "passed",
+          "detail": "At bdcdeb1b, 4,397 Rust tests passed across 18 crates. One optional corpus test was ignored. The public StableHLO suite at 5728b1e1 gave identical outcomes on this branch and pure upstream (1,390 passes and six expected failures each)."
+        }
+      ]
+    },
+    {
+      "id": "odesolve-steady-state-reverse-nan",
+      "role": "fix",
+      "title": "Reverse-mode odesolve gradients were NaN at an ODE steady state",
+      "summary": "The step-size controller computes both factors on every step and selects one. At a steady state (for example lotka_volterra started at its equilibrium) every error estimate is exactly 0, so the unselected rejection factor err^(-1/3) was +inf, and reverse mode turned the discarded branch's zero cotangent into NaN for every parameter. The rejection factor now reads max(err, 1), which equals err wherever a step is rejected, so values, step sizes and forward-mode derivatives are unchanged.",
+      "repairs": [],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "4c927ab4d765c3ac6d73be3458467ef742f67443"
+        ],
+        "why_together": "One lowering change and its test."
+      },
+      "validation": [
+        {
+          "base": "a7cd995d27de64c8368fd228eac5aaad0cadbf2c",
+          "tests": [
+            "crates/stablehlo/tests/odesolve.rs"
+          ],
+          "result": "passed",
+          "detail": "Lotka-Volterra at its equilibrium: the reverse gradient was NaN in all six ODE coordinates and now equals forward mode within 1.7e-14, at the model's tolerances and at rtol = atol = 1e-10. Elsewhere values and forward gradients are bit-identical and reverse gradients identical to before."
+        },
+        {
+          "base": "f5508b32904b09fd561ac0255322c4747c171a85",
+          "tests": [
+            "crates/stablehlo/tests/odesolve.rs"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass at 08da2bb, on upstream f5508b3."
+        },
+        {
+          "base": "34c739211d5de66181b521404fb815ae15e33359",
+          "tests": [
+            "crates/stablehlo/tests/odesolve.rs"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass at 39b770d, on upstream 34c7392."
+        },
+        {
+          "base": "dc532937006fe433507f994c289ba4a0b079c37d",
+          "tests": [
+            "crates/stablehlo/tests/odesolve.rs"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass on upstream dc53293 (core crates at b35d249, all other crates one commit earlier at ad3520a)."
+        },
+        {
+          "base": "4c9e4a35071b3686e1c48c8f6be90fe57ac19a2b",
+          "tests": [
+            "crates/stablehlo/tests/odesolve.rs"
+          ],
+          "result": "passed",
+          "detail": "At bdcdeb1b, 4,397 Rust tests passed across 18 crates. One optional corpus test was ignored. The public StableHLO suite at 5728b1e1 gave identical outcomes on this branch and pure upstream (1,390 passes and six expected failures each)."
+        }
+      ]
+    },
+    {
+      "id": "eigh-svd-zero-coupling-derivative",
+      "role": "fix",
+      "title": "eigh and svd gave zero eigenvector and singular-vector derivatives at an exactly zero off-diagonal",
+      "summary": "The Jacobi rotations of ext-linear-algebra eigh (the unbatched real loop and the batched or complex Hermitian loop) and of svd (and so pinv, lstsq, rank and cond) skipped a pair whose coupling was at most a small threshold, and built the rotation from the coupling's magnitude times a separate unit phase. At a coupling that is exactly zero, as in a diagonal matrix for eigh or orthogonal columns for svd, both choices make the emitted program constant in the coupling, so any AD gave a zero eigenvector or singular-vector derivative where the true value is dA_pq / (lambda_q - lambda_p). Gradients of scores that depend on the vectors were silently wrong there, by up to 100% for eigh and 178% for svd; eigenvalue-only and singular-value-only scores were exact. A shared rotation now forms its tangent from the signed coupling, t = 2 gamma sgn(d) / (|d| + sqrt(d^2 + 4 |gamma|^2)), which is linear in gamma near zero, and rotates every pair whose gap exceeds the threshold however small its coupling. Upstream's #724 gave the unbatched real eigh loop its own signed tangent, which the branch uses from upstream f5508b3 on. Upstream's batched and complex eigh loop and its svd still gate a rotation on the coupling magnitude, so the branch keeps this fix there.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/issues/896",
+          "relation": "reports"
+        },
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/pull/724",
+          "relation": "related"
+        }
+      ],
+      "fix": {
+        "originals": [
+          "42e3768675bd69bb781ff38a419f960641ff5bb0"
+        ],
+        "why_together": "One rotation shared by the eigh and svd loops."
+      },
+      "validation": [
+        {
+          "base": "a7cd995d27de64c8368fd228eac5aaad0cadbf2c",
+          "tests": [
+            "crates/stablehlo/tests/ext_linalg.rs"
+          ],
+          "result": "passed",
+          "detail": "Diagonal-input eigh and orthogonal-column svd gradients match jax.numpy.linalg.eigh and svd within 8e-14, through Enzyme-JAX 0.0.15+flatppl.23 and the adaptive-while wheel. Eigenvalues are bit-identical on non-degenerate input; an exactly degenerate cluster can come back in a different, equally valid basis. Models without eigh or svd emit byte-identical StableHLO, and n = 30 value and gradient cost is unchanged (137 vs 136 ms)."
+        },
+        {
+          "base": "f5508b32904b09fd561ac0255322c4747c171a85",
+          "tests": [
+            "crates/stablehlo/tests/ext_linalg.rs"
+          ],
+          "result": "passed",
+          "detail": "Diagonal-input eigh gradients through upstream's real loop are within 1.8e-11 of matrix-function references for n = 2, 3, 5, 8 and 30, with and without the analytic rule. The branch's test suites pass at 08da2bb, on upstream f5508b3."
+        },
+        {
+          "base": "34c739211d5de66181b521404fb815ae15e33359",
+          "tests": [
+            "crates/stablehlo/tests/ext_linalg.rs"
+          ],
+          "result": "passed",
+          "detail": "Diagonal-input eigh gradients through upstream's real loop are within 1.8e-11 of matrix-function references for n = 2, 3, 5, 8 and 30, with and without the analytic rule. The eight eigh helper programs emitted at 39b770d are byte-identical to those of 08da2bb, where these numbers were measured. The branch's test suites pass at 39b770d, on upstream 34c7392."
+        },
+        {
+          "base": "dc532937006fe433507f994c289ba4a0b079c37d",
+          "tests": [
+            "crates/stablehlo/tests/ext_linalg.rs"
+          ],
+          "result": "passed",
+          "detail": "At ad3520a, gradients at diagonal and random inputs are within 3e-15 of the reference for batched real and complex eigh (n = 2, 3) and for svd (2x2, 3x3, 4x3). The same check on upstream dc53293 gives relative errors of 27% to 178% at the diagonal inputs and stays within 3e-15 at the random ones. The branch's test suites pass on upstream dc53293 (core crates at b35d249, all other crates one commit earlier at ad3520a)."
+        },
+        {
+          "base": "4c9e4a35071b3686e1c48c8f6be90fe57ac19a2b",
+          "tests": [
+            "crates/stablehlo/tests/ext_linalg.rs"
+          ],
+          "result": "passed",
+          "detail": "At bdcdeb1b, 4,397 Rust tests passed across 18 crates. One optional corpus test was ignored. The public StableHLO suite at 5728b1e1 gave identical outcomes on this branch and pure upstream (1,390 passes and six expected failures each)."
+        }
+      ]
+    },
+    {
+      "id": "eigh-reverse-through-jacobi-loop",
+      "role": "fix",
+      "title": "Reverse-mode eigh gradients ran back through the 32-sweep Jacobi loop",
+      "summary": "Enzyme differentiated real symmetric eigh and eigvalsh by reversing the whole fixed-count Jacobi iteration, so spectral models paid far more for a gradient than their dense equivalents (a FlatPPL port of PosteriorDB synthetic_grid_RBF_kernels-kronecker_gp with two 30 x 30 eigh calls: 838 ms per value and gradient, against 233 ms for a dense formulation). Unbatched real eigh and eigvalsh now call a private function __enzyme_linalg_eigh_v1_{f32|f64}_{cpu|gpu}_n{n}(A) whose body is the same solver, returning the ascending eigenvalues, the eigenvector columns at canonical phase and one validity flag. Enzyme-JAX builds that recognise the name (the FlatPPL wheels from 0.0.15+flatppl.23.adaptivewhile.boolrange.eigh.1 on) differentiate it with an analytic eigh adjoint; any other build inlines the body and differentiates the loop as before. Batched, complex and empty input keep the inline loop, and runtime statuses 12 (not symmetric) and 10 (not converged) are reported as before. From upstream f5508b3 on the function's body is upstream's two-column panel loop (#724).",
+      "repairs": [],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "522dba170c13ceeacaa5c276c08567034acc23fd",
+          "3444842c9f9a9ed0c2a52bdd92004055b2575bdd"
+        ],
+        "why_together": "The helper emission, and a lint fix to it after it was rebased onto the zero-coupling rotation."
+      },
+      "validation": [
+        {
+          "base": "a7cd995d27de64c8368fd228eac5aaad0cadbf2c",
+          "tests": [
+            "crates/stablehlo/src/hermitian.rs",
+            "crates/stablehlo/tests/ext_linalg.rs"
+          ],
+          "result": "passed",
+          "detail": "Eigenvalues, eigenvectors and runtime status are bit-identical to the inline lowering in all 63 cases checked (random, RBF with gaps down to 5e-18, L L^T, diagonal, rank-one, non-symmetric, NaN and 1e300-scaled matrices, n = 1 to 30), with and without the rule. Without the rule all 60 eigh gradients are bit-identical; eigvalsh gradients agree within 3.7e-13 but cost more (n = 30: 195 against 74 ms), because the body also accumulates eigenvectors. With the rule gradients are finite and symmetric and within 1.7e-11 of matrix-function references wherever eigenvalue gaps exceed 1e-3; n = 30 value and gradient: eigh 4.5 against 187 ms, eigvalsh 4.6 against 107 ms; the Kronecker GP takes 21 ms, gradients within 7.6e-12 of dense."
+        },
+        {
+          "base": "f5508b32904b09fd561ac0255322c4747c171a85",
+          "tests": [
+            "crates/stablehlo/src/hermitian.rs",
+            "crates/stablehlo/tests/ext_linalg.rs"
+          ],
+          "result": "passed",
+          "detail": "With upstream's loop as the body, 60 gradient cases (random, RBF, L L^T, diagonal and rank-one matrices, n = 1 to 30): all finite; wherever eigenvalue gaps exceed 1e-3 they are within 1.8e-11 of matrix-function references, and within 2.2e-12 (loop differentiated) and 2.1e-14 (analytic rule) of the previous body. n = 30 value and gradient on one loaded CPU: 0.52 ms with the rule (0.0.15+flatppl.23.adaptivewhile.boolrange.eigh.enzymedialect.batchedreverse.1) against 4.9 ms for the previous body, and 21 ms without it (0.0.15+flatppl.23) against 364 ms. Plain and batched host exports of a spectral Kronecker GP differentiate on those two wheels and on ...boolrange.eigh.1, gradients within 4.0e-12 of the reference through the loop and within 1.5e-9 with the rule."
+        },
+        {
+          "base": "34c739211d5de66181b521404fb815ae15e33359",
+          "tests": [
+            "crates/stablehlo/src/hermitian.rs",
+            "crates/stablehlo/tests/ext_linalg.rs"
+          ],
+          "result": "passed",
+          "detail": "60 gradient cases through upstream's loop (random, RBF, L L^T, diagonal and rank-one matrices, n = 1 to 30) are all finite and, wherever eigenvalue gaps exceed 1e-3, within 1.8e-11 of matrix-function references, on the wheels 0.0.15+flatppl.23, ...boolrange.eigh.1 and ...batchedreverse.1. The eight eigh helper programs emitted at 39b770d are byte-identical to those of 08da2bb, where these numbers were measured; the spectral and dense Kronecker GP host exports change only in upstream's tail-accurate Cauchy CDF (#778)."
+        },
+        {
+          "base": "dc532937006fe433507f994c289ba4a0b079c37d",
+          "tests": [
+            "crates/stablehlo/src/hermitian.rs",
+            "crates/stablehlo/tests/ext_linalg.rs"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass on upstream dc53293 (core crates at b35d249, all other crates one commit earlier at ad3520a)."
+        },
+        {
+          "base": "4c9e4a35071b3686e1c48c8f6be90fe57ac19a2b",
+          "tests": [
+            "crates/stablehlo/src/hermitian.rs",
+            "crates/stablehlo/tests/ext_linalg.rs"
+          ],
+          "result": "passed",
+          "detail": "At bdcdeb1b, 4,397 Rust tests passed across 18 crates. One optional corpus test was ignored. The public StableHLO suite at 5728b1e1 gave identical outcomes on this branch and pure upstream (1,390 passes and six expected failures each)."
+        }
+      ]
+    },
+    {
+      "id": "odesolve-coupled-sensitivity-control",
+      "role": "fix",
+      "title": "odesolve gradients followed value-only step control, unlike Stan's gradient call",
+      "summary": "Stan's log_density_gradient integrates the coupled sensitivity system, so its steps also control the error of the sensitivities. odesolve's derivative followed the steps chosen for the value alone, which left gradients up to 1.3e-2 relative from Stan's on PosteriorDB lotka_volterra and wrong at an ODE equilibrium. An opt-in option (EmitOptions::ode_sensitivity_control, the CLI's --ode-sensitivity-control, the python-api export keyword of the same name) lowers the outputs a second time on Stan's coupled steps and takes derivatives there; values keep the value-only steps of Stan's log_density. The sensitivities' Jacobian-vector products are enzyme.fwddiff operations, so the emitted module needs an Enzyme-JAX build whose hlo_call accepts Enzyme's dialect. Sample mode refuses the option.",
+      "repairs": [],
+      "upstream_refs": [],
+      "fix": {
+        "originals": [
+          "5e88ac4c424f9d1d8d2356310317ecb1f2763dab",
+          "475b44acdcd9c7bbeb62393298d4abf53cb71d59",
+          "213ab67c53dd7c66494b92f73afe652c4e4b7188",
+          "24346a65335c72b1ec3c2d74b48a1dfc59390909",
+          "94bc504508b10e25a561941726c89a7f2a09419f"
+        ],
+        "why_together": "The option in logdensity mode, its host-export and Python path, a test of sample mode's refusal, the rng-key fix for sampling exports, and one local-error estimate shared by the state and the sensitivities."
+      },
+      "depends_on": [
+        "odesolve"
+      ],
+      "validation": [
+        {
+          "base": "f5508b32904b09fd561ac0255322c4747c171a85",
+          "tests": [
+            "crates/stablehlo/tests/odesolve.rs",
+            "crates/host/tests/ode_sensitivity.rs"
+          ],
+          "result": "passed",
+          "detail": "At 08da2bb, Lotka-Volterra with the option: gradient within 8.5e-15 of BridgeStan 2.9.0 log_density_gradient at three recorded points and at the equilibrium (without it 1.6e-3 to 1.3e-2 at the three points); values unchanged; reverse against forward mode within 9.4e-14. One-compartment Michaelis-Menten and two-pool soil gradients within 1.6e-8 of exact solves, with and without the option."
+        },
+        {
+          "base": "34c739211d5de66181b521404fb815ae15e33359",
+          "tests": [
+            "crates/stablehlo/tests/odesolve.rs",
+            "crates/host/tests/ode_sensitivity.rs"
+          ],
+          "result": "passed",
+          "detail": "At 39b770d, Lotka-Volterra with the option: gradient within 8.5e-15 of BridgeStan 2.9.0 log_density_gradient at three recorded points and at the equilibrium (without it 1.6e-3 to 1.3e-2 at the three points); values unchanged; reverse against forward mode within 9.4e-14. One-compartment Michaelis-Menten and two-pool soil gradients within 1.6e-8 of exact solves, with and without the option. The emitted programs are byte-identical to the previous tip's in both modes."
+        },
+        {
+          "base": "dc532937006fe433507f994c289ba4a0b079c37d",
+          "tests": [
+            "crates/stablehlo/tests/odesolve.rs",
+            "crates/host/tests/ode_sensitivity.rs"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass on upstream dc53293 (core crates at b35d249, all other crates one commit earlier at ad3520a). The comparison with BridgeStan was not repeated."
+        },
+        {
+          "base": "4c9e4a35071b3686e1c48c8f6be90fe57ac19a2b",
+          "tests": [
+            "crates/stablehlo/tests/odesolve.rs",
+            "crates/host/tests/ode_sensitivity.rs"
+          ],
+          "result": "passed",
+          "detail": "At bdcdeb1b, 4,397 Rust tests passed across 18 crates. One optional corpus test was ignored. The public StableHLO suite at 5728b1e1 gave identical outcomes on this branch and pure upstream (1,390 passes and six expected failures each)."
+        }
+      ]
+    },
+    {
+      "id": "dependent-draw-rng-state",
+      "role": "fix",
+      "title": "A draw whose law reads another draw reused or overwrote the sampler's rng state",
+      "summary": "Lowering a builtin_sample seeds the current rng key and the IID shape before it lowers the law's parameters. When a parameter itself reads a not-yet-lowered draw, or a scan that publishes its final key, the nested sampler overwrote that ambient key and shape, so the outer draw continued from the nested draw's key or took its IID shape. The sampler builder now keeps its own key and IID shape while it lowers parameters; nested draws keep their recorded values and successor keys.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/issues/895",
+          "relation": "reports"
+        }
+      ],
+      "fix": {
+        "originals": [
+          "f191d0f2655b7386e7b8036d8fddcb4078400fc8",
+          "6a5791184829a33b87855487e66faa9231305bcc"
+        ],
+        "why_together": "The isolation in the emitter and the sample registry with its tests, and the host test at float64 precision."
+      },
+      "validation": [
+        {
+          "base": "34c739211d5de66181b521404fb815ae15e33359",
+          "tests": [
+            "crates/stablehlo/tests/sample_parameters.rs",
+            "crates/host/tests/rng_status.rs"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass at 39b770d, on upstream 34c7392."
+        },
+        {
+          "base": "dc532937006fe433507f994c289ba4a0b079c37d",
+          "tests": [
+            "crates/stablehlo/tests/sample_parameters.rs",
+            "crates/host/tests/rng_status.rs"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass on upstream dc53293 (core crates at b35d249, all other crates one commit earlier at ad3520a). The test dependent_draws_keep_their_own_keys_in_both_output_orders fails on upstream dc53293."
+        },
+        {
+          "base": "4c9e4a35071b3686e1c48c8f6be90fe57ac19a2b",
+          "tests": [
+            "crates/stablehlo/tests/sample_parameters.rs",
+            "crates/host/tests/rng_status.rs"
+          ],
+          "result": "passed",
+          "detail": "At bdcdeb1b, 4,397 Rust tests passed across 18 crates. One optional corpus test was ignored. The public StableHLO suite at 5728b1e1 gave identical outcomes on this branch and pure upstream (1,390 passes and six expected failures each)."
+        }
+      ]
+    },
+    {
+      "id": "matrix-iid-support",
+      "role": "regression",
+      "title": "iid over a multi-axis size lost the support of its element law",
+      "summary": "iid(D, [m, n]) reported the natural set of its type instead of D's support repeated over both axes, so a LogNormal, Exponential or Beta matrix got identity free coordinates and its default start lay on the boundary of the support. Upstream fixed this itself with the same rule (#889). From upstream dc53293 on the branch keeps only its regression tests, which also cover posteriors and host inspection.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/issues/880",
+          "relation": "reports"
+        },
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/pull/889",
+          "relation": "superseded-by"
+        }
+      ],
+      "fix": {
+        "originals": [
+          "dc443ef081e5680ec1f2079b6a93c6c04198a9da"
+        ],
+        "why_together": "One inference rule and its tests."
+      },
+      "validation": [
+        {
+          "base": "dc532937006fe433507f994c289ba4a0b079c37d",
+          "tests": [
+            "crates/infer/tests/measure_support.rs",
+            "crates/host/tests/inspection.rs"
+          ],
+          "result": "passed",
+          "detail": "With upstream's rule: the branch's test suites pass on upstream dc53293 (core crates at b35d249, all other crates one commit earlier at ad3520a)."
+        },
+        {
+          "base": "4c9e4a35071b3686e1c48c8f6be90fe57ac19a2b",
+          "tests": [
+            "crates/infer/tests/measure_support.rs",
+            "crates/host/tests/inspection.rs"
+          ],
+          "result": "passed",
+          "detail": "At bdcdeb1b, 4,397 Rust tests passed across 18 crates. One optional corpus test was ignored. The public StableHLO suite at 5728b1e1 gave identical outcomes on this branch and pure upstream (1,390 passes and six expected failures each)."
+        }
+      ]
+    },
+    {
+      "id": "softmax-exp-log-scores",
+      "role": "fix",
+      "title": "Categorical(softmax) and Poisson(exp) scored -inf at large arguments in many forms",
+      "summary": "A Categorical law with a softmax parameter scored from log probabilities only as a single draw. Under iid with mixed counts, a dotted constructor or a function broadcast, and for Categorical0, it took the log of a probability that had already rounded to zero, so the score was -inf and its derivative NaN (from a logit difference of 88 in float32 and 709 in float64). Poisson with an exp rate had the same gap inside a broadcast callback. The emitter now recovers the log of a softmax and of an exp through the layout operations between link and law, as it already did for invlogit, and laws that share one link parameter all reach the link rules. Still open: the determinized source text prints the unstable form for per-row laws.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/issues/879",
+          "relation": "reports"
+        }
+      ],
+      "fix": {
+        "originals": [
+          "28746062c54561ea7233ccc7ca7cb88f71b0c299"
+        ],
+        "why_together": "One change across the projection, the link rules and the two scores that read them, with its tests."
+      },
+      "validation": [
+        {
+          "base": "dc532937006fe433507f994c289ba4a0b079c37d",
+          "tests": [
+            "crates/stablehlo/tests/link_law_forms.rs",
+            "crates/stablehlo/tests/fixed_poisson.rs",
+            "crates/determinizer/tests/lowered_stage.rs"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass on upstream dc53293 (core crates at b35d249, all other crates one commit earlier at ad3520a). The one repository model whose program changes (process_binned_empty_bins) agrees with upstream's values and gradients to rounding at ten points."
+        },
+        {
+          "base": "4c9e4a35071b3686e1c48c8f6be90fe57ac19a2b",
+          "tests": [
+            "crates/stablehlo/tests/link_law_forms.rs",
+            "crates/stablehlo/tests/fixed_poisson.rs",
+            "crates/determinizer/tests/lowered_stage.rs"
+          ],
+          "result": "passed",
+          "detail": "The link and law tests passed at bdcdeb1b. For process_binned_empty_bins both the density and sample exports agreed with an independent SciPy calculation at six Float64 points, including both tails and a zero probability. The sample export preserved the random key."
+        }
+      ]
+    },
+    {
+      "id": "integer-min-max-sizes",
+      "role": "fix",
+      "title": "An array size written with min or max of integers was refused",
+      "summary": "The constant folder for array sizes handled add, sub, mul, div and mod of integers but not min or max. A size such as min(2, lengthof(p)) inside a function stayed dynamic without a diagnostic, and emission refused it with \"zeros requires a static size\"; at the top level it was refused directly. Both now fold, for sizes and in the predicate of a fixed filter. A size that varies between evaluations stays dynamic.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/issues/894",
+          "relation": "reports"
+        }
+      ],
+      "fix": {
+        "originals": [
+          "c389f2cf9a06c6606b98a9bab8f15c30b5edc8db"
+        ],
+        "why_together": "One table entry per operation and their tests."
+      },
+      "validation": [
+        {
+          "base": "dc532937006fe433507f994c289ba4a0b079c37d",
+          "tests": [
+            "crates/infer/tests/const_eval.rs",
+            "crates/host/tests/array_indices.rs"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass on upstream dc53293 (core crates at b35d249, all other crates one commit earlier at ad3520a)."
+        },
+        {
+          "base": "4c9e4a35071b3686e1c48c8f6be90fe57ac19a2b",
+          "tests": [
+            "crates/infer/tests/const_eval.rs",
+            "crates/host/tests/array_indices.rs"
+          ],
+          "result": "passed",
+          "detail": "At bdcdeb1b, 4,397 Rust tests passed across 18 crates. One optional corpus test was ignored. The public StableHLO suite at 5728b1e1 gave identical outcomes on this branch and pure upstream (1,390 passes and six expected failures each)."
+        }
+      ]
+    },
+    {
+      "id": "fixed-interval-endpoints",
+      "role": "fix",
+      "title": "Interval endpoints read from a record or from loaded data were ignored",
+      "summary": "An interval read its endpoints only from literals and their aliases. With endpoints in a bound record or a load_data source, truncate reported the support of its base law, so a Normal prior truncated to such an interval got identity free coordinates and its density over them was finite and wrong, without an error. Inference now reads fixed endpoints through records and vectors, and the host resolves endpoints that need loaded data. An endpoint that varies, or whose source cannot be read, still keeps the wider support silently.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/issues/878",
+          "relation": "reports"
+        }
+      ],
+      "fix": {
+        "originals": [
+          "ad3520a2f11ac24583132e91b2f28bb9cba82d0a"
+        ],
+        "why_together": "The inference rule and the host step that supplies loaded values to it, with their tests."
+      },
+      "validation": [
+        {
+          "base": "dc532937006fe433507f994c289ba4a0b079c37d",
+          "tests": [
+            "crates/host/tests/fixed_supports.rs",
+            "crates/infer/tests/measure_support.rs"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass on upstream dc53293 (core crates at b35d249, all other crates one commit earlier at ad3520a)."
+        },
+        {
+          "base": "4c9e4a35071b3686e1c48c8f6be90fe57ac19a2b",
+          "tests": [
+            "crates/host/tests/fixed_supports.rs",
+            "crates/infer/tests/measure_support.rs"
+          ],
+          "result": "passed",
+          "detail": "At bdcdeb1b, 4,397 Rust tests passed across 18 crates. One optional corpus test was ignored. The public StableHLO suite at 5728b1e1 gave identical outcomes on this branch and pure upstream (1,390 passes and six expected failures each)."
+        }
+      ]
+    },
+    {
+      "id": "ordered-iid-normalization",
+      "role": "fix",
+      "title": "normalize(truncate(iid(D, n), ordered(n))) was refused",
+      "summary": "The normalizer of a truncation was known only for interval sets. For a continuous scalar law D the n draws tie with probability zero and every strict ordering has mass 1/n!, so the normalized law is tilt(iid(D, n), Lebesgue(ordered(n))), which already lowers. The two spellings now emit the same program: the log density gains loggamma(n + 1) inside the cone and is -inf outside it, and sampling sorts the draws. A truncation without normalize still refuses to report its total mass. Upstream's draft #885 gives ordered iid draws the same factor and more.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/issues/883",
+          "relation": "reports"
+        },
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/pull/877",
+          "relation": "fixes"
+        },
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/pull/885",
+          "relation": "related"
+        }
+      ],
+      "fix": {
+        "originals": [
+          "db79e3c82fe12292fc75642242b0bf058253f89f"
+        ],
+        "why_together": "One rule for density and sampling, with its tests."
+      },
+      "validation": [
+        {
+          "base": "dc532937006fe433507f994c289ba4a0b079c37d",
+          "tests": [
+            "crates/determinizer/tests/density_golden.rs",
+            "crates/determinizer/tests/refuse.rs",
+            "crates/stablehlo/tests/tilt.rs"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass on upstream dc53293 (core crates at b35d249, all other crates one commit earlier at ad3520a)."
+        },
+        {
+          "base": "4c9e4a35071b3686e1c48c8f6be90fe57ac19a2b",
+          "tests": [
+            "crates/determinizer/tests/density_golden.rs",
+            "crates/determinizer/tests/refuse.rs",
+            "crates/stablehlo/tests/tilt.rs"
+          ],
+          "result": "passed",
+          "detail": "At bdcdeb1b, 4,397 Rust tests passed across 18 crates. One optional corpus test was ignored. The public StableHLO suite at 5728b1e1 gave identical outcomes on this branch and pure upstream (1,390 passes and six expected failures each)."
+        }
+      ]
+    },
+    {
+      "id": "broadcast-constructor-support",
+      "role": "fix",
+      "title": "A broadcast over a bare distribution constructor lost the support",
+      "summary": "Exponential.(rates) and broadcast(Exponential, rates) reported cartpow(reals, n), while broadcast(r -> Exponential(r), rates) reported cartpow(nonnegreals, n). A prior in the first two forms got identity free coordinates. A bare constructor is now read with the rules of a direct call, and its support is repeated over the result array. Not covered: a broadcast over scalars only, and one over a rank-2 array. Upstream's draft #885 infers the set from the cell support and the broadcast axes.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/issues/884",
+          "relation": "reports"
+        },
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/pull/876",
+          "relation": "fixes"
+        },
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/pull/885",
+          "relation": "related"
+        }
+      ],
+      "fix": {
+        "originals": [
+          "51a00f9d25f96264b0158967da7ac16a94ead1d4"
+        ],
+        "why_together": "One inference rule and its tests."
+      },
+      "validation": [
+        {
+          "base": "dc532937006fe433507f994c289ba4a0b079c37d",
+          "tests": [
+            "crates/infer/tests/measure_support.rs"
+          ],
+          "result": "passed",
+          "detail": "The branch's test suites pass on upstream dc53293 (core crates at b35d249, all other crates one commit earlier at ad3520a)."
+        },
+        {
+          "base": "4c9e4a35071b3686e1c48c8f6be90fe57ac19a2b",
+          "tests": [
+            "crates/infer/tests/measure_support.rs"
+          ],
+          "result": "passed",
+          "detail": "At bdcdeb1b, 4,397 Rust tests passed across 18 crates. One optional corpus test was ignored. The public StableHLO suite at 5728b1e1 gave identical outcomes on this branch and pure upstream (1,390 passes and six expected failures each)."
+        }
+      ]
+    },
+    {
+      "id": "repeated-inference-of-function-chains",
+      "role": "fix",
+      "title": "Load time doubled with each additional function in some call chains",
+      "summary": "In a chain of functions ending in a call to an imported function or to a functionof with implicit inputs, inference time doubled with each additional function. The cache now distinguishes substitutions in imported files and the inputs an enclosing scope has already found. Upstream #868 covers chains ending in a standard module.",
+      "repairs": [],
+      "upstream_refs": [
+        {
+          "url": "https://github.com/flatppl/flatppl-rust/pull/868",
+          "relation": "related"
+        }
+      ],
+      "fix": {
+        "originals": [
+          "0d417b3c9e89ef5b12d93de7270b25011471626b",
+          "2652b44ce32771ada7e1260d0b24bca891b8d1d2"
+        ],
+        "why_together": "The inference cache change and its regression tests, then a type alias for the traced inputs in the cache key."
+      },
+      "validation": [
+        {
+          "base": "dc532937006fe433507f994c289ba4a0b079c37d",
+          "tests": [
+            "crates/infer/src/lib.rs",
+            "crates/infer/src/trace.rs"
+          ],
+          "result": "passed",
+          "detail": "On 0d417b3c all 945 inference tests passed. On 2652b44c all 81 inference unit tests passed, including repeated calls with different argument types. The earlier baseline of c33f095c took 1.7 seconds at 18 calls through an import. With reuse, 200 calls took 0.12 seconds."
+        },
+        {
+          "base": "4c9e4a35071b3686e1c48c8f6be90fe57ac19a2b",
+          "tests": [
+            "crates/infer/src/lib.rs",
+            "crates/infer/src/trace.rs"
+          ],
+          "result": "passed",
+          "detail": "All 952 tests in the inference crate passed at bdcdeb1b. The inferred FlatPIR files matched those from 4c9e4a35 on 12 generated chains, covering local, imported and implicit-input calls at four depths. All 486 successful inferences on 489 tracked models matched at least one parent. The remaining three models returned the same nonzero exit status on all three builds."
+        }
+      ]
+    }
+  ]
+}
