@@ -600,9 +600,9 @@ impl<'m> Emitter<'m> {
         }
         let bc = self.call(b).unwrap();
         let one = matches!(
-            self.m.node(self.resolve(bc.args[0])),
+            self.m.authored_node(self.resolve(bc.args[0])),
             Node::Lit(flatppl_core::Scalar::Int(1))
-        ) || matches!(self.m.node(self.resolve(bc.args[0])), Node::Lit(flatppl_core::Scalar::Real(x)) if *x == 1.0);
+        ) || matches!(self.m.authored_node(self.resolve(bc.args[0])), Node::Lit(flatppl_core::Scalar::Real(x)) if *x == 1.0);
         one && self.m.structural_eq(bc.args[1], a)
     }
 
@@ -648,7 +648,8 @@ impl<'m> Emitter<'m> {
         let literal = |w: &Option<NodeId>| -> Option<String> {
             match w {
                 None => Some("1".to_string()),
-                Some(n) => match self.m.node(self.resolve(*n)) {
+                Some(n) => match self.m.authored_node(self.resolve(*n)) {
+                    Node::Lit(flatppl_core::Scalar::Decimal(text)) => Some(text.to_string()),
                     Node::Lit(flatppl_core::Scalar::Int(k)) => Some(k.to_string()),
                     Node::Lit(flatppl_core::Scalar::Real(x)) => Some(format!("{x}")),
                     _ => None,
@@ -1736,9 +1737,7 @@ pub(super) fn split_args(inner: &str) -> Vec<String> {
 }
 
 /// `true` when the decimal literals `texts` (`0.3`, `7`, `0.25`) sum to
-/// exactly one, by integer arithmetic at their common scale. Each text is
-/// the literal's shortest round-trip decimal, which is the literal as
-/// written for every literal a user writes at that precision.
+/// exactly one, by integer arithmetic at their common scale.
 fn decimal_sum_is_one(texts: &[String]) -> bool {
     let parts: Option<Vec<(i128, u32)>> = texts
         .iter()

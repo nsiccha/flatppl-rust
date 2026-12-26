@@ -95,6 +95,26 @@
        (portable-discardable x) (<= n 2147483647))
       ((union e (Integer n))) :ruleset portable :name "portable.fixed-length")
 
+; Only a real scalar product or a cellwise real product is a square here.
+; In particular x*x can be a matrix product and abs(z)^2 differs from z^2.
+(relation portable-magnitude (Expr String String String))
+(rule ((real-value x)) ((portable-magnitude x "abs" "mul" "pow"))
+      :ruleset portable :name "portable.real-scalar-magnitude")
+(rule ((real-vector x n)) ((portable-magnitude x "broadcast.abs" "broadcast.mul" "broadcast.pow"))
+      :ruleset portable :name "portable.real-vector-magnitude")
+(rule ((real-matrix x n m)) ((portable-magnitude x "broadcast.abs" "broadcast.mul" "broadcast.pow"))
+      :ruleset portable :name "portable.real-matrix-magnitude")
+(rule ((portable-magnitude x mag mul power) (= a (U mag x)) (= r (U mag a)))
+      ((union r a)) :ruleset portable :name "portable.repeated-magnitude")
+(rule ((portable-magnitude x mag mul power) (= a (U mag x)) (= r (B mul a a)))
+      ((union r (B mul x x))) :ruleset portable :name "portable.squared-magnitude-product")
+(rule ((portable-magnitude x mag mul power) (= a (U mag x)) (= r (B power a (Integer 2))))
+      ((union r (B power x (Integer 2)))) :ruleset portable :name "portable.squared-magnitude")
+(rule ((portable-magnitude x mag mul power) (= a (B mul x x)) (= r (U mag a)))
+      ((union r a)) :ruleset portable :name "portable.magnitude-of-self-product")
+(rule ((portable-magnitude x mag mul power) (= a (B power x (Integer 2))) (= r (U mag a)))
+      ((union r a)) :ruleset portable :name "portable.magnitude-of-square")
+
 ; Boolean identities keep the nonliteral operand, including its ancestry.
 (rewrite (U "lnot" (U "lnot" p)) p :when ((bool-value p)) :ruleset portable :name "portable.double-negation")
 (rewrite (U "lnot" (Boolean true)) (Boolean false) :ruleset portable :name "portable.negate-true")

@@ -42,7 +42,7 @@ fn inputs(bundle: &ModuleBundle, name: &str) -> Option<Vec<(String, String)>> {
 
 #[test]
 fn input_metadata_tracks_the_bundle_snapshot() {
-    let source = "a = elementof(reals)\nb = elementof(reals)\nf = functionof(a)\nk = functionof(Normal(0, 1))";
+    let source = "a = elementof(reals)\nb = elementof(reals)\nf = functionof(a)\nk = functionof(Normal(b, 1))";
     let query = "h = load_module(\"dep.flatppl\")\nf = h.f\nk = h.k";
     let (diagnostics, prepared) =
         infer_module_with_inputs(&mut parse(query), bundle(source), Level::Shape);
@@ -51,7 +51,7 @@ fn input_metadata_tracks_the_bundle_snapshot() {
         "{diagnostics:?}"
     );
     assert_eq!(inputs(&prepared, "f"), Some(vec![("a".into(), "a".into())]));
-    assert_eq!(inputs(&prepared, "k"), Some(vec![]));
+    assert_eq!(inputs(&prepared, "k"), Some(vec![("b".into(), "b".into())]));
 
     let mut edited = prepared.clone();
     edited.insert_resolved(

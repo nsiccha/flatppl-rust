@@ -57,11 +57,11 @@ fn plan(
             distinct.push(row);
         }
     }
-    if distinct.len() as u64 == observations {
-        return None;
-    }
     let occupied = distinct.len() as i64;
     let identity = occupied == row_extent && distinct.iter().copied().eq(0..row_extent);
+    if !identity && distinct.len() as u64 == observations {
+        return None;
+    }
     let partition = [
         row_extent,
         observations as i64,
@@ -98,11 +98,15 @@ mod tests {
         ));
 
         let modest_reuse = |at| Some((at % 24) as i64);
-        assert!(plan_simplex_rows(24, 64, modest_reuse).is_none());
+        assert!(matches!(
+            plan_simplex_rows(24, 64, modest_reuse),
+            Some(SimplexRowCheck::All)
+        ));
+        assert!(plan_simplex_rows(25, 64, modest_reuse).is_none());
         let lower_ratio = RULES.replace("(* 3 occupied)", "(* 2 occupied)");
         assert!(matches!(
-            plan(24, 64, modest_reuse, &lower_ratio, &RulePolicy::default()),
-            Some(SimplexRowCheck::All)
+            plan(25, 64, modest_reuse, &lower_ratio, &RulePolicy::default()),
+            Some(SimplexRowCheck::Select(_))
         ));
     }
 }

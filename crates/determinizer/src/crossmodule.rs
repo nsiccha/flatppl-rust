@@ -258,7 +258,7 @@ pub(crate) fn graft_subtree(
 /// `exp(2.0)`), comparable across modules; `None` for one that reads a
 /// binding, a placeholder or a user callable.
 fn fixed_text(m: &Module, id: NodeId) -> Option<String> {
-    match m.node(id) {
+    match m.authored_node(id) {
         Node::Lit(s) => Some(format!("{s:?}")),
         Node::Const(s) => Some(m.resolve(*s).to_string()),
         Node::Call(c) if c.inputs.is_none() => {
@@ -537,7 +537,7 @@ fn graft_node(
     id: NodeId,
     ctx: &mut GraftCtx<'_, '_>,
 ) -> Result<NodeId, String> {
-    let node = match src.node(id).clone() {
+    let node = match src.authored_node(id).clone() {
         Node::Lit(s) => Node::Lit(s),
         // Shares the buffer.
         Node::Packed(p) => Node::Packed(p),

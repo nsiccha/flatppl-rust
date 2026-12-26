@@ -237,7 +237,7 @@ pub(super) fn diagonal_scatter(
     bar: NodeId,
 ) -> Option<NodeId> {
     let matrix = step.args[0];
-    let &[Dim::Static(rows), Dim::Static(cols)] = tensor::numeric_shape(&emitter.module, matrix)?
+    let &[Dim::Static(rows), Dim::Static(cols)] = tensor::tangent_axes(&emitter.module, matrix)?
     else {
         return None;
     };
@@ -250,7 +250,9 @@ pub(super) fn diagonal_scatter(
     {
         return Some(graph::call(&mut emitter.module, BuiltinId::Diagmat, &[bar]));
     }
-    let length = vector_length(&emitter.module, step.node)?;
+    let [Dim::Static(length)] = *tensor::tangent_axes(&emitter.module, step.node)? else {
+        return None;
+    };
     if length == 0 {
         return emitter.zero_like(matrix).ok();
     }

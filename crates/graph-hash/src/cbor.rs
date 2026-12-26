@@ -85,6 +85,10 @@ fn decimal(out: &mut Bytes, token: &str) -> Result<(), String> {
 
 pub fn scalar(v: &Scalar, raw: Option<&str>) -> Result<Bytes, String> {
     let mut out = Bytes::new();
+    if let Scalar::Decimal(token) = v {
+        decimal(&mut out, token)?;
+        return Ok(out);
+    }
     if let Scalar::Real(value) = v {
         let raw = raw.unwrap_or("").trim();
         if raw
@@ -107,6 +111,10 @@ pub fn scalar(v: &Scalar, raw: Option<&str>) -> Result<Bytes, String> {
             text(&mut out, "%int");
             integer(&mut out, *n);
         }
+        Scalar::BigInt(digits) => {
+            text(&mut out, "%int");
+            coefficient(&mut out, digits);
+        }
         Scalar::Bool(b) => {
             text(&mut out, "%bool");
             out.push(if *b { 0xf5 } else { 0xf4 });
@@ -115,7 +123,7 @@ pub fn scalar(v: &Scalar, raw: Option<&str>) -> Result<Bytes, String> {
             text(&mut out, "%str");
             text(&mut out, s);
         }
-        Scalar::Real(_) => unreachable!(),
+        Scalar::Real(_) | Scalar::Decimal(_) => unreachable!(),
     }
     Ok(out)
 }

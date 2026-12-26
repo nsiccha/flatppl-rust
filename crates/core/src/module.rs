@@ -31,6 +31,8 @@ fn mass_suffix(mass: Mass) -> &'static str {
 pub struct Module {
     interner: Interner,
     nodes: Arena<NodeId, Node>,
+    /// Retain the decimal when printing the numeric value would change its digits.
+    authored_literals: HashMap<NodeId, Node>,
     has_graph_ad: bool,
     /// Reference handles for derivative boundaries, used when specializing local parameters.
     derivative_boundaries: SecondaryMap<NodeId, Box<[NodeId]>>,
@@ -159,6 +161,16 @@ impl Module {
 
     /// Allocate an expression node, returning its handle.
     pub fn alloc(&mut self, node: Node) -> NodeId {
+        // Keep the spelling for exchange and exact proofs. Only project a
+        // decimal when folding it cannot mistake overflow for explicit infinity.
+        if let Node::Lit(crate::Scalar::Decimal(text)) = &node
+            && let Ok(value) = text.parse::<f64>()
+            && value.is_finite()
+        {
+            let id = self.nodes.alloc(Node::Lit(crate::Scalar::Real(value)));
+            self.authored_literals.insert(id, node);
+            return id;
+        }
         let boundary = match &node {
             Node::Call(call)
                 if matches!(
@@ -373,6 +385,31 @@ impl Module {
     pub(crate) fn respell_node(&mut self, id: NodeId, node: Node) {
         *self.nodes.get_mut(id) = node;
     }
+    /// Like [`Self::node`], but with the literal as written for exact decimal
+    /// comparisons and serialization.
+    pub fn authored_node(&self, id: NodeId) -> &Node {
+        self.authored_literals.get(&id).unwrap_or(&self.nodes[id])
+    }
+
+    /// The authored literal and its sign. Do not follow references since a
+    /// caller may supply a binding as a run-time input.
+    pub fn written_literal(&self, mut id: NodeId) -> Option<(&crate::Scalar, bool)> {
+        let mut negated = false;
+        loop {
+            match self.authored_node(id) {
+                Node::Lit(value) => return Some((value, negated)),
+                Node::Call(call)
+                    if call.head == CallHead::Builtin(crate::BuiltinId::Neg)
+                        && call.args.len() == 1 =>
+                {
+                    negated = !negated;
+                    id = call.args[0];
+                }
+                _ => return None,
+            }
+        }
+    }
+
     pub fn binding(&self, id: BindingId) -> &Binding {
         &self.bindings[id]
     }
@@ -670,7 +707,7 @@ impl Module {
             return true;
         }
         if !matches!(self.node(a), Node::Call(_)) {
-            return self.node(a) == self.node(b);
+            return self.authored_node(a) == self.authored_node(b);
         }
         let mut pending = vec![(a, b)];
         let mut seen = HashSet::new();
@@ -678,7 +715,7 @@ impl Module {
             if a == b {
                 continue;
             }
-            match (self.node(a), self.node(b)) {
+            match (self.authored_node(a), self.authored_node(b)) {
                 (Node::Call(x), Node::Call(y)) => {
                     if !seen.insert((a, b)) {
                         continue;

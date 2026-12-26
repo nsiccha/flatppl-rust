@@ -19,7 +19,7 @@ use crate::catalogue::ParamShape;
 use crate::consteval::{count_dims, count_dims_with_zero, resolve_count, resolve_dim, static_dim};
 use crate::rule::RuleStep::Ready;
 use crate::rule::{LocalTargets, RuleStep};
-use crate::trace::{Inferencer, join_phase};
+use crate::trace::Inferencer;
 
 mod ad;
 mod pyhf;
@@ -36,8 +36,8 @@ pub(crate) const MAX_STRUCTURAL_RANK: usize = 64;
 
 pub(crate) fn literal_type(s: &Scalar) -> Type {
     match s {
-        Scalar::Int(_) => Type::Scalar(ScalarType::Integer),
-        Scalar::Real(_) => Type::Scalar(ScalarType::Real),
+        Scalar::Int(_) | Scalar::BigInt(_) => Type::Scalar(ScalarType::Integer),
+        Scalar::Real(_) | Scalar::Decimal(_) => Type::Scalar(ScalarType::Real),
         Scalar::Bool(_) => Type::Scalar(ScalarType::Boolean),
         // Strings have no FlatPIR value type (paths / field names — metadata);
         // `Any` keeps them neutral in joins, and literals never emit `%meta`.
@@ -1166,9 +1166,24 @@ fn op_rule(
 
         // ---- set constructors (spec §03) — set objects have no first-class
         // type; consumers (`elementof`, `truncate`, …) read them structurally.
+        Some(BuiltinId::Interval) => {
+            // An unrepresentable bound must not turn a declared interval
+            // into an unknown set and disable validation of loaded data.
+            if let Some(node) = args
+                .iter()
+                .map(|a| a.0)
+                .chain(named.iter().map(|a| a.1))
+                .find_map(|node| checked_written_scalar(inf, node)?.err())
+            {
+                let message = "interval bound exceeds the finite f64 range";
+                inf.diags.push(crate::Diagnostic::error_at(node, message));
+                Type::Failed(message.into())
+            } else {
+                Type::Any
+            }
+        }
         Some(
-            BuiltinId::Interval
-            | BuiltinId::Cartprod
+            BuiltinId::Cartprod
             | BuiltinId::Stdsimplex
             | BuiltinId::Ordered
             | BuiltinId::Zerosum
@@ -1285,9 +1300,7 @@ fn op_rule(
         // `draw` ancestors rather than propagating it (spec §04 "Phase of the
         // reified law"). Trace the argument's law-phase instead of inheriting
         // the stochastic `joined`.
-        Some(BuiltinId::Lawof) => args
-            .first()
-            .map_or(Phase::Fixed, |a| law_phase(inf, a.0, 0)),
+        Some(BuiltinId::Lawof) => args.first().map_or(Phase::Fixed, |a| law_phase(inf, a.0)),
         _ => joined,
     };
     Ready((ty, phase))
@@ -5303,57 +5316,31 @@ fn collect_axis_dims(
     }
 }
 
-/// The phase of `lawof(arg)` — the phase of the **reified law** of `arg`.
-///
-/// `lawof` absorbs the stochasticity of `draw` ancestors into the law, so the
-/// result is deterministic: parametric if the law depends on a free
-/// `elementof` leaf, else fixed; never stochastic (spec §04 "Phase of the
-/// reified law"). We re-derive the phase over the argument's ancestor subgraph
-/// with two overrides vs the normal join: a `draw` contributes the law-phase of
-/// its *measure operand* (absorbing the draw), and the recursion bottoms out at
-/// `elementof` (parametric) / fixed leaves — mirroring how `functionof`
-/// traces to parametric leaves. Ref/`draw` cycles are bounded by `depth`.
-fn law_phase(inf: &mut Inferencer<'_, '_>, node: NodeId, depth: u32) -> Phase {
-    if depth > 64 {
-        return Phase::Parametric; // safe non-stochastic fallback
-    }
-    match inf.module.node(node).clone() {
-        Node::Ref(r) if r.ns == flatppl_core::RefNs::SelfMod => {
-            match inf.module.binding_by_name(r.name) {
-                Some(b) => {
-                    let rhs = inf.module.binding(b).rhs;
-                    law_phase(inf, rhs, depth + 1)
-                }
-                None => Phase::Parametric,
-            }
+/// A law absorbs draws. Only stochastic nodes can hide a parameter behind
+/// their phase. At each deterministic node the inferred phase already
+/// accounts for bound inputs, including those of a nested callable (§04).
+fn law_phase(inf: &Inferencer<'_, '_>, root: NodeId) -> Phase {
+    let mut pending = vec![root];
+    let mut seen = HashSet::new();
+    while let Some(node) = pending.pop() {
+        match inf.lookup_phase(node) {
+            Some(Phase::Fixed) => continue,
+            Some(Phase::Parametric) => return Phase::Parametric,
+            Some(Phase::Stochastic) | None => {}
         }
-        Node::Call(c) => match c.head {
-            flatppl_core::CallHead::Builtin(op) => match inf.module.resolve(op) {
-                // Parametric leaf: the law depends on this free input.
-                "elementof" => Phase::Parametric,
-                // Closed-over fixed leaves.
-                "external" | "load_data" | "load_module" | "standard_module" => Phase::Fixed,
-                // Absorb: the draw's stochasticity collapses into the law of
-                // the measure it draws from.
-                "draw" => c
-                    .args
-                    .first()
-                    .map_or(Phase::Fixed, |&m| law_phase(inf, m, depth + 1)),
-                // Any other node (measure constructor, container, arithmetic,
-                // nested `lawof`, …): join the law-phases of its inputs.
-                _ => c.args.iter().fold(Phase::Fixed, |acc, &a| {
-                    join_phase(acc, law_phase(inf, a, depth + 1))
-                }),
-            },
-            // User-callable application within a law: conservatively
-            // parametric (deterministic, may depend on inputs).
-            _ => Phase::Parametric,
-        },
-        // Literals and named constants are fixed; anything else (holes,
-        // cross-module refs) is conservatively non-stochastic.
-        Node::Lit(_) | Node::Const(_) | Node::Packed(_) => Phase::Fixed,
-        _ => Phase::Parametric,
+        if !seen.insert(node) {
+            continue;
+        }
+        if let Node::Ref(r) = inf.module.node(node)
+            && r.ns == RefNs::SelfMod
+            && let Some(binding) = inf.module.binding_by_name(r.name)
+        {
+            pending.push(inf.module.binding(binding).rhs);
+        } else {
+            inf.module.for_each_child(node, |child| pending.push(child));
+        }
     }
+    Phase::Fixed
 }
 
 /// `joint(a = M1, b = M2, …)` — a measure over the record of the components'
@@ -5685,7 +5672,7 @@ fn ksuperpose_type(
     };
     fn literal_cells(inf: &Inferencer<'_, '_>, node: NodeId, out: &mut Vec<Scalar>) -> bool {
         let node = resolve_binding_refs(inf, node);
-        match inf.module.node(node) {
+        match inf.module.authored_node(node) {
             Node::Lit(s) => {
                 out.push(s.clone());
                 true
@@ -5978,7 +5965,9 @@ fn reification_type(
                         .filter(|(_, r)| r.ns == RefNs::SelfMod)
                         .map(|(_, r)| r.name),
                 );
-                inf.set_auto_inputs(id, entries.into());
+                if !entries.is_empty() {
+                    inf.set_auto_inputs(id, entries.into());
+                }
                 names
             }
         },
@@ -6120,6 +6109,19 @@ fn reification_type(
                 ),
             ));
             Type::Failed("kernelof of a measure-layer argument".into())
+        }
+        _ if inputs.is_empty() => {
+            if let Some(failed) = body_ty.and_then(first_failed) {
+                return (failed, Phase::Fixed);
+            }
+            inf.diags.push(crate::Diagnostic::error_at(
+                id,
+                format!(
+                    "`{name}` requires at least one input (spec §04); specify a boundary \
+                     or use the expression directly"
+                ),
+            ));
+            Type::Failed("empty reification boundary".into())
         }
         ("kernelof", _) => Type::Kernel {
             inputs,
@@ -10237,6 +10239,11 @@ fn describe_seed(ty: &Type) -> String {
 /// self-referential binding is a well-formed parse whose cycle a later pass
 /// reports, and this runs before that.
 fn written_scalar(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<f64> {
+    checked_written_scalar(inf, node)?.ok()
+}
+
+/// Distinguish an unknown value from a finite literal outside binary64.
+fn checked_written_scalar(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<Result<f64, NodeId>> {
     /// Alias hops to follow before giving up. Any real chain is far shorter.
     const MAX_ALIAS_HOPS: usize = 64;
     let mut node = node;
@@ -10248,6 +10255,13 @@ fn written_scalar(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<f64> {
         }
         let v = match inf.module.node(node) {
             Node::Lit(Scalar::Int(n)) => Some(*n as f64),
+            Node::Lit(Scalar::BigInt(text) | Scalar::Decimal(text)) => {
+                let value = text.parse::<f64>().ok()?;
+                if !value.is_finite() {
+                    return Some(Err(node));
+                }
+                Some(value)
+            }
             Node::Lit(Scalar::Real(x)) => Some(*x),
             Node::Lit(Scalar::Bool(b)) => Some(f64::from(*b)),
             Node::Const(c) => match inf.module.const_of(*c) {
@@ -10279,7 +10293,7 @@ fn written_scalar(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<f64> {
             }
             _ => return None,
         };
-        return v.map(|v| if negate { -v } else { v });
+        return v.map(|v| Ok(if negate { -v } else { v }));
     }
     None
 }
@@ -10537,11 +10551,33 @@ fn refuse_lossy_literal_conversion(
         return None;
     }
     let (node, _, _) = args.first()?;
-    let value = written_literal(inf, *node)?;
-    let representable = if op == BuiltinId::Integer {
-        value.fract() == 0.0
-    } else {
-        value == 0.0 || value == 1.0
+    let (literal, negated) = inf.module.written_literal(*node)?;
+    let (value, representable) = match literal {
+        Scalar::Decimal(text) => {
+            // A non-shortest decimal may round to an integer, even to 0 or 1.
+            let (digits, point) = flatppl_core::decimal::parts(text);
+            let integral = point.is_some_and(|p| p >= digits.len() as i64);
+            let sign = if negated { "-" } else { "" };
+            (
+                format!("{sign}{text}"),
+                op == BuiltinId::Integer && integral,
+            )
+        }
+        _ => {
+            let number = match literal {
+                Scalar::Int(n) => *n as f64,
+                Scalar::Real(x) => *x,
+                Scalar::Bool(b) => f64::from(*b),
+                _ => return None,
+            };
+            let x = if negated { -number } else { number };
+            let valid = if op == BuiltinId::Integer {
+                x.fract() == 0.0
+            } else {
+                x == 0.0 || x == 1.0
+            };
+            (x.to_string(), valid)
+        }
     };
     if representable {
         return None;
@@ -10561,26 +10597,6 @@ fn refuse_lossy_literal_conversion(
     Some(Type::Failed(
         format!("{name}: unrepresentable literal").into(),
     ))
-}
-
-/// The value of a numeric or boolean literal, possibly negated, as written. Unlike
-/// [`written_scalar`] it does not follow a binding.
-fn written_literal(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<f64> {
-    match inf.module.node(node) {
-        Node::Lit(Scalar::Int(n)) => Some(*n as f64),
-        Node::Lit(Scalar::Real(x)) => Some(*x),
-        Node::Lit(Scalar::Bool(b)) => Some(f64::from(*b)),
-        Node::Call(c) => {
-            let CallHead::Builtin(op) = c.head else {
-                return None;
-            };
-            if op != BuiltinId::Neg || c.args.len() != 1 {
-                return None;
-            }
-            written_literal(inf, c.args[0]).map(|x| -x)
-        }
-        _ => None,
-    }
 }
 
 /// Refuse a real or complex index (or an array of them) in a `get` / `get0` /
@@ -12522,7 +12538,7 @@ fn superpose_is_provably_normalized(inf: &Inferencer<'_, '_>, args: &[ArgInfo]) 
     }
     let literal = weights
         .iter()
-        .map(|&w| match inf.module.node(w) {
+        .map(|&w| match inf.module.authored_node(w) {
             Node::Lit(s) => Some(s.clone()),
             _ => None,
         })
@@ -12702,6 +12718,11 @@ fn contains_opaque_value_source(inf: &Inferencer<'_, '_>, node: NodeId) -> bool 
 fn decimal_literal(value: &Scalar) -> Option<(i128, u32)> {
     match value {
         Scalar::Int(n) => Some((*n as i128, 0)),
+        Scalar::Decimal(text) => {
+            let (digits, point) = flatppl_core::decimal::parts(text);
+            let scale = (digits.len() as i64).checked_sub(point?)?;
+            Some((digits.parse().ok()?, scale.try_into().ok()?))
+        }
         Scalar::Real(r) if r.is_finite() => {
             // `{}` on an f64 is the shortest decimal that round-trips, i.e. what
             // the model wrote, and never exponent notation.
@@ -12761,7 +12782,7 @@ fn is_complement_of(inf: &Inferencer<'_, '_>, part: NodeId, whole_minus: NodeId)
     if op != BuiltinId::Sub || c.args.len() != 2 || !c.named.is_empty() {
         return false;
     }
-    let subtrahend_is_one = match inf.module.node(c.args[0]) {
+    let subtrahend_is_one = match inf.module.authored_node(c.args[0]) {
         Node::Lit(Scalar::Int(n)) => *n == 1,
         Node::Lit(Scalar::Real(r)) => *r == 1.0,
         _ => false,

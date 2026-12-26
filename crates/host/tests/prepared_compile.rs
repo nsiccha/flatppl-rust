@@ -275,3 +275,47 @@ fn a_missing_output_keeps_the_ordinary_compiler_diagnostic() {
         serde_json::to_value(ordinary).unwrap()
     );
 }
+
+#[test]
+fn fixed_lags_and_centred_table_columns_use_prepared_regression()
+-> Result<(), Box<dyn std::error::Error>> {
+    let source = "x=[1.0,4.0,2.0,3.0,8.0,3.0,10.0,2.0,7.0]\n\
+        data=table(record(values=x))\n\
+        t=indicesof(zeros(7)) .+ 2\n\
+        t0=indicesof0(zeros(7))\n\
+        X=colstack([data.values[t .- 1],get0(data.values,t0)])\n\
+        means=aggregate(mean,[.k],X[.i,.k])\n\
+        centred=aggregate(sum,[.i,.k],X[.i,.k]-means[.k])\n\
+        b=elementof(cartpow(reals,2))\ns=elementof(posreals)\n\
+        inputs=(b,s)\noutputs=logdensityof(Normal.(centred*b,s),data.values[t])";
+    for (inputs, fixed) in [("(b,s)", true), ("(b,s,x)", false), ("(b,s,t)", false)] {
+        let q = Context::default().parse(&source.replace("(b,s)", inputs), None, None)?;
+        let score = q.compile_prepared(&EmitOptions::default())?;
+        assert_eq!(score.preparation.is_some(), fixed, "{inputs}");
+        if let Some(setup) = score.preparation {
+            assert!(setup.inputs.is_empty());
+            assert_eq!(summary_count(&setup), 3);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn centred_lines_require_aligned_intercept_and_slope_selectors()
+-> Result<(), Box<dyn std::error::Error>> {
+    let source = "a=elementof(cartpow(reals,5))\nb=elementof(cartpow(reals,5))\n\
+        s=elementof(posreals)\ng=[5,2,2,2,2,2,2,2]\nh=[4,1,1,1,1,1,1,1]\n\
+        x=[0.0,1.0,2.0,3.0,4.0,5.0,6.0,7.0]\n\
+        y=[1.0,2.0,4.0,5.0,3.0,6.0,2.0,1.0]\n\
+        inputs=(a,b,s)\noutputs=logdensityof(Normal.(a[g] .+ get0(b,h) .* x,s),y)";
+    for (query, expected) in [
+        (source.to_owned(), true),
+        (source.replace("[4,1", "[1,4"), false),
+        (source.replace("(a,b,s)", "(a,b,s,g)"), false),
+    ] {
+        let q = Context::default().parse(&query, None, None)?;
+        let score = q.compile_prepared(&EmitOptions::default())?;
+        assert_eq!(score.preparation.is_some(), expected, "{query}");
+    }
+    Ok(())
+}

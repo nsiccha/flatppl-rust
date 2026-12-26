@@ -33,6 +33,31 @@ fn exact_encoding_and_literals() {
 }
 
 #[test]
+fn wide_literals_keep_their_exact_magnitudes() {
+    for (hex, decimal, next) in [
+        (
+            "0x8000000000000000",
+            "9223372036854775808",
+            "9223372036854775809",
+        ),
+        (
+            "0x10000000000000000",
+            "18446744073709551616",
+            "18446744073709551617",
+        ),
+    ] {
+        let value = hash(&format!("x = {decimal}"), &[]);
+        assert_eq!(value, hash(&format!("x = {hex}"), &[]));
+        assert_ne!(value, hash(&format!("x = {next}"), &[]));
+    }
+    assert_eq!(hash("x = 1e309", &[]), hash("x = 10.0e308", &[]));
+    assert_ne!(
+        hash("x = 1e309", &[]),
+        hash("x = 1.000000000000000001e309", &[])
+    );
+}
+
+#[test]
 fn names_and_layout_do_not_change_edges() {
     let a = "x = elementof(reals)\ny = exp(x) + exp(x)";
     let b = "v = base.add(t, exp(z))\nt = exp(z)\nz = elementof(reals)\n# note";

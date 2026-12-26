@@ -77,7 +77,7 @@ fn the_spec_patterns_likelihood_over_a_relabelled_measure_infers_clean() {
     // A record observation of a `relabel`led MvNormal is a variate of it (§04), so
     // the §06 shape check of `likelihoodof` accepts it.
     infer_types(
-        "mean = [0.0, 0.0, 0.0]\n\
+        "mean = elementof(cartpow(reals, 3))\n\
          cov = rowstack([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])\n\
          mvmodel = pushfwd(fn(relabel(_, [\"a\", \"b\", \"c\"])), MvNormal(mu = mean, cov = cov))\n\
          L_mv = likelihoodof(functionof(mvmodel), record(a = 1.1, b = 2.1, c = 3.1))\n",

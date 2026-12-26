@@ -48,6 +48,10 @@ pub enum Node {
 pub enum Scalar {
     Int(i64),
     Real(f64),
+    /// An unsigned integer magnitude beyond i64, in decimal.
+    BigInt(Box<str>),
+    /// A positive real whose exact decimal would change after binary64 printing.
+    Decimal(Box<str>),
     Bool(bool),
     Str(Box<str>),
 }

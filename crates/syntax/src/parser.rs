@@ -1481,19 +1481,10 @@ impl<'a> ExprParser<'a> {
     fn parse_primary(&mut self) -> Result<Primary> {
         let start = self.pos;
         match self.peek() {
-            Some(TokenKind::Int(n)) => {
-                let n = *n;
+            Some(TokenKind::Number(s)) => {
+                let s = s.clone();
                 self.advance();
-                Ok(Primary::Ready(
-                    self.alloc_spanned(Node::Lit(Scalar::Int(n)), start),
-                ))
-            }
-            Some(TokenKind::Real(r)) => {
-                let r = *r;
-                self.advance();
-                Ok(Primary::Ready(
-                    self.alloc_spanned(Node::Lit(Scalar::Real(r)), start),
-                ))
+                Ok(Primary::Ready(self.alloc_spanned(Node::Lit(s), start)))
             }
             Some(TokenKind::Str(s)) => {
                 let s = s.clone();

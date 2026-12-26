@@ -464,6 +464,12 @@ fn has_candidates(terms: &[Term], facts: &[Fact], profile: Profile) -> bool {
         };
         match (name.as_str(), args.as_slice()) {
             ("identity", [_]) => true,
+            ("abs" | "broadcast.abs", [x]) => matches!(op(*x), "abs" | "mul" | "pow" | "broadcast.abs" | "broadcast.mul" | "broadcast.pow"),
+            ("mul" | "broadcast.mul", [x,y]) if *x == *y && matches!(op(*x), "abs" | "broadcast.abs") => true,
+            ("pow" | "broadcast.pow", [x,k]) => (matches!(op(*x), "abs" | "broadcast.abs") && matches!(terms[*k], Term::Integer(2)))
+                || (hlo && (op(*k) == "sub" || matches!(terms[*k], Term::Integer(1))
+                    || matches!(terms[*k], Term::Real(bits) if bits == 1.0f64.to_bits() as i64))),
+            ("broadcast.mul", [x, y]) if hlo => op(*x) == "fill" || op(*y) == "fill",
             ("lengthof", [x]) => op(*x) == "vector" || discardable.contains(x),
             ("logdensityof" | "densityof" | "totalmass", [m, ..]) => {
                 op(*m) == "normalize" || matches!(&terms[*m], Term::Call(head, args)
@@ -477,7 +483,7 @@ fn has_candidates(terms: &[Term], facts: &[Fact], profile: Profile) -> bool {
                         || singleton_matrices.contains(x)))
             }
             ("get" | "get0", [x, k]) => {
-                integer(*k) && matches!(op(*x), "reverse" | "vector")
+                integer(*k) && (matches!(op(*x), "reverse" | "vector") || (hlo && op(*x) == "fill"))
             }
             ("land" | "lor" | "lxor" | "equal" | "unequal", [x, y]) => {
                 boolean(*x) || boolean(*y)

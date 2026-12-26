@@ -8,7 +8,7 @@ use flatppl_core::{
 };
 use flatppl_stablehlo::{
     BatchSpec, Dtype, ElemKind, EmitError, EmitOptions, Emitter, Lowered, MlirTy, RulePolicy,
-    Value, check_query_inputs, mlir_type_of, optimise_query_with_rules,
+    Value, check_query_inputs_for_dtype, mlir_type_of, optimise_query_with_rules,
 };
 use serde::Serialize;
 
@@ -84,6 +84,7 @@ pub fn emit_query(
     batch: Option<&BatchSpec>,
     rules: &RulePolicy,
     chart_density: bool,
+    summaries: &[String],
 ) -> Result<Export, EmitError> {
     let dtype = options.dtype;
     flatppl_determinizer::is_flatpdl_with_options(&module, &options.lowering_options()).map_err(
@@ -139,7 +140,15 @@ pub fn emit_query(
         }
         declared.push((module.resolve(r.name).to_string(), node));
     }
-    check_query_inputs(&module, &[output_node], &names, &[])?;
+    // Source products append directions to the input signature. Keep the
+    // prepared tensors last in the physical ABI, after all directions.
+    if let Some(first) = summaries.first()
+        && let Some(start) = declared.iter().position(|(name, _)| name == first)
+        && start + summaries.len() < declared.len()
+    {
+        declared[start..].rotate_left(summaries.len());
+    }
+    check_query_inputs_for_dtype(&module, &[output_node], &names, &[], dtype)?;
     // Canonicalization may inline output bindings. Describe their authored names.
     let source = source.unwrap_or(&module);
     let declared_output = binding(source, "outputs")
@@ -220,28 +229,40 @@ pub fn emit_query(
         &inputs,
     );
     let result_nodes = results.iter().map(|leaf| leaf.node).collect::<Vec<_>>();
-    let tensorize = emitter.can_tensorize_call(&result_nodes)
-        && arguments.iter().all(|leaf| !matches!(leaf.ty, MlirTy::Key));
-    let lower =
-        |emitter: &mut Emitter<'_>, node, values: &HashMap<InputPath, Value>, paths: &mut _| {
-            if !chart_density {
-                return emitter.lower_node(node);
-            }
-            emitter.lower_chart_density(node, |e, valid| {
-                // Select a finite free point before differentiating the chart.
-                // Prepared summaries keep their original values.
-                let mut safe_inputs = values.clone();
-                let zero = e.scalar(0.0);
-                for leaf in &arguments {
-                    let path = input_path(&module, leaf.node, &roots, paths).unwrap();
-                    if module.resolve(path.0) == declared[0].0 {
-                        let value = safe_inputs.get_mut(&path).unwrap();
-                        *value = e.select(valid, value, &zero);
-                    }
+    let tensorize = batch.is_some_and(|b| !b.shape.is_empty())
+        && arguments.iter().all(|leaf| !matches!(leaf.ty, MlirTy::Key))
+        && emitter.can_tensorize_call(&result_nodes);
+    let lower = |emitter: &mut Emitter<'_>,
+                 node,
+                 values: &HashMap<InputPath, Value>,
+                 paths: &mut _,
+                 chart_valid: &mut Option<Value>| {
+        if !chart_density {
+            return emitter.lower_node(node);
+        }
+        // The score is the first result. On rejected lanes all its
+        // derivatives are zero, even if the safe score has a slope.
+        if let Some(valid) = chart_valid.as_ref() {
+            let value = emitter.lower_node(node)?;
+            let zero = emitter.scalar(0.0);
+            return Ok(emitter.select(valid, &value, &zero));
+        }
+        emitter.lower_chart_density(node, |e, valid| {
+            *chart_valid = Some(valid.clone());
+            // Select a finite free point before differentiating the chart.
+            // Prepared summaries keep their original values.
+            let mut safe_inputs = values.clone();
+            let zero = e.scalar(0.0);
+            for leaf in &arguments {
+                let path = input_path(&module, leaf.node, &roots, paths).unwrap();
+                if module.resolve(path.0) == declared[0].0 {
+                    let value = safe_inputs.get_mut(&path).unwrap();
+                    *value = e.select(valid, value, &zero);
                 }
-                bind_inputs(e, &module, &roots, paths, &safe_inputs, &declared, &inputs);
-            })
-        };
+            }
+            bind_inputs(e, &module, &roots, paths, &safe_inputs, &declared, &inputs);
+        })
+    };
     // A chart density binds its score's inputs to a finite point; the coupled
     // pass of an ODE output starts again from the declared arguments.
     let mut pass = 0;
@@ -252,10 +273,11 @@ pub fn emit_query(
             );
         }
         pass += 1;
+        let mut chart_valid = None;
         results
             .iter()
             .map(|leaf| {
-                let value = lower(emitter, leaf.node, &values, &mut paths)?;
+                let value = lower(emitter, leaf.node, &values, &mut paths, &mut chart_valid)?;
                 if value.ty != leaf.ty || value.elem != leaf.elem {
                     return Err(EmitError::at(
                         leaf.node,
@@ -283,7 +305,7 @@ pub fn emit_query(
         let mapped = emitter.finish_batched("main", &args, &returned, batch)?;
         let tensorized = if primitives.is_some() {
             primitives
-        } else if tensorize && !batch.shape.is_empty() {
+        } else if tensorize {
             let mut e = Emitter::with_options_and_rules(&module, options, rules);
             e.lower_for_host_batch();
             e.set_runtime_batch_rank(batch.shape.len());
@@ -305,9 +327,10 @@ pub fn emit_query(
                     bind_inputs(e, &module, &roots, &mut paths, &bound, &declared, &inputs);
                 }
                 pass += 1;
+                let mut chart_valid = None;
                 results
                     .iter()
-                    .map(|leaf| lower(e, leaf.node, &bound, &mut paths))
+                    .map(|leaf| lower(e, leaf.node, &bound, &mut paths, &mut chart_valid))
                     .collect()
             })
             .and_then(|values| {
@@ -366,13 +389,13 @@ pub fn emit_query(
 
 pub(crate) fn emit_prepared(
     prepared: flatppl_determinizer::PreparedLikelihood,
-    source: &Module,
+    source: Option<&Module>,
     options: &EmitOptions,
     batch: Option<&BatchSpec>,
     rules: &RulePolicy,
     chart_density: bool,
 ) -> Result<Export, EmitError> {
-    let preparation = emit_query(prepared.preparation, None, options, None, rules, false)?;
+    let preparation = emit_query(prepared.preparation, None, options, None, rules, false, &[])?;
     let outputs = match &preparation.output {
         Schema::Tuple { items } => items.as_slice(),
         single => std::slice::from_ref(single),
@@ -383,11 +406,12 @@ pub(crate) fn emit_prepared(
     }
     let mut score = emit_query(
         prepared.score,
-        Some(source),
+        source,
         options,
         batch,
         rules,
         chart_density,
+        summaries,
     )?;
     let declared = score
         .inputs
@@ -436,6 +460,9 @@ fn bind_inputs(
     declared: &[(String, NodeId)],
     inputs: &[Field],
 ) {
+    if declared.is_empty() {
+        return;
+    }
     // A declared aggregate has no tensor value. Bind its leaf projections,
     // including aliases and the output projections created by layout().
     for i in 0..module.node_count() {
@@ -770,7 +797,7 @@ fn input_path(
                 })
             })
         }
-        _ => None,
+        _ => return None,
     };
     memo.insert(node, path.clone());
     path

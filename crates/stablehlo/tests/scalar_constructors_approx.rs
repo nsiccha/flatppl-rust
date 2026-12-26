@@ -66,6 +66,82 @@ fn integer_lowers_an_integral_operand_and_refuses_a_computed_real() {
 }
 
 #[test]
+fn finite_literals_must_fit_the_selected_float_format() {
+    for (dtype, ty, literal, largest) in [
+        (Dtype::F32, "f32", "1e39", "3.4028235e38"),
+        (Dtype::F64, "f64", "1e309", "1.7976931348623157e308"),
+    ] {
+        for expr in [
+            literal.to_owned(),
+            format!("-{literal}"),
+            format!("[0.0, {literal}]"),
+            format!("logdensityof(Normal(0.0, {literal}), 0.5)"),
+        ] {
+            let err = emitted_as(&expr, dtype).expect_err(&expr);
+            assert!(
+                err.contains(&format!("real literal overflows {ty}")),
+                "{expr}: {err}"
+            );
+        }
+        for expr in [largest, "inf", "-inf"] {
+            emitted_as(expr, dtype).unwrap_or_else(|e| panic!("{expr}: {e}"));
+        }
+    }
+    emitted_as("1e39", Dtype::F64).unwrap();
+    let err = emitted_as("1e309 + 1.0", Dtype::F64).unwrap_err();
+    assert!(err.contains("real literal overflows f64"), "{err}");
+}
+
+#[test]
+fn a_runtime_input_replaces_the_written_literal() {
+    let src = "x = 1e309\ninputs = (x)\noutputs = x + 1.0";
+    let mut m = flatppl_syntax::parse(src).unwrap();
+    flatppl_infer::infer(&mut m);
+    let d = flatppl_determinizer::determinize(&m).unwrap();
+    for mode in [Mode::LogDensity, Mode::Sample] {
+        emit(&d, mode, &Default::default()).unwrap();
+    }
+}
+
+#[test]
+fn signed_minimum_is_representable_after_negation() {
+    let mlir = emitted_as("-9223372036854775808", Dtype::F64).unwrap();
+    assert!(
+        mlir.contains("dense<-9223372036854775808> : tensor<i64>"),
+        "{mlir}"
+    );
+    for expr in ["9223372036854775808", "-9223372036854775809"] {
+        assert!(
+            emitted_as(expr, Dtype::F64)
+                .unwrap_err()
+                .contains("exceeds i64")
+        );
+    }
+}
+
+#[test]
+fn integer_converts_decimal_digits_before_float_rounding() {
+    for value in [
+        9_007_199_254_740_993_i64,
+        -9_007_199_254_740_993,
+        i64::MAX - 1023,
+        i64::MAX,
+        i64::MIN,
+    ] {
+        let expr = format!("integer({value}.0)");
+        let mlir = emitted_as(&expr, Dtype::F64).unwrap();
+        assert!(
+            mlir.contains(&format!("dense<{value}> : tensor<i64>")),
+            "{mlir}"
+        );
+    }
+    for value in ["-9223372036854775809.0", "9223372036854775808.0"] {
+        let err = emitted_as(&format!("integer({value})"), Dtype::F64).unwrap_err();
+        assert!(err.contains("integer width"), "{err}");
+    }
+}
+
+#[test]
 fn integer_refuses_literal_values_outside_the_emitted_integer_width() {
     for (dtype, valid, invalid) in [
         (

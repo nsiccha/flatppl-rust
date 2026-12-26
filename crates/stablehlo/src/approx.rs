@@ -23,6 +23,9 @@ pub(crate) fn lower_integer(
     args: &[NodeId],
 ) -> Result<Value, EmitError> {
     let [a] = args_exact(id, args)?;
+    if let Some(value) = e.decimal_integer(a)? {
+        return Ok(e.int_value_const(value));
+    }
     let integral = match e.node(e.resolve_ref_one(a)) {
         Node::Lit(Scalar::Real(v)) => v.fract() == 0.0,
         Node::Call(c) => match e.head_name(c.head) {

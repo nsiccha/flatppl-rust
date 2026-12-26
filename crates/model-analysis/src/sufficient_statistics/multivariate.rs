@@ -121,6 +121,9 @@ pub(super) fn finite_data(m: &Module, root: NodeId, reducer: &Reducer) -> bool {
         let id = super::resolve_record_field(m, root, &reducer.boundary);
         match super::operation(m, id) {
             Some(("zeros" | "ones", _)) => return true,
+            Some(("aggregate", _)) => {
+                return super::regression::finite_aggregate(m, id, reducer).is_some();
+            }
             Some(("ifelse", [_, left, right])) => {
                 return finite_data(m, *left, reducer) && finite_data(m, *right, reducer);
             }

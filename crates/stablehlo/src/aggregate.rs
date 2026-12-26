@@ -52,6 +52,7 @@
 //! contractions before indexing and raises output axes after reduction.
 
 mod paired_scatter;
+pub(crate) use paired_scatter::full_rows_matrix;
 
 use std::collections::{HashMap, HashSet};
 

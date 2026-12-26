@@ -13,8 +13,8 @@ use pyo3::types::{PyBool, PyBytes, PyInt};
 
 use flatppl_host::flatppl_formula::DataMode;
 use flatppl_host::{
-    Auxiliary, BatchSpec, Constant, Context, Diagnostic, Dtype, EmitOptions, FormulaModel,
-    FormulaTableSource, IntegrationOptions, LoadedModule, MathFormat, Observations,
+    Auxiliary, BatchSpec, Constant, Context, DerivativeMode, Diagnostic, Dtype, EmitOptions,
+    FormulaModel, FormulaTableSource, IntegrationOptions, LoadedModule, MathFormat, Observations,
     PreparedFormulaPrediction, PyhfOptions, Target,
 };
 
@@ -785,7 +785,7 @@ impl NativeModule {
     /// its checked tensor results after the declared arguments of the score.
     /// `ode_sensitivity_control` takes odesolve's derivatives on Stan's coupled
     /// sensitivity steps (`EmitOptions::ode_sensitivity_control`).
-    #[pyo3(signature = (dtype, autodiff, integration=None, batch=None, target="cpu", sufficient_statistics=true, prepare_fixed_data=false, ode_sensitivity_control=false))]
+    #[pyo3(signature = (dtype, autodiff, integration=None, batch=None, target="cpu", sufficient_statistics=true, prepare_fixed_data=false, ode_sensitivity_control=false, derivatives=None))]
     #[allow(clippy::too_many_arguments)]
     fn export(
         &self,
@@ -798,6 +798,7 @@ impl NativeModule {
         sufficient_statistics: bool,
         prepare_fixed_data: bool,
         ode_sensitivity_control: bool,
+        derivatives: Option<Vec<(String, Vec<String>)>>,
     ) -> PyResult<String> {
         let dtype = match dtype {
             "float32" => Dtype::F32,
@@ -824,12 +825,40 @@ impl NativeModule {
             ode_sensitivity_control,
         };
         let batch = batch.map(|(shape, input_axes)| BatchSpec { shape, input_axes });
+        let derivatives = derivatives
+            .map(|steps| {
+                steps
+                    .into_iter()
+                    .map(|(mode, names)| {
+                        let mode = match mode.as_str() {
+                            "gradient" => DerivativeMode::Gradient,
+                            "jvp" => DerivativeMode::Jvp,
+                            "vjp" => DerivativeMode::Vjp,
+                            _ => {
+                                return Err(PyValueError::new_err("expected gradient, jvp or vjp"));
+                            }
+                        };
+                        Ok((mode, names))
+                    })
+                    .collect::<PyResult<Vec<_>>>()
+            })
+            .transpose()?;
         let exported = py
-            .detach(|| match (batch.as_ref(), prepare_fixed_data) {
-                (Some(batch), true) => self.inner.compile_batched_prepared(&options, batch),
-                (Some(batch), false) => self.inner.compile_batched(&options, batch),
-                (None, true) => self.inner.compile_prepared(&options),
-                (None, false) => self.inner.compile(&options),
+            .detach(|| {
+                if let Some(steps) = derivatives {
+                    return self.inner.compile_source(
+                        &options,
+                        batch.as_ref(),
+                        prepare_fixed_data,
+                        &steps,
+                    );
+                }
+                match (batch.as_ref(), prepare_fixed_data) {
+                    (Some(batch), true) => self.inner.compile_batched_prepared(&options, batch),
+                    (Some(batch), false) => self.inner.compile_batched(&options, batch),
+                    (None, true) => self.inner.compile_prepared(&options),
+                    (None, false) => self.inner.compile(&options),
+                }
             })
             .map_err(error)?;
         Ok(serde_json::to_string(&exported).expect("exports contain only JSON values"))

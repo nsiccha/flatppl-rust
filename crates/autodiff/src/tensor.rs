@@ -28,13 +28,13 @@ pub(super) fn real_axes_of(ty: &Type) -> Option<&[Dim]> {
     }
 }
 
-// Complex intermediates use the same broadcast axes as real ones. Keep
-// complex types out of the real input, output and matrix rule checks.
+// Complex coordinates use the same broadcast axes as real ones. Real
+// matrix rules still check the element type separately.
 pub(super) fn complex_axes(module: &Module, node: NodeId) -> Option<&[Dim]> {
     complex_axes_of(module.type_of(node)?)
 }
 
-fn complex_axes_of(ty: &Type) -> Option<&[Dim]> {
+pub(super) fn complex_axes_of(ty: &Type) -> Option<&[Dim]> {
     match ty {
         Type::Scalar(ScalarType::Complex) => Some(&[]),
         Type::Array { shape, elem } if **elem == Type::Scalar(ScalarType::Complex) => Some(shape),
@@ -264,14 +264,15 @@ pub(super) fn numeric_axes(module: &Module, node: NodeId) -> Option<&[Dim]> {
 }
 
 pub(super) fn matmul(module: &Module, args: &[NodeId]) -> bool {
+    let axes = |id| numeric_axes(module, id).or_else(|| complex_axes(module, id));
     matches!(
         args,
-        [a, b] if matches!(numeric_axes(module, *a), Some([_, _]))
-            && matches!(numeric_axes(module, *b), Some([_] | [_, _]))
+        [a, b] if matches!(axes(*a), Some([_, _]))
+            && matches!(axes(*b), Some([_] | [_, _]))
     )
 }
 
-fn fixed(shape: &[Dim]) -> bool {
+pub(super) fn fixed(shape: &[Dim]) -> bool {
     shape.iter().all(|dim| matches!(dim, Dim::Static(_)))
 }
 
@@ -454,6 +455,14 @@ pub(super) fn fill_typed(
         ));
     }
     let shape = tangent_axes_of(ty)?;
+    let value = if complex_axes_of(ty).is_some()
+        && matches!(emitter.module.node(value), Node::Lit(Scalar::Real(_)))
+    {
+        let zero = real(&mut emitter.module, 0.0);
+        graph::call(&mut emitter.module, BuiltinId::Complex, &[value, zero])
+    } else {
+        value
+    };
     if shape.is_empty() {
         return Some(value);
     }
@@ -514,15 +523,20 @@ pub(super) fn seed_set(emitter: &mut Emitter, primal: NodeId, ty: &Type) -> Opti
             &[cell_set, size],
         ))
     } else {
-        let shape = real_shape_of(ty)?;
+        let shape = tangent_axes_of(ty).filter(|shape| fixed(shape))?;
+        let domain = if complex_axes_of(ty).is_some() {
+            constant(&mut emitter.module, BuiltinId::Complexes)
+        } else {
+            reals
+        };
         if shape.is_empty() {
-            Some(reals)
+            Some(domain)
         } else {
             let size = shape_arg(emitter, primal, shape)?;
             Some(graph::call(
                 &mut emitter.module,
                 BuiltinId::Cartpow,
-                &[reals, size],
+                &[domain, size],
             ))
         }
     }
@@ -679,7 +693,7 @@ fn first_cell(module: &mut Module, value: NodeId, rank: usize) -> NodeId {
     indexed(module, value, &vec![one; rank])
 }
 
-fn shape_arg(emitter: &mut Emitter, primal: NodeId, shape: &[Dim]) -> Option<NodeId> {
+pub(super) fn shape_arg(emitter: &mut Emitter, primal: NodeId, shape: &[Dim]) -> Option<NodeId> {
     if shape
         .iter()
         .any(|dim| matches!(dim, Dim::Dynamic | Dim::Static(0)))
@@ -900,7 +914,7 @@ pub(super) fn scatter_typed(
     {
         return scatter_whole_cell(emitter, bar, shape, cell, selectors, base);
     }
-    let shape = real_shape_of(ty)?.to_vec();
+    let shape = tangent_axes_of(ty).filter(|axes| fixed(axes))?.to_vec();
     scatter_axes(emitter, bar, primal, selectors, base, &shape)
 }
 

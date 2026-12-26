@@ -150,6 +150,11 @@ fn a_real_typed_index_is_refused_whatever_its_value() {
 #[test]
 fn a_literal_conversion_without_a_result_is_refused() {
     for (src, needle) in [
+        (
+            "x = integer(1.0000000000000001)",
+            "`integer` of `1.0000000000000001`",
+        ),
+        ("x = boolean(1e-400)", "`boolean` of `1e-400`"),
         ("x = integer(2.5)", "`integer` of `2.5`"),
         ("x = integer(-2.5)", "`integer` of `-2.5`"),
         ("x = boolean(0.5)", "`boolean` of `0.5`"),

@@ -46,10 +46,10 @@ pub use flatppl_model_analysis::{
     GroupPartition, IncrementalScorePlan, IncrementalTerm, InputArray, InputCell, InputPath,
     ModelAnalysis, NormalCoordinate, NormalCoordinateQueries, NormalCoordinatesQueries, OutputTerm,
     PreparationOptions, PreparedLikelihood, RealPrecision, ReductionDecision, ReductionOutcome,
-    ReductionReport, browser_gaussian_regression, browser_poisson_rates, gaussian_blocks,
-    gaussian_projection, geometric_projection, likelihood_projection, prepare_fixed_likelihood,
-    prepare_fixed_likelihood_for_precision, sufficient_statistics,
-    sufficient_statistics_for_target, sufficient_statistics_with_report,
+    ReductionReport, browser_gaussian_regression, browser_poisson_rates, compact_count_scores,
+    gaussian_blocks, gaussian_projection, geometric_projection, likelihood_projection,
+    prepare_fixed_likelihood, prepare_fixed_likelihood_for_precision, repeated_pairs,
+    sufficient_statistics, sufficient_statistics_for_target, sufficient_statistics_with_report,
 };
 pub use graph_calls::specialize as specialize_graph_calls;
 pub use pathwise::pathwise_transport;

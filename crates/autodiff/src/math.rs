@@ -11,6 +11,12 @@ pub(super) fn structural(op: &str) -> bool {
         op,
         "indexed sum product"
             | "inner product"
+            | "outer product"
+            | "complex inner product"
+            | "complex adjoint product"
+            | "complex matrix product"
+            | "complex prod"
+            | "complex det"
             | "conv"
             | "crosscorr"
             | "cross"
@@ -63,7 +69,7 @@ pub(super) fn symmetric(module: &mut Module, value: NodeId) -> NodeId {
 }
 
 pub(super) fn square_size(module: &Module, primal: NodeId) -> Option<i64> {
-    match tensor::real_shape(module, primal)? {
+    match tensor::tangent_axes(module, primal)? {
         [Dim::Static(rows), Dim::Static(cols)] if rows == cols && *rows > 0 => {
             Some(i64::from(*rows))
         }
@@ -278,6 +284,9 @@ pub(super) fn complex_rule(
         "add" => "complex add",
         "sub" => "complex sub",
         "mul" => "complex mul",
+        "matrix product" => "complex matrix product",
+        "prod" => "complex prod",
+        "det" => "complex det",
         "divide" => "complex divide",
         "real" => "complex real",
         "imag" => "complex imag",
@@ -370,7 +379,7 @@ pub(super) fn sample_degrees(module: &Module, primal: NodeId) -> Option<u64> {
 }
 
 pub(super) fn product_partials(emitter: &mut Emitter, primal: NodeId) -> Option<NodeId> {
-    let &[Dim::Static(length)] = tensor::real_shape(&emitter.module, primal)? else {
+    let &[Dim::Static(length)] = tensor::tangent_axes(&emitter.module, primal)? else {
         return None;
     };
     let one = real(&mut emitter.module, 1.0);
@@ -379,6 +388,12 @@ pub(super) fn product_partials(emitter: &mut Emitter, primal: NodeId) -> Option<
     }
     // The partial at each cell is its exclusive prefix times its exclusive
     // suffix. This remains valid with one or several zeros in the input.
+    let one = if tensor::complex_axes(&emitter.module, primal).is_some() {
+        let zero = real(&mut emitter.module, 0.0);
+        graph::call(&mut emitter.module, BuiltinId::Complex, &[one, zero])
+    } else {
+        one
+    };
     let primal = emitter.primal(primal);
     let accumulate = multiply_callback(&mut emitter.module);
     let accumulate = emitter.define("_ad_product_step", accumulate);

@@ -313,15 +313,22 @@ fn run(
     let specialized = flatppl_infer::specialize_empty_axes(module);
     let concrete_empty_axes = specialized.is_some();
     let mut module = specialized.map_or(Cow::Borrowed(module), Cow::Owned);
+    if !options.disable_sufficient_statistics
+        && (module.symbol("Categorical").is_some()
+            || module.symbol("Categorical0").is_some()
+            || module.symbol("Binomial").is_some())
+    {
+        flatppl_determinizer::compact_count_scores(module.to_mut());
+    }
     let mut query = Query::read(&mut module, wrt, mode)?;
     let legalized = if wrt.is_empty() {
         None
     } else {
         callbacks::legalize(&module, &query)
     };
-    let mut splines = HashMap::new();
-    if let Some((legalized, expansions)) = legalized {
-        splines = expansions;
+    let mut expansions = HashMap::new();
+    if let Some((legalized, lifted)) = legalized {
+        expansions = lifted;
         module = Cow::Owned(legalized);
         query = Query::read(&mut module, wrt, mode)?;
     }
@@ -337,7 +344,7 @@ fn run(
             }
         })
         .collect::<Result<_, _>>()?;
-    let mut plan = Plan::new(module, &query.boundary, Some(&splines));
+    let mut plan = Plan::new(module, &query.boundary, Some(&expansions));
     if !wrt.is_empty() {
         for &root in &roots {
             plan.visit(root, 0)?;
@@ -586,12 +593,13 @@ fn reverse_values(
                 tuple::project(&mut emitter.module, bar, slot)
             } else {
                 let template = step.rule(rules, mode, slot)?;
-                template.instantiate(emitter, step, bar)?
+                template.instantiate(emitter, step, slot, bar)?
             };
-            if math::complex_rule_name(step.op)
-                && tensor::real_axes(plan.module, step.args[slot]).is_some()
+            if (math::complex_rule_name(step.op)
+                || tensor::complex_axes(plan.module, step.node).is_some())
+                && let Some(shape) = tensor::real_axes(plan.module, step.args[slot])
             {
-                contribution = if step.pointwise(plan.module) {
+                contribution = if step.pointwise(plan.module) || !shape.is_empty() {
                     tensor::broadcast(&mut emitter.module, BuiltinId::Real, &[contribution])
                 } else {
                     graph::call(&mut emitter.module, BuiltinId::Real, &[contribution])
@@ -742,12 +750,12 @@ fn forward_values(
             })
             .map(|(slot, tangent)| {
                 let template = step.rule(rules, Mode::Jvp, slot)?;
-                let term = template.instantiate(emitter, step, tangent)?;
+                let term = template.instantiate(emitter, step, slot, tangent)?;
                 // A term of the output's shape already spans every output cell.
                 if step.pointwise(plan.module)
                     && tensor::tangent_axes(plan.module, step.args[slot])
                         != tensor::tangent_axes(plan.module, step.node)
-                    && !spans_output(emitter, term, plan.module, step.node)
+                    && (term == tangent || !spans_output(emitter, term, plan.module, step.node))
                 {
                     tensor::expand_like(emitter, term, step.node)
                 } else {
@@ -1134,7 +1142,7 @@ fn binding_target(module: &Module, id: NodeId, name: Symbol) -> Result<BindingId
 struct Plan<'a> {
     module: &'a Module,
     query: &'a Boundary,
-    splines: Option<&'a HashMap<NodeId, NodeId>>,
+    expansions: Option<&'a HashMap<NodeId, NodeId>>,
     activity: HashMap<Key, bool>,
     steps: Vec<Step<'a>>,
     integrals: HashMap<NodeId, integral::Scope<'a>>,
@@ -1146,12 +1154,12 @@ impl<'a> Plan<'a> {
     fn new(
         module: &'a Module,
         query: &'a Boundary,
-        splines: Option<&'a HashMap<NodeId, NodeId>>,
+        expansions: Option<&'a HashMap<NodeId, NodeId>>,
     ) -> Self {
         Self {
             module,
             query,
-            splines,
+            expansions,
             activity: HashMap::new(),
             steps: Vec::new(),
             integrals: HashMap::new(),
@@ -1276,26 +1284,57 @@ impl<'a> Plan<'a> {
         Ok(self.activity[&root])
     }
 
-    fn vector_inner_product(&self, args: &[NodeId]) -> Result<Option<[NodeId; 2]>, Error> {
+    fn vector_product(
+        &self,
+        args: &[NodeId],
+    ) -> Result<Option<(&'static str, [NodeId; 2])>, Error> {
         let [left, right] = *args else {
             return Ok(None);
         };
-        let Some(Type::TVector { len, elem }) = self.module.type_of(left) else {
+        // The pullback of a matrix-vector product contains u * transpose(v).
+        if let Some(Type::TVector { len, elem }) = self.module.type_of(right)
+            && **elem == REAL
+            && matches!(tensor::real_axes(self.module, left), Some([_]))
+            && let Key::Node(row) = self.query.key(self.module, right)?
+            && let Some(call) = graph::expect_call(self.module, row, BuiltinId::Transpose)
+            && let [vector] = *call.args
+            && tensor::real_axes(self.module, vector) == Some(&[*len])
+        {
+            return Ok(Some(("outer product", [left, vector])));
+        }
+        let Some(Type::TVector { len, .. }) = self.module.type_of(left) else {
             return Ok(None);
         };
-        if **elem != REAL || tensor::real_shape(self.module, right) != Some(&[*len]) {
-            return Ok(None);
-        }
         let Key::Node(row) = self.query.key(self.module, left)? else {
             return Ok(None);
         };
-        let Some(transpose) = graph::expect_call(self.module, row, BuiltinId::Transpose) else {
+        let adjoint = graph::expect_call(self.module, row, BuiltinId::Adjoint);
+        let Some(row) =
+            adjoint.or_else(|| graph::expect_call(self.module, row, BuiltinId::Transpose))
+        else {
             return Ok(None);
         };
-        let [vector] = *transpose.args else {
+        let [vector] = *row.args else {
             return Ok(None);
         };
-        Ok((tensor::real_shape(self.module, vector) == Some(&[*len])).then_some([vector, right]))
+        let operands = [vector, right];
+        if !operands
+            .iter()
+            .all(|&id| tensor::tangent_axes(self.module, id) == Some(&[*len]))
+        {
+            return Ok(None);
+        }
+        let rule = if adjoint.is_some() && tensor::complex_axes(self.module, vector).is_some() {
+            "complex adjoint product"
+        } else if operands
+            .iter()
+            .any(|&v| tensor::complex_axes(self.module, v).is_some())
+        {
+            "complex inner product"
+        } else {
+            "inner product"
+        };
+        Ok(Some((rule, operands)))
     }
 
     fn prepare_node(&mut self, node: NodeId, depth: usize) -> Result<Prepared<'a>, Error> {
@@ -1305,7 +1344,7 @@ impl<'a> Plan<'a> {
         }
         // The primal retains the original call and its runtime domain checks.
         // Differentiate the equivalent tensor expression only on this edge.
-        let expanded = self.splines.and_then(|expansions| {
+        let expanded = self.expansions.and_then(|expansions| {
             expansions.get(&node).copied().or_else(|| {
                 // In particular a sampled value is one projection of (value, RNG).
                 // Differentiate that value without constructing an RNG cotangent.
@@ -1475,9 +1514,7 @@ impl<'a> Plan<'a> {
             array_transforms::operands(self.module, self.query, head, &call.args, node)
         {
             (rule, args, false)
-        } else if let Some((rule, arg)) =
-            self.real_rounding(node, head, call, broadcast_operands)?
-        {
+        } else if let Some((rule, arg)) = self.unary_chain(node, head, call, broadcast_operands)? {
             (rule, vec![arg], head == Some(BuiltinId::Broadcast))
         } else if head == Some(BuiltinId::Aggregate)
             && call.named.is_empty()
@@ -1546,9 +1583,9 @@ impl<'a> Plan<'a> {
         } else if head == Some(BuiltinId::Table) && !call.args.is_empty() && call.named.is_empty() {
             ("table from record", call.args.to_vec(), false)
         } else if head == Some(BuiltinId::Mul)
-            && let Some(args) = self.vector_inner_product(&call.args)?
+            && let Some((rule, args)) = self.vector_product(&call.args)?
         {
-            ("inner product", args.to_vec(), false)
+            (rule, args.to_vec(), false)
         } else if head == Some(BuiltinId::Mul) && tensor::matmul(self.module, &call.args) {
             ("matrix product", call.args.to_vec(), false)
         } else {
@@ -1616,41 +1653,32 @@ impl<'a> Plan<'a> {
         }))
     }
 
-    // Bypass the integer intermediate only for the direct conversion back to reals.
-    fn real_rounding(
+    // Recognize a direct unary composition only across an unselected node.
+    fn unary_chain(
         &self,
         node: NodeId,
         op: Option<BuiltinId>,
         call: &flatppl_core::Call,
         broadcast: Option<(Option<BuiltinId>, &[NodeId])>,
     ) -> Result<Option<(&'static str, NodeId)>, Error> {
-        let rounded = match (op, call.args.as_ref(), broadcast) {
-            (Some(BuiltinId::Real), [rounded], _) if call.named.is_empty() => *rounded,
-            (_, _, Some((Some(BuiltinId::Real), [rounded]))) => *rounded,
+        let (outer, value) = match (op, call.args.as_ref(), broadcast) {
+            (Some(op), [value], _) if call.named.is_empty() => (op, *value),
+            (_, _, Some((Some(op), [value]))) => (op, *value),
             _ => return Ok(None),
         };
-        let Key::Node(rounded) = self.query.key(self.module, rounded)? else {
+        if !matches!(outer, BuiltinId::Real | BuiltinId::Log) {
+            return Ok(None);
+        }
+        let Key::Node(value) = self.query.key(self.module, value)? else {
             return Ok(None);
         };
-        let Node::Call(inner) = self.module.node(rounded) else {
+        let Some((op, &[arg], _)) = pointwise_call(self.module, value) else {
             return Ok(None);
         };
-        let (CallHead::Builtin(head), true) = (inner.head, inner.named.is_empty()) else {
-            return Ok(None);
-        };
-        let (op, arg) = match (head, inner.args.as_ref()) {
-            (BuiltinId::Broadcast, [head, arg]) => {
-                let Some(ConstRef::Builtin(head)) = self.module.const_ref(*head) else {
-                    return Ok(None);
-                };
-                (head, *arg)
-            }
-            (op, [arg]) => (op, *arg),
-            _ => return Ok(None),
-        };
-        let rule = match op {
-            BuiltinId::Floor | BuiltinId::Ceil => "real floor or ceil",
-            BuiltinId::Round => "real round",
+        let rule = match (outer, op) {
+            (BuiltinId::Real, BuiltinId::Floor | BuiltinId::Ceil) => "real floor or ceil",
+            (BuiltinId::Real, BuiltinId::Round) => "real round",
+            (BuiltinId::Log, BuiltinId::Exp) => "identity",
             _ => return Ok(None),
         };
         let Some(shape) = tensor::real_shape(self.module, arg) else {
@@ -1891,7 +1919,7 @@ fn density_args(
                     .find_map(|&(label, value)| (module.resolve(label) == name).then_some(value))
             })
             .collect::<Option<Vec<_>>>()?;
-        if let Some(stable) = bernoulli_logit_args(module, query, rule, &args, observation) {
+        if let Some(stable) = linked_density_args(module, query, rule, &args, observation) {
             return Some(with_law(stable));
         }
         if rule == "iid Dirichlet log density" {
@@ -1926,7 +1954,7 @@ fn density_args(
         .iter()
         .map(|&name| field(name))
         .collect::<Option<Vec<_>>>()?;
-    if let Some(stable) = bernoulli_logit_args(module, query, rule, &args, observation) {
+    if let Some(stable) = linked_density_args(module, query, rule, &args, observation) {
         return Some(with_law(stable));
     }
     if rule == "iid Dirichlet log density" {
@@ -1973,40 +2001,54 @@ fn density_args(
     Some(with_law((rule, args)))
 }
 
-fn bernoulli_logit_args(
+fn pointwise_call(module: &Module, id: NodeId) -> Option<(BuiltinId, &[NodeId], bool)> {
+    let Node::Call(call) = module.node(id) else {
+        return None;
+    };
+    if call.inputs.is_some() || !call.named.is_empty() {
+        return None;
+    }
+    match (call.head, call.args.as_ref()) {
+        (CallHead::Builtin(BuiltinId::Broadcast), [f, args @ ..]) => {
+            let ConstRef::Builtin(op) = module.const_ref(*f)? else {
+                return None;
+            };
+            Some((op, args, true))
+        }
+        (CallHead::Builtin(op), args) => Some((op, args, false)),
+        _ => None,
+    }
+}
+
+fn linked_density_args(
     module: &Module,
     query: &Boundary,
     rule: &str,
     args: &[NodeId],
     observation: NodeId,
 ) -> Option<(&'static str, Vec<NodeId>)> {
-    let ("Bernoulli log density", &[probability]) = (rule, args) else {
-        return None;
-    };
-    // Preserve a declared probability input as an independent variable, even
-    // if its source binding happens to be authored as invlogit(logit).
-    let Key::Node(probability) = query.key(module, probability).ok()? else {
-        return None;
-    };
-    let Node::Call(call) = module.node(probability) else {
-        return None;
-    };
-    if !call.named.is_empty() || call.inputs.is_some() {
-        return None;
-    }
-    let CallHead::Builtin(op) = call.head else {
-        return None;
-    };
-    let logit = match (op, call.args.as_ref()) {
-        (BuiltinId::Invlogit, [logit]) => *logit,
-        (BuiltinId::Broadcast, [head, logit])
-            if module.const_ref(*head) == Some(ConstRef::Builtin(BuiltinId::Invlogit)) =>
-        {
-            *logit
-        }
+    let (rule, link) = match rule {
+        "Bernoulli log density" => ("Bernoulli logit log density", BuiltinId::Invlogit),
+        "Binomial log density" => ("Binomial logit log density", BuiltinId::Invlogit),
+        "Poisson log density" => ("Poisson log-rate log density", BuiltinId::Exp),
+        "Categorical log density" => ("Categorical logit log density", BuiltinId::Softmax),
+        "Categorical0 log density" => ("Categorical0 logit log density", BuiltinId::Softmax),
         _ => return None,
     };
-    Some(("Bernoulli logit log density", vec![logit, observation]))
+    // A selected probability or rate remains an independent variable.
+    let (&parameter, rest) = args.split_last()?;
+    let Key::Node(parameter) = query.key(module, parameter).ok()? else {
+        return None;
+    };
+    let (op, &[eta], mapped) = pointwise_call(module, parameter)? else {
+        return None;
+    };
+    if op != link || (mapped && op == BuiltinId::Softmax) {
+        return None;
+    }
+    let mut operands = rest.to_vec();
+    operands.extend([eta, observation]);
+    Some((rule, operands))
 }
 
 fn iid_dirichlet_args(
@@ -2092,6 +2134,8 @@ fn multivariate_density(op: &str) -> bool {
             | "Multinomial log density"
             | "Categorical log density"
             | "Categorical0 log density"
+            | "Categorical logit log density"
+            | "Categorical0 logit log density"
     ) || op.ends_with(" GLM log density")
 }
 
@@ -2225,17 +2269,16 @@ impl<'a> Step<'a> {
             self.operator,
             Some(BuiltinId::Scatter | BuiltinId::Scatter0)
         ) {
-            return if tensor::real_shape(module, self.node).is_some()
-                && self
-                    .args
-                    .first()
-                    .is_some_and(|&values| tensor::numeric_shape(module, values).is_some())
-            {
+            return if tensor::tangent_axes(module, self.node).is_some_and(tensor::fixed)
+                && self.args.first().is_some_and(|&values| {
+                    tensor::numeric_shape(module, values).is_some()
+                        || tensor::complex_axes(module, values).is_some_and(tensor::fixed)
+                }) {
                 Ok(())
             } else {
                 Err(Error::new(
                     Some(self.node),
-                    "`scatter` pullback requires a fixed-shape real result",
+                    "`scatter` pullback requires a fixed-shape real or complex result",
                 ))
             };
         }
@@ -2308,6 +2351,24 @@ impl<'a> Step<'a> {
                         &self.args,
                         i64::from(self.operator == Some(BuiltinId::Get)),
                     )));
+        if self.op == "complex det" && math::cofactor_shape(module, self.args[0])
+            || self.op == "complex prod"
+                && matches!(
+                    tensor::complex_axes(module, self.args[0]),
+                    Some([Dim::Static(_)])
+                )
+        {
+            return Ok(());
+        }
+        // The planner has already checked the operand ranks for contractions.
+        if matches!(
+            self.op,
+            "complex adjoint product" | "complex inner product" | "complex matrix product"
+        ) || matches!(self.op, "adjoint" | "transpose")
+            && matches!(tensor::complex_axes(module, self.node), Some([_, _]))
+        {
+            return Ok(());
+        }
         if math::complex_rule_name(self.op) {
             // Undotted array multiplication contracts axes. Only scalar
             // scaling shares the pointwise rule with a dotted product.
@@ -2338,6 +2399,14 @@ impl<'a> Step<'a> {
                 "complex pullbacks require scalar or broadcast arithmetic",
             ));
         }
+        if tensor::complex_axes(module, self.node).is_some_and(tensor::fixed)
+            && matches!(
+                self.op,
+                "vector" | "stack rows" | "stack columns" | "ifelse" | "diag" | "diagmat"
+            )
+        {
+            return Ok(());
+        }
         if matches!(self.op, "sum" | "mean")
             && let [input] = *self.args
             && tensor::complex_axes(module, input).is_some_and(|axes| !axes.is_empty())
@@ -2358,7 +2427,10 @@ impl<'a> Step<'a> {
         } else {
             tensor::numeric_shape
         };
-        let have_shapes = (output_shape(module, self.node).is_some()
+        let complex_get = matches!(self.operator, Some(BuiltinId::Get | BuiltinId::Get0))
+            && tensor::complex_axes(module, self.node).is_some_and(tensor::fixed);
+        let have_shapes = (complex_get
+            || output_shape(module, self.node).is_some()
             || matches!(
                 self.op,
                 "vector" | "cat" | "get" | "get0" | "pack vector cells" | "pack matrix rows"
@@ -2384,6 +2456,9 @@ impl<'a> Step<'a> {
                     }
                 } else {
                     input_shape(module, arg).is_some()
+                        || complex_get
+                            && slot == 0
+                            && tensor::complex_axes(module, arg).is_some_and(tensor::fixed)
                         || matches!(
                             self.op,
                             "rowstack"
@@ -2509,6 +2584,8 @@ struct Emitter {
     integral_log_weights: HashMap<NodeId, (NodeId, NodeId)>,
     vector_scans: HashMap<NodeId, vector_scan::Prepared>,
     vector_scan_bars: HashMap<NodeId, NodeId>,
+    // One reverse recurrence supplies all active arguments of a scan.
+    scan_bars: HashMap<(NodeId, NodeId), NodeId>,
     /// Vectors of all rows (or columns) of a matrix that `tensor::unstack` built, so that
     /// stacking them again gives the matrix back (`tensor::restack`).
     unstacked: HashMap<NodeId, (NodeId, bool)>,
@@ -2538,6 +2615,7 @@ impl Emitter {
             integral_log_weights: HashMap::new(),
             vector_scans: HashMap::new(),
             vector_scan_bars: HashMap::new(),
+            scan_bars: HashMap::new(),
             unstacked: HashMap::new(),
             folded: HashSet::new(),
             bound: None,
@@ -2605,6 +2683,22 @@ impl Emitter {
         };
         self.names.insert(id, reference.name);
         id_ref
+    }
+
+    fn scan_bar(
+        &mut self,
+        step: &Step<'_>,
+        bar: NodeId,
+        build: impl FnOnce(&mut Self) -> Option<NodeId>,
+    ) -> Option<NodeId> {
+        let key = (step.node, bar);
+        if let Some(&scan) = self.scan_bars.get(&key) {
+            return Some(scan);
+        }
+        let scan = build(self)?;
+        let scan = self.name_adjoint("_ad_scan", scan);
+        self.scan_bars.insert(key, scan);
+        Some(scan)
     }
 
     fn named_adjoint(&mut self, name: &str, primal: NodeId, terms: &[NodeId]) -> NodeId {

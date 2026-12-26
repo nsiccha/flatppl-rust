@@ -16,19 +16,25 @@
 //! calls are arrays `[head, …elements]`; atoms are explicit literal wrappers
 //! (`{int}`/`{real}`/`{str}`/`{bool}`/`{const}`/`{hole}`).
 
-use serde_json::{Map, Value, json};
+use serde::{
+    Deserialize,
+    de::{MapAccess, SeqAccess, Visitor},
+};
+use serde_json::{Map, Value, json, value::RawValue};
 
 use crate::error::{Error, Result};
 use crate::reader::classify_number;
 use crate::sexpr::{self, Sexpr, SexprKind};
-use crate::writer::{quote_string, render_real};
+use crate::writer::quote_string;
 use flatppl_core::{Module, Scalar};
 
 // ===========================================================================
 // Encode:  Module -> canonical text -> Sexpr -> JSON
 // ===========================================================================
 
-/// Encode a [`Module`] as FlatPIR JSON.
+/// Encode a [`Module`] as a JSON value. Magnitudes that a [`Value`] cannot
+/// represent exactly use strings inside their numeric wrappers. Use [`write_json`]
+/// for FlatPIR files, which always use unquoted numbers.
 ///
 /// Precondition: the `Module` must be writable as valid FlatPIR (true for any
 /// module produced by [`read`](crate::read)). Symbol/const names containing
@@ -39,7 +45,8 @@ pub fn to_json(module: &Module) -> Value {
         .expect("to_json: module is not writable as valid FlatPIR (see precondition)")
 }
 
-/// Encode a [`Module`] as FlatPIR JSON, returning an error instead of panicking
+/// Fallible [`to_json`] with the same string fallback for exact magnitudes.
+/// Use [`write_json`] for files. Returns an error instead of panicking
 /// if the module is not writable as valid FlatPIR — a symbol or const name
 /// containing whitespace or `()";`, which the canonical text cannot represent,
 /// or annotations that render past a reader resource guard.
@@ -131,8 +138,20 @@ fn enc_atom(a: &str) -> Value {
         "%dynamic" => json!({ "%dynamic": true }),
         _ => match classify_number(a) {
             Some(Scalar::Int(n)) => json!({ "int": n }),
-            Some(Scalar::Real(r)) => json!({ "real": r }),
-            // classify_number only yields Int/Real; a non-number is a bare symbol.
+            Some(Scalar::Real(r)) => {
+                // Shortest decimal renderers may break ties differently.
+                let number = json!(r);
+                if classify_number(&number.to_string()) == Some(Scalar::Real(r)) {
+                    json!({"real":number})
+                } else {
+                    json!({"real":a})
+                }
+            }
+            Some(Scalar::BigInt(text)) => match text.parse::<u64>() {
+                Ok(n) => json!({"int": n}),
+                Err(_) => json!({"int":text}),
+            },
+            Some(Scalar::Decimal(text)) => json!({"real":text}),
             _ => json!({ "const": a }),
         },
     }
@@ -243,7 +262,95 @@ fn enc_reified(head: &str, items: &[Sexpr]) -> Value {
 // Decode:  JSON -> canonical text -> reader::read -> Module
 // ===========================================================================
 
-/// Decode FlatPIR JSON into a [`Module`] (via the canonical-text reader).
+/// Write compact FlatPIR JSON without limiting numeric atoms to binary64 or i64.
+pub fn write_json(module: &Module) -> Result<String> {
+    use serde::ser::{Serialize, SerializeMap, Serializer};
+
+    struct Wire<'a>(&'a Value);
+    impl Serialize for Wire<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+            match self.0 {
+                Value::Object(obj) => {
+                    let mut map = serializer.serialize_map(Some(obj.len()))?;
+                    for (key, value) in obj {
+                        if matches!(key.as_str(), "int" | "real")
+                            && let Value::String(number) = value
+                        {
+                            let raw: &RawValue =
+                                serde_json::from_str(number).map_err(serde::ser::Error::custom)?;
+                            map.serialize_entry(key, raw)?;
+                        } else {
+                            map.serialize_entry(key, &Wire(value))?;
+                        }
+                    }
+                    map.end()
+                }
+                Value::Array(items) => serializer.collect_seq(items.iter().map(Wire)),
+                other => other.serialize(serializer),
+            }
+        }
+    }
+    serde_json::to_string(&Wire(&try_to_json(module)?)).map_err(|e| Error::new(e.to_string()))
+}
+
+// Only the int/real wrappers contain JSON numbers. Read those tokens raw,
+// without changing how serde_json decodes numbers for other workspace users.
+struct Json(Value);
+impl<'de> Deserialize<'de> for Json {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Node;
+        impl<'de> Visitor<'de> for Node {
+            type Value = Json;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a FlatPIR JSON value")
+            }
+            fn visit_bool<E>(self, b: bool) -> std::result::Result<Json, E> {
+                Ok(Json(b.into()))
+            }
+            fn visit_str<E>(self, s: &str) -> std::result::Result<Json, E> {
+                Ok(Json(s.into()))
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Json, E> {
+                Ok(Json(Value::Null))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Json, A::Error> {
+                let mut values = Vec::new();
+                while let Some(Json(value)) = seq.next_element()? {
+                    values.push(value);
+                }
+                Ok(Json(Value::Array(values)))
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Json, A::Error> {
+                let mut fields = Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    let value = if matches!(key.as_str(), "int" | "real") {
+                        let raw = map.next_value::<&RawValue>()?.get();
+                        if !raw.as_bytes()[0].is_ascii_digit() {
+                            return Err(serde::de::Error::custom(format!(
+                                "`{key}` requires an unsigned JSON number"
+                            )));
+                        }
+                        Value::String(raw.into())
+                    } else {
+                        map.next_value::<Json>()?.0
+                    };
+                    fields.insert(key, value);
+                }
+                Ok(Json(Value::Object(fields)))
+            }
+        }
+        d.deserialize_any(Node)
+    }
+}
+
+/// Decode the in-memory representation produced by [`to_json`]. Use [`read_json`]
+/// for files to avoid rounding numbers when constructing a [`Value`].
 pub fn from_json(value: &Value) -> Result<Module> {
     let text = emit_module(value)?;
     crate::read(&text)
@@ -261,7 +368,7 @@ pub fn read_json(text: &str) -> Result<Module> {
     let mut parser = serde_json::Deserializer::from_str(text);
     // The scan above bounds the recursion the parser would otherwise bound.
     parser.disable_recursion_limit();
-    let value = <Value as serde::Deserialize>::deserialize(&mut parser)
+    let Json(value) = Json::deserialize(&mut parser)
         .and_then(|value| parser.end().map(|()| value))
         .map_err(|e| Error::new(format!("invalid `.flatpir.json`: {e}")))?;
     from_json(&value)
@@ -425,17 +532,27 @@ fn emit_obj(o: &Map<String, Value>, depth: usize) -> Result<String> {
             "ambiguous node object: expected exactly one discriminator key",
         ));
     }
-    if let Some(v) = o.get("int") {
-        return Ok(v
-            .as_i64()
-            .ok_or_else(|| Error::new("`int` must be an integer"))?
-            .to_string());
-    }
-    if let Some(v) = o.get("real") {
-        return Ok(render_real(
-            v.as_f64()
-                .ok_or_else(|| Error::new("`real` must be a number"))?,
-        ));
+    for key in ["int", "real"] {
+        if let Some(value) = o.get(key) {
+            let mut text = match value {
+                Value::Number(n) => n.to_string(),
+                Value::String(s)
+                    if s.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                        && serde_json::from_str::<&RawValue>(s).is_ok() =>
+                {
+                    s.clone()
+                }
+                _ => return Err(Error::new(format!("`{key}` must be a number"))),
+            };
+            let decimal = text.contains(['.', 'e', 'E']);
+            if key == "int" && decimal {
+                return Err(Error::new("`int` must be an integer"));
+            }
+            if key == "real" && !decimal {
+                text.push_str(".0");
+            }
+            return Ok(text);
+        }
     }
     if let Some(v) = o.get("bool") {
         return Ok(if v

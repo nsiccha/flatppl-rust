@@ -263,7 +263,7 @@ fn meta_never_nests() {
 /// `%unknown` — not `%deferred`. The kernel itself IS fully typed (not deferred).
 #[test]
 fn unknown_not_deferred_on_callable_valueset() {
-    let src = "f = functionof(Normal(0.0, 1.0))";
+    let src = "m = elementof(reals)\nf = functionof(Normal(m, 1.0))";
     let out = ir(src);
     let d = diags(src);
 

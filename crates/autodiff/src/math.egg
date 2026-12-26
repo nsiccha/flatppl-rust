@@ -28,7 +28,7 @@
   (Binary "divide" (Binary "divide" (Bar) (Binary "sub" (Real 1.0) (Arg 0)))
     (Binary "add" (Real 1.0) (Arg 0))) :ruleset pullbacks)
 (rewrite (Pullback "asinh" 1 0)
-  (Binary "divide" (Bar) (Unary "sqrt" (Binary "add" (Real 1.0) (Binary "mul" (Arg 0) (Arg 0)))))
+  (Binary "divide" (Bar) (Unary "cosh" (Out)))
   :ruleset pullbacks)
 (rewrite (Pullback "log2" 1 0)
   (Binary "mul" (Real 1.4426950408889634) (Binary "divide" (Bar) (Arg 0))) :ruleset pullbacks)
@@ -38,7 +38,7 @@
 ; Use the exponential tail so a rounded tanh output does not erase its derivative.
 (constructor TanhTail () Expr :unextractable)
 (rewrite (TanhTail)
-  (Unary "exp" (Binary "mul" (Real -2.0) (Unary "abs" (Arg 0)))) :ruleset pullbacks)
+  (Unary "exp" (Binary "mul" (Real -2.0) (Magnitude (Arg 0)))) :ruleset pullbacks)
 (constructor TanhRatio () Expr :unextractable)
 (rewrite (TanhRatio)
   (Binary "divide" (TanhTail) (Binary "add" (Real 1.0) (TanhTail))) :ruleset pullbacks)
@@ -51,6 +51,15 @@
 (rewrite (Pullback "inner product" 2 1) (Binary "mul" (Bar) (Arg 0)) :ruleset pullbacks)
 (rewrite (Pushforward "inner product" 2 0) (MathDot (Bar) (Arg 1)) :ruleset pullbacks)
 (rewrite (Pushforward "inner product" 2 1) (MathDot (Bar) (Arg 0)) :ruleset pullbacks)
+
+; The columns of u * transpose(v) need not have the same size as v.
+(rewrite (Pullback "outer product" 2 0) (Binary "mul" (Bar) (Arg 1)) :ruleset pullbacks)
+(rewrite (Pullback "outer product" 2 1)
+  (Binary "mul" (Unary "transpose" (Bar)) (Arg 0)) :ruleset pullbacks)
+(rewrite (Pushforward "outer product" 2 0)
+  (Binary "mul" (Bar) (Unary "transpose" (Arg 1))) :ruleset pullbacks)
+(rewrite (Pushforward "outer product" 2 1)
+  (Binary "mul" (Arg 0) (Unary "transpose" (Bar))) :ruleset pullbacks)
 
 ; Euclidean norm. The zero vector has a chosen zero subgradient.
 (constructor L2Direction () Expr :unextractable)
@@ -189,7 +198,7 @@
 ; in reverse time.
 (constructor AffineAdjoints () Expr :unextractable)
 (rewrite (AffineAdjoints)
-  (Unary "reverse" (AffineScan (Real 0.0) (Unary "reverse" (Bar)) (Arg 2)))
+  (SharedScan (Unary "reverse" (AffineScan (Real 0.0) (Unary "reverse" (Bar)) (Arg 2))))
   :ruleset pullbacks)
 (constructor AffineFirst () Expr :unextractable)
 (rewrite (AffineFirst) (Pick (AffineAdjoints) 1) :ruleset pullbacks)

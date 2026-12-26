@@ -298,7 +298,7 @@ pub struct Emitter<'m> {
     /// Proven output demand for top-level scans in this query.
     scan_demand: Option<OnceLock<flatppl_optimise::ScanOutputDemand>>,
     /// Terminal values are not interchangeable with full scan histories.
-    scan_terminals: HashMap<NodeId, Value>,
+    scan_terminals: HashMap<NodeId, sequences::Components>,
     /// The scalar item and its inclusive bounds during a scan callback.
     scan_index: Option<(String, i64, i64)>,
     /// The fan-out batch shape, set by [`crate::registry::lower_sample`] around
@@ -415,8 +415,7 @@ impl<'m> Emitter<'m> {
         rules: &crate::RulePolicy,
     ) -> Self {
         let mut emitter = Self::with_options_and_rules(m, opts, rules);
-        emitter.scan_demand = (opts.target.serial_scans() && rules.enables_ruleset("scan-demand"))
-            .then(OnceLock::new);
+        emitter.scan_demand = rules.enables_ruleset("scan-demand").then(OnceLock::new);
         emitter
     }
 
@@ -2584,6 +2583,7 @@ impl<'m> Emitter<'m> {
             ty: a.ty.clone(),
             elem: a.elem,
         };
+        self.copy_range(a, &out);
         // Reverse has no view recipe, so remember its fixed values here.
         if let Some(values) = self.fixed_reversed(a, dims) {
             self.remember_constant(&out.ssa, values);
@@ -2781,10 +2781,60 @@ impl<'m> Emitter<'m> {
         self.reduce_axis("stablehlo.add", "0.000000e+00", a, rank - 1)
     }
 
+    pub(crate) fn scatter_zero(&mut self, elem: ElemKind) -> Value {
+        match elem {
+            ElemKind::Int => self.int_value_const(0),
+            ElemKind::Real => self.scalar(0.0),
+            ElemKind::Complex => {
+                let zero = self.scalar(0.0);
+                self.convert(&zero, elem)
+            }
+            ElemKind::Bool => unreachable!("scatter requires numeric updates"),
+        }
+    }
+
     /// Accumulate native integer counts at already-validated zero-based bins.
     pub(crate) fn scatter_counts(&mut self, bins: u64, indices: &Value, updates: &Value) -> Value {
         debug_assert_eq!(updates.elem, ElemKind::Int);
         self.scatter_add_rows(bins, indices, updates)
+    }
+
+    // Invert a fixed, injective scatter. Missing cells gather the padded zero.
+    // A gather can fuse with adjacent CPU arithmetic. A scatter cannot.
+    fn inverse_scatter(&mut self, rows: u64, indices: &Value, updates: &Value) -> Option<Value> {
+        if self.target != crate::Target::Cpu
+            || rows > constants::MAX_FOLDED_ELEMENTS as u64
+            || updates.ty != indices.ty
+            || self.batch_rank(updates) != 0
+        {
+            return None;
+        }
+        let [Some(count)] = *shape(&indices.ty) else {
+            return None;
+        };
+        if count == 0 || count > rows {
+            return None;
+        }
+        let mut inverse = vec![Scalar::Int(count as i64); rows as usize];
+        for (i, dst) in self
+            .constant_integer_vector(indices)?
+            .into_iter()
+            .enumerate()
+        {
+            let slot = inverse.get_mut(usize::try_from(dst).ok()?)?;
+            if !matches!(slot, Scalar::Int(n) if *n == count as i64) {
+                return None;
+            }
+            *slot = Scalar::Int(i as i64);
+        }
+        let ids =
+            self.folded_constant(inverse, MlirTy::Ranked(vec![Some(rows)]), Axes::default())?;
+        let data = if count < rows {
+            self.pad_zeros(updates, &[0], &[1])
+        } else {
+            updates.clone()
+        };
+        Some(self.gather(&data, &ids, 0))
     }
 
     /// Add each update row at its zero-based index. Trailing dimensions form
@@ -2796,11 +2846,15 @@ impl<'m> Emitter<'m> {
         updates: &Value,
     ) -> Value {
         debug_assert_eq!(indices.elem, ElemKind::Int);
-        let zero = match updates.elem {
-            ElemKind::Int => self.int_value_const(0),
-            ElemKind::Real => self.scalar(0.0),
-            _ => unreachable!("scatter-add updates must be real or integer"),
-        };
+        if let Some(result) = self.inverse_scatter(rows, indices, updates) {
+            return result;
+        }
+        if let Some(parts) =
+            self.map_complex_shape(updates, |e, part| e.scatter_add_rows(rows, indices, part))
+        {
+            return parts;
+        }
+        let zero = self.scatter_zero(updates.elem);
         let mut output_shape = shape(&updates.ty).to_vec();
         output_shape[0] = Some(rows);
         let update_window_dims = if output_shape.len() > 1 {
@@ -2844,11 +2898,36 @@ impl<'m> Emitter<'m> {
         window: &[usize],
         updates: &Value,
     ) -> Value {
-        let zero = match updates.elem {
-            ElemKind::Int => self.int_value_const(0),
-            ElemKind::Real => self.scalar(0.0),
-            _ => unreachable!("scatter-add updates must be real or integer"),
-        };
+        // The transpose of a fixed contiguous slice is zero padding.
+        if self.batch_rank(updates) == 0
+            && let ([axis], [column]) = (selected, columns)
+            && let [Some(count)] = *shape(&column.ty)
+            && count > 0
+            && let Some(ids) = self.constant_integer_vector(column)
+            && let Some(&first) = ids.first()
+            && let Ok(first) = u64::try_from(first)
+            && first
+                .checked_add(count)
+                .is_some_and(|end| end <= dims[*axis])
+            && ids
+                .iter()
+                .copied()
+                .eq((first..first + count).map(|i| i as i64))
+            && shape(&updates.ty).len() == dims.len()
+            && !window.contains(axis)
+        {
+            let mut low = vec![0; dims.len()];
+            let mut high = low.clone();
+            low[*axis] = first;
+            high[*axis] = dims[*axis] - first - count;
+            return self.pad_zeros(updates, &low, &high);
+        }
+        if let Some(parts) = self.map_complex_shape(updates, |e, part| {
+            e.scatter_add_selected(dims, selected, columns, window, part)
+        }) {
+            return parts;
+        }
+        let zero = self.scatter_zero(updates.elem);
         let ty = MlirTy::Ranked(dims.iter().map(|&d| Some(d)).collect());
         let initial = self.broadcast_in_dim(&zero, &[], ty.clone());
         let mut point: Vec<_> = shape(&updates.ty)
@@ -3545,6 +3624,26 @@ impl<'m> Emitter<'m> {
                 "matmat: lhs trailing dim {:?} does not match rhs leading dim {:?}",
                 a_dims[1], b_dims[0]
             );
+        }
+        // CPU backends can spend more time dispatching a narrow product
+        // than executing an elementwise reduction fused with its consumers.
+        if self.target == crate::Target::Cpu
+            && self.source_derivative
+            && a.elem == ElemKind::Real
+            && b.elem == ElemKind::Real
+            && self.batch_rank(a) == 0
+            && self.batch_rank(b) == 0
+            && let [Some(m), Some(k)] = a_dims[..]
+            && let Some(n) = b_dims[1]
+            && m.min(n).min(k) <= 4
+            && m.max(n).max(k) >= 16
+            && m.saturating_mul(k).saturating_mul(n) <= 4096
+        {
+            let dims = MlirTy::Ranked(vec![Some(m), Some(k), Some(n)]);
+            let left = self.broadcast_in_dim(a, &[0, 1], dims.clone());
+            let right = self.broadcast_in_dim(b, &[1, 2], dims);
+            let terms = self.mul(&left, &right);
+            return self.reduce_axis("stablehlo.add", "0.000000e+00", &terms, 1);
         }
         self.dot_contract(a, b, 1, 0, MlirTy::Ranked(vec![a_dims[0], b_dims[1]]))
     }
@@ -4346,9 +4445,32 @@ impl<'m> Emitter<'m> {
         matches!(self.dtype, Dtype::F64) || i32::try_from(i).is_ok()
     }
 
-    /// The integer a literal `neg(Lit(Int(p)))` spells, when `p` alone does not
-    /// fit the width. The parser writes `-2147483648` this way, and only the
-    /// negated value has to fit.
+    /// Convert a long decimal literal to the target integer directly. A
+    /// floating intermediate would lose low bits above 2^53 or reject i64::MAX.
+    pub(crate) fn decimal_integer(&self, id: NodeId) -> Result<Option<i64>, EmitError> {
+        let Some((Scalar::Decimal(text), negative)) = self.m.written_literal(id) else {
+            return Ok(None);
+        };
+        let (digits, point) = flatppl_core::decimal::parts(text);
+        if let Some(size) = point
+            && (digits.len() as i64..=19).contains(&size)
+            && let Ok(n) = digits.parse::<i128>()
+        {
+            let magnitude = n * 10_i128.pow((size as usize - digits.len()) as u32);
+            if let Ok(value) = i64::try_from(if negative { -magnitude } else { magnitude })
+                && self.int_fits(value)
+            {
+                return Ok(Some(value));
+            }
+        }
+        Err(EmitError::at(
+            id,
+            "`integer(x)` requires an integral value within the emitted integer width",
+        ))
+    }
+
+    /// The magnitude of the minimum signed integer exceeds the positive
+    /// range. Only the negated value has to fit.
     fn negated_wide_literal(&self, id: NodeId) -> Option<i64> {
         let Node::Call(call) = self.m.node(id) else {
             return None;
@@ -4364,6 +4486,7 @@ impl<'m> Emitter<'m> {
         }
         match self.m.node(arg) {
             Node::Lit(Scalar::Int(p)) if !self.int_fits(*p) => p.checked_neg(),
+            Node::Lit(Scalar::BigInt(p)) => p.parse::<i128>().ok()?.checked_neg()?.try_into().ok(),
             _ => None,
         }
     }
@@ -5554,6 +5677,12 @@ impl<'m> Emitter<'m> {
         id: NodeId,
         args: &[NodeId],
     ) -> Result<Value, EmitError> {
+        // A vector of consecutive rows has the same physical layout as the matrix.
+        if args.len() == 3
+            && let Some(matrix) = crate::aggregate::full_rows_matrix(self, id)
+        {
+            return self.lower_node(matrix);
+        }
         if let Some(value) = self.selected_reads(id, args)? {
             return Ok(value);
         }
@@ -5918,6 +6047,8 @@ impl<'m> Emitter<'m> {
     /// A scalar literal; `id` is blamed for one without a tensor form.
     pub(crate) fn lower_literal(&mut self, id: NodeId, value: &Scalar) -> Result<Value, EmitError> {
         match value {
+            Scalar::BigInt(i) => Err(EmitError::at(id, format!("integer {i} exceeds i64"))),
+            Scalar::Decimal(_) => Err(EmitError::at(id, "real literal overflows f64")),
             Scalar::Int(i) if !self.int_fits(*i) => Err(wide_integer(id, *i)),
             Scalar::Int(i) => Ok(self.int_value_const(*i)),
             Scalar::Real(x) => Ok(self.constant(*x, MlirTy::Scalar)),
@@ -6014,7 +6145,7 @@ impl<'m> Emitter<'m> {
                         crate::ops::lower_bare_arith(self, id, &name, &call.args)
                     } else if matches!(name.as_str(), "get0" | "get") {
                         if let Some(value) = self.lower_scan_terminal(id, &call.args) {
-                            return value;
+                            return value.and_then(|parts| parts.tensor(id));
                         }
                         // `get0(builtin_sample(...), k)` / `get((%ref self
                         // <shared-latent>), k)`: a projection of a sampled

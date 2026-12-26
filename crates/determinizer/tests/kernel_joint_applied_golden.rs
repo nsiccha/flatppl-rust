@@ -119,13 +119,13 @@ lp = logdensityof(KJ(z = 0.0), record(p = 1.0, q = -1.0))",
 }
 
 #[test]
-fn a_nullary_kernel_remains_a_measure_in_an_applied_fan_out() {
+fn a_measure_stays_fixed_in_an_applied_fan_out() {
     assert_density(
         "\
 z = elementof(reals)
 x ~ Normal(z, 1.0)
 K = kernelof(x, z = z)
-C = functionof(Normal(2.0, 1.0))
+C = Normal(2.0, 1.0)
 KJ = joint(a = K, b = C)
 lp = logdensityof(KJ(z = 0.0), record(a = 0.3, b = -0.4))",
         "lp = logdensityof(Normal(0.0, 1.0), 0.3) + \

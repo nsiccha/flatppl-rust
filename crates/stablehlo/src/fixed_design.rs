@@ -1,4 +1,4 @@
-//! Count labelled Bernoulli outcomes whose emitted logits agree for every scoring input.
+//! Count Bernoulli and Binomial outcomes whose emitted logits agree for every scoring input.
 
 use super::constants::{MAX_FOLDED_ELEMENTS, element_count};
 use super::*;
@@ -33,7 +33,7 @@ impl Design {
 
     /// A scalar broadcast shares all of its live inputs. For a pointwise
     /// operation, equal input rows imply equal results, whatever the operation.
-    /// Keep the actual arithmetic in the emitted program and gather its result.
+    /// Row projection must keep this arithmetic in its original order.
     fn visit(&mut self, e: &Emitter, value: &Value, rows: usize) -> Option<()> {
         let elements = element_count(&value.ty)?;
         if elements == 1 || !self.visited.insert(value.ssa.clone()) {
@@ -83,14 +83,15 @@ impl Design {
 }
 
 impl Emitter<'_> {
-    /// A Bernoulli law on a fixed design and response. `parameter` is the
+    /// A binary law on a fixed design and response. `parameter` is the
     /// linear predictor of a link density (`logit`), or a probability whose
     /// logit the emitter recovers.
-    pub(super) fn reduce_bernoulli_design(
+    pub(super) fn reduce_binary_design(
         &mut self,
         parameter: NodeId,
         observed: NodeId,
         logit: bool,
+        trials: Option<NodeId>,
     ) -> Option<Value> {
         if self.target != crate::Target::Cpu
             || self.fold_design_scans
@@ -118,6 +119,17 @@ impl Emitter<'_> {
         if y.ty != ty || trial.batch_rank(&y) != 0 || trial.fixed_scalar_at(&y, 0).is_none() {
             return None;
         }
+        let trials = match trials {
+            Some(id) => {
+                let t = trial.lower_node(id).ok()?;
+                if t.ty != ty || trial.batch_rank(&t) != 0 || trial.fixed_scalar_at(&t, 0).is_none()
+                {
+                    return None;
+                }
+                Some(t)
+            }
+            None => None,
+        };
         trial.fold_design_scans = true;
         let p = trial.lower_node(parameter).ok()?;
         trial.fold_design_scans = false;
@@ -129,7 +141,7 @@ impl Emitter<'_> {
         } else {
             trial.invlogit_operand(&p)?
         };
-        let result = trial.count_bernoulli_rows(&z, &y)?;
+        let result = trial.count_binary_rows(&z, &y, trials.as_ref())?;
         *self = trial;
         Some(result)
     }
@@ -156,60 +168,125 @@ impl Emitter<'_> {
         let (rows, width) = (usize::try_from(*rows).ok()?, *width);
         let mut design = Design::default();
         design.fixed_rows(self, x, rows, usize::try_from(width).ok()?)?;
-        let (indices, hits, misses) = self.bernoulli_partition(&design, y, rows)?;
+        let (indices, hits, misses, _) = self.binary_partition(&design, y, rows, None)?;
         let ty = MlirTy::Ranked(vec![shape(&indices.ty)[0], Some(width)]);
         let representatives = self.fold_gather_cells(x, &indices, ty, self.axes_of(x))?;
         Some((representatives, hits, misses))
     }
 
-    fn count_bernoulli_rows(&mut self, z: &Value, y: &Value) -> Option<Value> {
+    fn count_binary_rows(&mut self, z: &Value, y: &Value, trials: Option<&Value>) -> Option<Value> {
         let rows = element_count(&y.ty)?;
         let mut design = Design::default();
         design.visit(self, z, rows)?;
-        let (indices, hits, misses) = self.bernoulli_partition(&design, y, rows)?;
-        let flat = self.reshape_axes(
-            z,
-            MlirTy::Ranked(vec![Some(rows as u64)]),
-            self.axes_of(&indices),
-        );
-        let reps = self.gather(&flat, &indices, 0);
+        let (indices, hits, misses, constant) = self.binary_partition(&design, y, rows, trials)?;
+        let reps = self
+            .design_rows(z, &indices, &mut HashMap::new())
+            .unwrap_or_else(|| {
+                let flat = self.reshape_axes(
+                    z,
+                    MlirTy::Ranked(vec![Some(rows as u64)]),
+                    self.axes_of(&indices),
+                );
+                self.gather(&flat, &indices, 0)
+            });
         let scores = crate::registry::binomial_logit_score(self, &reps, &hits, &misses);
-        Some(self.reduce_sum(&scores))
+        let total = self.reduce_sum(&scores);
+        if constant == 0.0 {
+            return Some(total);
+        }
+        let coefficient = self.scalar(constant);
+        Some(self.add(&total, &coefficient))
     }
 
-    fn bernoulli_partition(
+    // Select fixed cells before the live arithmetic. Gathering the finished
+    // logits would require the reverse pass to scatter back to every row.
+    fn design_rows(
+        &mut self,
+        value: &Value,
+        indices: &Value,
+        cache: &mut HashMap<String, Value>,
+    ) -> Option<Value> {
+        if let Some(hit) = cache.get(&value.ssa) {
+            return Some(hit.clone());
+        }
+        if shape(&value.ty).len() != 1 || self.batch_rank(value) != 0 {
+            return None;
+        }
+        let ty = indices.ty.clone();
+        let axes = self.axes_of(indices);
+        let reduced = if self.constants.contains_key(&value.ssa) {
+            self.fold_gather_cells(value, indices, ty, axes)?
+        } else {
+            match self.pointwise.get(&value.ssa)?.op.clone() {
+                Pointwise::Broadcast(a, dims) if a.ty == MlirTy::Scalar => {
+                    self.expand_axes(&a, &dims, ty, axes)
+                }
+                Pointwise::Binary(op, a, b) => {
+                    let a = self.design_rows(&a, indices, cache)?;
+                    let b = self.design_rows(&b, indices, cache)?;
+                    self.emit_binary(&op, &a, &b)
+                }
+                _ => return None,
+            }
+        };
+        cache.insert(value.ssa.clone(), reduced.clone());
+        Some(reduced)
+    }
+
+    fn binary_partition(
         &mut self,
         design: &Design,
         y: &Value,
         rows: usize,
-    ) -> Option<(Value, Value, Value)> {
+        trials: Option<&Value>,
+    ) -> Option<(Value, Value, Value, f64)> {
         if design.columns.is_empty() {
             return None;
         }
         let mut groups = HashMap::new();
         let mut indices = Vec::new();
-        // At most MAX_FOLDED_ELEMENTS observations contribute to any count;
-        // hits, misses and their sum are exact even at f32 precision.
         let mut counts: Vec<[u32; 2]> = Vec::new();
+        let mut key = Vec::with_capacity(design.columns.len());
+        let mut constant = 0.;
         for i in 0..rows {
-            let success = match self.fixed_scalar_at(y, i)? {
-                Scalar::Int(0) | Scalar::Real(0.0) | Scalar::Bool(false) => 0,
-                Scalar::Int(1) | Scalar::Real(1.0) | Scalar::Bool(true) => 1,
-                _ => return None,
+            let y = self.fixed_scalar_at(y, i)?;
+            let (n, k) = if let Some(trials) = trials {
+                // A product of Binomial laws keeps the original coefficients.
+                // With at most 4096 rows these totals are exact even in f32.
+                let (Scalar::Int(n), Scalar::Int(k)) = (self.fixed_scalar_at(trials, i)?, y) else {
+                    return None;
+                };
+                if !(1..=4096).contains(&n) || !(0..=n).contains(&k) {
+                    return None;
+                }
+                constant += constants::log_choose(n, k);
+                (n as u32, k as u32)
+            } else {
+                let hit = match y {
+                    Scalar::Int(0) | Scalar::Real(0.0) | Scalar::Bool(false) => 0,
+                    Scalar::Int(1) | Scalar::Real(1.0) | Scalar::Bool(true) => 1,
+                    _ => return None,
+                };
+                (1, hit)
             };
-            let key = design.columns.iter().map(|c| c[i]).collect::<Vec<_>>();
-            let group = *groups.entry(key).or_insert_with(|| {
+            key.clear();
+            key.extend(design.columns.iter().map(|c| c[i]));
+            let group = if let Some(&group) = groups.get(&key) {
+                group
+            } else {
                 let group = indices.len();
+                groups.insert(key.clone(), group);
                 indices.push(Scalar::Int(i as i64));
                 counts.push([0; 2]);
                 group
-            });
+            };
             // A gather and its reverse scatter have a cost. Require at least
             // two observations per representative on average.
             if indices.len() > rows / 2 {
                 return None;
             }
-            counts[group][success] += 1;
+            counts[group][0] += n - k;
+            counts[group][1] += k;
         }
         let ty = MlirTy::Ranked(vec![Some(indices.len() as u64)]);
         let axes = Axes {
@@ -227,6 +304,6 @@ impl Emitter<'_> {
         let hits = self.folded_constant(hits, ty.clone(), axes.clone())?;
         let misses = self.folded_constant(misses, ty.clone(), axes.clone())?;
         let indices = self.folded_constant(indices, ty, axes)?;
-        Some((indices, hits, misses))
+        Some((indices, hits, misses, constant))
     }
 }

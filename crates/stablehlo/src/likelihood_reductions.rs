@@ -291,13 +291,13 @@ impl Emitter<'_> {
             && let [(name, probability)] = fields.as_slice()
             && name == "p"
         {
-            return Ok(self.reduce_bernoulli_design(*probability, observed, false));
+            return Ok(self.reduce_binary_design(*probability, observed, false, None));
         }
         if ctor == flatppl_core::LinkDensity::BernoulliLogit.tag()
             && let [(name, eta)] = fields.as_slice()
             && name == "eta"
         {
-            return Ok(self.reduce_bernoulli_design(*eta, observed, true));
+            return Ok(self.reduce_binary_design(*eta, observed, true, None));
         }
         // A link density reduces as the law it scores.
         let base = flatppl_core::LinkDensity::from_tag(&ctor)
@@ -325,6 +325,14 @@ impl Emitter<'_> {
         else {
             return Ok(None);
         };
+        if base == "Binomial"
+            && let [n, parameter] = fields[..]
+            && let Some(score) =
+                self.reduce_binary_design(parameter, observed, ctor != base, Some(n))
+        {
+            self.check_summary_parameters(&base, &ctor, names, &fields)?;
+            return Ok(Some(score));
+        }
         let observations = self.lower_node(observed)?;
         // Continuous primitives can subtract/multiply integer operands before
         // widening them. Floating summaries would change that rounding order.
@@ -579,17 +587,27 @@ impl Emitter<'_> {
             }
             _ => unreachable!(),
         };
-        let sets = flatppl_infer::distribution_param_sets(&base).unwrap_or_default();
-        let declared = flatppl_infer::distribution_param_names(&base).unwrap_or_default();
+        self.check_summary_parameters(&base, &ctor, names, &fields)?;
+        Ok(Some(result))
+    }
+
+    fn check_summary_parameters(
+        &mut self,
+        base: &str,
+        ctor: &str,
+        names: &[&str],
+        fields: &[NodeId],
+    ) -> Result<(), EmitError> {
+        let sets = flatppl_infer::distribution_param_sets(base).unwrap_or_default();
+        let declared = flatppl_infer::distribution_param_names(base).unwrap_or_default();
         let checks = names
             .iter()
-            .zip(&fields)
+            .zip(fields)
             .filter_map(|(name, field)| {
                 let at = declared.iter().position(|d| d == name)?;
                 Some((*name, *field, *sets.get(at)?))
             })
             .collect::<Vec<_>>();
-        self.check_parameter_domains(&ctor, &checks)?;
-        Ok(Some(result))
+        self.check_parameter_domains(ctor, &checks)
     }
 }

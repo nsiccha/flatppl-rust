@@ -35,17 +35,82 @@ fn data_shape(ty: &Type) -> Option<Vec<usize>> {
         .collect()
 }
 
-struct Term {
-    column: NodeId,
-    coefficient: Expr,
-}
-
 #[derive(Default)]
 struct Design {
-    terms: Vec<Term>,
+    columns: Vec<NodeId>,
+    // Keep each coefficient vector intact, including in the reverse pass.
+    coefficients: Vec<Expr>,
     offsets: Vec<(NodeId, f64)>,
     checks: Vec<Expr>,
     zero_terms: Vec<Expr>,
+}
+
+/// Bound an indexed design expression without evaluating the aggregate or
+/// changing its reduction order. A bound on the absolute sum covers every
+/// partial sum, including those used to compute a mean.
+pub(super) fn finite_aggregate(m: &Module, id: NodeId, r: &Reducer) -> Option<f64> {
+    let c = call(m, resolve(m, id, &r.boundary), "aggregate")?;
+    let [reduction, axes, expr] = *c.args else {
+        return None;
+    };
+    let Node::Const(reduction) = m.node(reduction) else {
+        return None;
+    };
+    let keep = call(m, axes, "vector")?;
+    let mut extents = std::collections::HashMap::new();
+    fn bound(
+        m: &Module,
+        id: NodeId,
+        r: &Reducer,
+        extents: &mut std::collections::HashMap<Symbol, usize>,
+    ) -> Option<f64> {
+        let (op, args) = operation(m, id)?;
+        let value = match (op, args) {
+            ("get", [array, indices @ ..]) => {
+                let shape = data_shape(m.type_of(*array)?)?;
+                if shape.len() != indices.len() {
+                    return None;
+                }
+                for (&idx, n) in indices.iter().zip(shape) {
+                    let Node::Axis(a) = m.node(idx) else {
+                        return None;
+                    };
+                    if extents.insert(a.name, n).is_some_and(|old| old != n) {
+                        return None;
+                    }
+                }
+                finite_aggregate(m, *array, r).or_else(|| magnitude(m, *array, r))?
+            }
+            ("add" | "sub", [x, y]) => bound(m, *x, r, extents)? + bound(m, *y, r, extents)?,
+            _ => return None,
+        };
+        (value <= f64::from(f32::MAX) / 2.0).then_some(value)
+    }
+    let bound = bound(m, expr, r, &mut extents)?;
+    for &axis in &keep.args {
+        let Node::Axis(a) = m.node(axis) else {
+            return None;
+        };
+        extents.remove(&a.name)?;
+    }
+    let terms = extents.values().map(|&n| n as f64).product::<f64>();
+    let total = bound * terms;
+    if total > f64::from(f32::MAX) / 2.0 {
+        return None;
+    }
+    match m.resolve(*reduction) {
+        "sum" => Some(total),
+        "mean" => Some(bound),
+        _ => None,
+    }
+}
+
+fn coefficients(mut parts: Vec<Expr>) -> Expr {
+    if parts.len() == 1 {
+        parts.pop().unwrap()
+    } else {
+        op("cat", parts)
+    }
 }
 
 fn scalar(m: &Module, id: NodeId) -> bool {
@@ -210,10 +275,10 @@ fn collect(
     }
     if scalar(m, id) {
         let ones = materialize(m, op("fill", [num(1.0), Expr::Integer(count as i64)]));
-        design.terms.push(Term {
-            column: ones,
-            coefficient: op("mul", [num(sign), Expr::Node(id)]),
-        });
+        design.columns.push(ones);
+        design
+            .coefficients
+            .push(vector([op("mul", [num(sign), Expr::Node(id)])]));
         return Some(());
     }
     // Integer array arithmetic can wrap before later real promotion.
@@ -262,10 +327,10 @@ fn collect(
             {
                 return None;
             }
-            design.terms.push(Term {
-                column,
-                coefficient: op("mul", [num(sign), Expr::Node(coefficient)]),
-            });
+            design.columns.push(column);
+            design
+                .coefficients
+                .push(vector([op("mul", [num(sign), Expr::Node(coefficient)])]));
             Some(())
         }
         _ => None,
@@ -306,11 +371,13 @@ fn design_columns(
                 ],
             ),
         );
-        design.terms.push(Term {
-            column,
-            coefficient: op("mul", [num(sign), get(Expr::Node(beta), j)]),
-        });
+        design.columns.push(column);
     }
+    design.coefficients.push(if sign == 1.0 {
+        Expr::Node(beta)
+    } else {
+        op("neg", [Expr::Node(beta)])
+    });
     Some(())
 }
 
@@ -328,6 +395,7 @@ fn is_zero(m: &Module, id: NodeId, reducer: &Reducer) -> bool {
 enum Mean {
     Written(NodeId),
     Design {
+        kernel: NodeId,
         x: NodeId,
         alpha: NodeId,
         beta: NodeId,
@@ -387,6 +455,7 @@ fn regression_factor(m: &Module, id: NodeId, reducer: &Reducer) -> Option<Regres
         observed,
         sigma: field("sigma")?,
         mean: Mean::Design {
+            kernel,
             x: field("x")?,
             alpha: field("alpha")?,
             beta: field("beta")?,
@@ -575,7 +644,7 @@ fn candidate(reducer: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Expr> 
             }
             collect(reducer, m, mu, count, 1.0, &mut design)?;
         }
-        Mean::Design { x, alpha, beta } => {
+        Mean::Design { x, alpha, beta, .. } => {
             // The intercept comes first, as in `alpha .+ x * beta`.
             if !is_zero(m, alpha, reducer) {
                 collect(reducer, m, alpha, count, 1.0, &mut design)?;
@@ -583,7 +652,7 @@ fn candidate(reducer: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Expr> 
             design_columns(reducer, m, x, beta, count, 1.0, &mut design)?;
         }
     }
-    if design.terms.is_empty() {
+    if design.columns.is_empty() {
         return None;
     }
     if reducer.browser() {
@@ -592,9 +661,9 @@ fn candidate(reducer: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Expr> 
             .then(|| browser::score(reducer, m, design, f, sigma, count))
             .flatten();
     }
-    let p = design.terms.len();
+    let p = design.columns.len();
     let mut key = vec![f.observed];
-    key.extend(design.terms.iter().map(|t| t.column));
+    key.extend_from_slice(&design.columns);
     key.extend(design.offsets.iter().map(|(id, _)| *id));
     if let Some(scales) = row_scales {
         reducer.fallback =
@@ -605,8 +674,8 @@ fn candidate(reducer: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Expr> 
             .try_fold(magnitude(m, f.observed, reducer)?, |bound, (offset, _)| {
                 Some(bound + magnitude(m, *offset, reducer)?)
             })?;
-        let largest = design.terms.iter().try_fold(response, |bound, term| {
-            Some(bound.max(magnitude(m, term.column, reducer)?))
+        let largest = design.columns.iter().try_fold(response, |bound, &column| {
+            Some(bound.max(magnitude(m, column, reducer)?))
         })?;
         if !(2.0 * (largest as f32) / scales.minimum_relative as f32).is_finite() {
             return None;
@@ -650,9 +719,9 @@ fn candidate(reducer: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Expr> 
     };
     let response = setup(m, response);
     let columns = design
-        .terms
+        .columns
         .iter()
-        .map(|t| map("real", [Expr::Node(t.column)]))
+        .map(|&column| map("real", [Expr::Node(column)]))
         .collect::<Vec<_>>();
     let matrix = setup(m, op("colstack", [vector(columns.clone())]));
     let reference = if count <= p + 1 {
@@ -814,14 +883,8 @@ fn candidate(reducer: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Expr> 
         r
     };
     let r = reducer.summary_for(m, &key, kind, r);
-    let coefficients = vector(
-        design
-            .terms
-            .into_iter()
-            .enumerate()
-            .map(|(j, term)| op("sub", [term.coefficient, get(reference.clone(), j)]))
-            .chain([num(-1.0)]),
-    );
+    let delta = op("sub", [coefficients(design.coefficients), reference]);
+    let coefficients = op("cat", [delta, vector([num(-1.0)])]);
     let residual = op("mul", [r, map("mul", [scales, coefficients])]);
     let standardized = if let Some(inverse) = inverse_center {
         // A prepared reciprocal avoids reverse-mode division by a tiny data
@@ -835,8 +898,39 @@ fn candidate(reducer: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Expr> 
     } else {
         map("divide", [residual, Expr::Node(sigma)])
     };
+    let standardized = super::multivariate::shared(m, standardized);
     let quadratic = op("sum", [map("mul", [standardized.clone(), standardized])]);
-    let normalizer = normal_at_zero(m, sigma, f.written);
+    // A one-row GLM at its mean retains the original finite-parameter
+    // checks. A scalar Normal alone would allow infinite coefficients.
+    let normalizer = if let Mean::Design {
+        kernel,
+        alpha,
+        beta,
+        ..
+    } = f.mean
+    {
+        let width = real_shape(m.type_of(beta)?)?[0];
+        let shape = vector([Expr::Integer(1), Expr::Integer(width as i64)]);
+        let zeros = materialize(m, op("zeros", [shape]));
+        let fields = [
+            ("x", zeros),
+            ("alpha", alpha),
+            ("beta", beta),
+            ("sigma", sigma),
+        ]
+        .map(|(name, value)| (m.intern(name), value));
+        let params = flatppl_core::graph::build_record(m, &fields);
+        op(
+            "builtin_logdensityof",
+            [
+                Expr::Node(kernel),
+                Expr::Node(params),
+                vector([Expr::Node(alpha)]),
+            ],
+        )
+    } else {
+        normal_at_zero(m, sigma, f.written)
+    };
     let score = op(
         "mul",
         [

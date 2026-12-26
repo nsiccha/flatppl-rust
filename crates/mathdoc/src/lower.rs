@@ -1113,13 +1113,17 @@ impl<'m> Lowerer<'m> {
     // ── expressions ────────────────────────────────────────────────────────
 
     pub fn expr(&mut self, id: NodeId) -> Math {
-        match self.m.node(id) {
-            Node::Lit(s) => match s {
+        fn literal(s: &Scalar) -> Math {
+            match s {
+                Scalar::BigInt(text) | Scalar::Decimal(text) => Math::Num(text.to_string()),
                 Scalar::Int(i) => Math::int(*i),
                 Scalar::Real(r) => Math::real(*r),
                 Scalar::Bool(b) => Math::text(if *b { "true" } else { "false" }),
                 Scalar::Str(s) => Math::Str(s.to_string()),
-            },
+            }
+        }
+        match self.m.authored_node(id) {
+            Node::Lit(s) => literal(s),
             Node::Const(sym) => {
                 let name = self.m.resolve(*sym);
                 self.constant(name)
@@ -1133,16 +1137,7 @@ impl<'m> Lowerer<'m> {
             Node::Axis(axis) => Math::ident(self.m.resolve(axis.name), None),
             Node::Call(call) => self.call(id, call),
             // As its `vector` call of literals.
-            Node::Packed(p) => Math::paren(
-                p.iter()
-                    .map(|s| match s {
-                        Scalar::Int(i) => Math::int(i),
-                        Scalar::Real(r) => Math::real(r),
-                        Scalar::Bool(b) => Math::text(if b { "true" } else { "false" }),
-                        Scalar::Str(s) => Math::Str(s.to_string()),
-                    })
-                    .collect(),
-            ),
+            Node::Packed(p) => Math::paren(p.iter().map(|s| literal(&s)).collect()),
         }
     }
 
@@ -2767,7 +2762,7 @@ mod tests {
         assert!(d.contains("<mi>σ</mi><mo>=</mo><mn>2</mn>"), "{d}");
         // A keyword spelling of a measure operator keeps the construct name.
         let p = rhs(
-            "pr = Normal(0, 1)\nL = likelihoodof(functionof(Normal(0, 1)), 0.5)\npost = bayesupdate(prior = pr, L = L)",
+            "pr = Normal(0, 1)\nL = likelihoodof(Normal(0, 1), 0.5)\npost = bayesupdate(prior = pr, L = L)",
             "post",
         );
         assert!(p.starts_with("<mrow><mi>bayesupdate</mi>"), "{p}");
@@ -3166,7 +3161,7 @@ mod tests {
 
     #[test]
     fn reweighted_measures_are_set_functions() {
-        let src = "m = weighted(x -> exp(-x), Lebesgue(support = nonnegreals))\nc = weighted(2.0, Normal(0, 1))\nf(t) = -t^2\nM = Normal(0, 1)\ng = logweighted(f, M)\nmu = elementof(reals)\ny ~ Normal(mu, 1)\nK = kernelof(y, mu = mu)\nL = likelihoodof(K, 0.3)\nprior = Normal(0, 10)\nn = normalize(bayesupdate(L, prior))\nL0 = likelihoodof(functionof(Normal(0, 1)), 1.5)\nq = bayesupdate(L0, prior)";
+        let src = "m = weighted(x -> exp(-x), Lebesgue(support = nonnegreals))\nc = weighted(2.0, Normal(0, 1))\nf(t) = -t^2\nM = Normal(0, 1)\ng = logweighted(f, M)\nmu = elementof(reals)\ny ~ Normal(mu, 1)\nK = kernelof(y, mu = mu)\nL = likelihoodof(K, 0.3)\nprior = Normal(0, 10)\nn = normalize(bayesupdate(L, prior))\nL0 = densityof(Normal(0, 1), 1.5)\nq = weighted(L0, prior)";
         let rows = rows(src);
         // A lambda weight: its body under its own variable.
         let m = row_named(&rows, "m");
@@ -3201,7 +3196,7 @@ mod tests {
         let n = mathml::expr(&row_named(&rows, "n").statement.rhs);
         assert!(n.contains("<msub><mo>∫</mo><mo>·</mo></msub>"), "{n}");
         assert!(n.contains("<mi data-flatppl-ref=\"L\">ℒ</mi><mspace width=\"0.1667em\"/><mi mathvariant=\"normal\">d</mi>"), "{n}");
-        // A likelihood with no inputs weights by a constant.
+        // A fixed density weights by a constant.
         let q = mathml::expr(&row_named(&rows, "q").statement.rhs);
         assert!(q.contains("<mo>⋅</mo>") && !q.contains("∫"), "{q}");
     }
@@ -3331,19 +3326,15 @@ mod tests {
     }
 
     #[test]
-    fn zero_input_likelihoods_and_closed_reifications_carry_no_bar() {
-        let src = "L0 = likelihoodof(functionof(Normal(0, 1)), 1.5)\ng = functionof(Normal(0, 1))\nh = weighted(2.0, functionof(Normal(0, 1)))";
+    fn zero_input_likelihoods_and_measures_carry_no_bar() {
+        let src = "L0 = likelihoodof(Normal(0, 1), 1.5)\ng = Normal(0, 1)\nh = weighted(2.0, Normal(0, 1))";
         let rows = rows(src);
         let l = mathml::expr(&row_named(&rows, "L0").statement.rhs);
         assert!(!l.contains('|'), "{l}");
         assert!(!l.contains("<mo>·</mo>"), "{l}");
         let g = &row_named(&rows, "g").statement;
-        assert_eq!(
-            mathml::expr(&g.lhs),
-            "<mrow><mi data-flatppl-ref=\"g\">g</mi><mo>&#x2061;</mo><mrow><mo stretchy=\"false\">(</mo><mo stretchy=\"false\">)</mo></mrow></mrow>"
-        );
+        assert_eq!(mathml::expr(&g.lhs), "<mi data-flatppl-ref=\"g\">g</mi>");
         assert!(mathml::expr(&g.rhs).starts_with("<mrow><mi>𝒩</mi>"));
-        // In expression position a closed reification is its body.
         let h = mathml::expr(&row_named(&rows, "h").statement.rhs);
         assert!(!h.contains("↦"), "{h}");
     }

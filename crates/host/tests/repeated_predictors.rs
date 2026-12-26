@@ -253,3 +253,30 @@ fn affine_fixed_record_uses_regression_statistics() -> Result<(), Box<dyn std::e
     std::fs::remove_file(path)?;
     Ok(())
 }
+
+#[test]
+fn nonlinear_gaussian_groups_must_compress_the_observations()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (x, expected) in [
+        ("[1.0,1.0,2.0,2.0,3.0,3.0]", true),
+        ("[1.0,1.0,2.0,2.0,3.0,4.0]", false),
+    ] {
+        let query = Context::default().parse(
+            &format!(
+                "b=elementof(reals)\ns=elementof(posreals)\n\
+            obs=table(x={x},y=[1.0,2.0,1.0,2.0,1.0,2.0])\n\
+            inputs=(b,s)\noutputs=logdensityof(Normal.(exp.(b .* obs.x),s),obs.y)"
+            ),
+            None,
+            None,
+        )?;
+        assert_eq!(
+            query
+                .compile_prepared(&EmitOptions::default())?
+                .preparation
+                .is_some(),
+            expected
+        );
+    }
+    Ok(())
+}

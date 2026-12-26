@@ -52,6 +52,52 @@ fn imported_json_uses_its_source_path_and_declared_fields_and_prefixes()
 }
 
 #[test]
+fn a_long_decimal_bound_still_checks_the_loaded_value() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = directory("decimal-bound");
+    let path = dir.join("query.flatppl");
+    let src = "data = load_data(\"d.json\", cartpow(interval(0.0, 3.14159265358979323846), 1))\noutputs = data";
+    let compile = || {
+        Context::default()
+            .parse(src, None, path.to_str())?
+            .compile(&EmitOptions::default())
+    };
+    std::fs::write(dir.join("d.json"), "[3.0]")?;
+    assert_eq!(returned(&compile()?.stablehlo), vec![vec![3.0]]);
+    std::fs::write(dir.join("d.json"), "[5.0]")?;
+    let error = compile().err().expect("5 exceeds pi").to_string();
+    assert!(
+        error.contains("outside") && error.contains("interval"),
+        "{error}"
+    );
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn wide_bounds_do_not_erase_the_input_interval() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = directory("wide-bound");
+    let path = dir.join("query.flatppl");
+    std::fs::write(dir.join("d.json"), "[5.0]")?;
+    for (bounds, reason) in [
+        ("lo, 1e310", "interval bound exceeds"),
+        ("-1e310, -lo", "interval bound exceeds"),
+        ("9223372036854775808, 18446744073709551616", "outside"),
+    ] {
+        let src = format!(
+            "lo = 1e309\ndata = load_data(\"d.json\", cartpow(interval({bounds}), 1))\noutputs = data"
+        );
+        let err = Context::default()
+            .parse(&src, None, path.to_str())
+            .and_then(|module| module.compile(&EmitOptions::default()))
+            .err()
+            .expect("the interval excludes 5");
+        assert!(err.message.contains(reason), "{err:?}");
+    }
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn fixed_data_is_a_context_snapshot() -> Result<(), Box<dyn std::error::Error>> {
     let dir = directory("snapshot");
     let file = dir.join("data.json");
@@ -736,7 +782,7 @@ fn arrow_typed_columns_read_past_every_layout() {
     assert_eq!(returned(&out), vec![want]);
 }
 
-/// A JSON integer beyond int64 refuses only when selected.
+/// The selected domain determines whether a large JSON number fits.
 #[test]
 fn an_unselected_json_integer_beyond_int64_reads() -> Result<(), Box<dyn std::error::Error>> {
     let dir = directory("bigint");
@@ -745,11 +791,11 @@ fn an_unselected_json_integer_beyond_int64_reads() -> Result<(), Box<dyn std::er
         r#"{"a": [1.5], "big": [9223372036854775808]}"#,
     )?;
     let path = dir.join("query.flatppl");
-    let read = |field: &str| {
+    let read = |field: &str, domain: &str| {
         Context::default()
             .parse(
                 &format!(
-                    "data = load_data(\"data.json\", cartprod({field} = cartpow(reals, 1)))\noutputs = data.{field}"
+                    "data = load_data(\"data.json\", cartprod({field} = cartpow({domain}, 1)))\noutputs = data.{field}"
                 ),
                 None,
                 path.to_str(),
@@ -762,8 +808,9 @@ fn an_unselected_json_integer_beyond_int64_reads() -> Result<(), Box<dyn std::er
         .parse("outputs = [1.5]", None, None)?
         .compile(&EmitOptions::default())?
         .stablehlo;
-    assert_eq!(read("a")?, literal);
-    let err = read("big").expect_err("must refuse");
+    assert_eq!(read("a", "reals")?, literal);
+    assert_eq!(returned(&read("big", "reals")?)[0][0], 2.0_f64.powi(63));
+    let err = read("big", "integers").expect_err("must refuse");
     assert!(
         err.contains("integer 9223372036854775808 exceeds int64"),
         "{err}"
@@ -806,12 +853,41 @@ fn mixed_json_numbers_preserve_int64_values() -> Result<(), Box<dyn std::error::
         for (mixed, integers) in [
             (format!("[{value}, 1.0]"), format!("[{value}, 1]")),
             (format!("[1.0, {value}]"), format!("[1, {value}]")),
+            (format!("[{value}.00, 1]"), format!("[{value}, 1]")),
+            (format!("[1, {value}e0]"), format!("[1, {value}]")),
         ] {
             let expected = compile(&integers)?;
             assert!(integer_constants(&expected).contains(&(i128::from(value), 64)));
             assert_eq!(compile(&mixed)?, expected, "{mixed}");
         }
     }
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn packed_json_checks_every_selected_value_at_execution_precision()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = directory("packed-precision");
+    let path = dir.join("query.flatppl");
+    std::fs::write(dir.join("data.json"), "[1, 0.5, 1e-50, 1e400]")?;
+    let compile = |n, dtype| {
+        let query =
+            format!("data = load_data(\"data.json\", cartpow(posreals, {n}))\noutputs = data");
+        Context::default()
+            .parse(&query, None, path.to_str())?
+            .compile(&EmitOptions {
+                dtype,
+                ..Default::default()
+            })
+            .map(|_| ())
+    };
+    compile(2, Dtype::F32)?;
+    compile(3, Dtype::F64)?;
+    let err = compile(3, Dtype::F32).unwrap_err().to_string();
+    assert!(err.contains("Float32") && err.contains("posreals"), "{err}");
+    let err = compile(4, Dtype::F64).unwrap_err().to_string();
+    assert!(err.contains("Float64") && err.contains("range"), "{err}");
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
@@ -1014,4 +1090,92 @@ fn arrow_rejects_out_of_range_message_and_buffer_offsets() {
     assert!(err.contains("a footer block leaves the file"), "{err}");
     file[at..at + 8].copy_from_slice(&(u32::MAX as i64).to_le_bytes());
     assert!(flatppl_data::Table::from_arrow_ipc_values(&file).is_err());
+}
+
+#[test]
+fn text_inputs_keep_their_decimal_value_until_domain_selection()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = directory("exact");
+    let path = dir.join("query.flatppl");
+    for ext in ["csv", "wsv", "json"] {
+        let file = format!("values.{ext}");
+        let compile = |text: &str, set: &str, dtype: Dtype| -> Result<_, String> {
+            let contents = if ext == "json" {
+                format!("[{text}]")
+            } else {
+                format!("x\n{text}\n")
+            };
+            std::fs::write(dir.join(&file), contents).unwrap();
+            let source = format!("data = load_data(\"{file}\", cartpow({set}, 1))\noutputs = data");
+            Context::default()
+                .parse(&source, None, path.to_str())
+                .and_then(|m| {
+                    m.compile(&EmitOptions {
+                        dtype,
+                        ..EmitOptions::default()
+                    })
+                })
+                .map(|out| out.stablehlo)
+                .map_err(|e| e.to_string())
+        };
+        for (text, set, message) in [
+            ("1.0000000000000001", "integers", "not an integer"),
+            ("1e-324", "integers", "not an integer"),
+            ("1.0000000000000001", "unitinterval", "outside"),
+            ("-1e-324", "nonnegreals", "outside"),
+            ("1e-324", "posreals", "Float64"),
+        ] {
+            let err = compile(text, set, Dtype::F64).unwrap_err();
+            assert!(err.contains(message) && err.contains(&file), "{err}");
+        }
+        for (text, expected) in [
+            ("100000000000000000000", 1e20),
+            ("9223372036854775808", 2.0_f64.powi(63)),
+            ("18446744073709551615", 2.0_f64.powi(64)),
+            ("-9223372036854775809", -2.0_f64.powi(63)),
+            ("1e19", 1e19),
+        ] {
+            assert_eq!(
+                returned(&compile(text, "reals", Dtype::F64)?)[0][0],
+                expected
+            );
+            let err = compile(text, "integers", Dtype::F64).unwrap_err();
+            assert!(err.contains("exceeds int64"), "{err}");
+        }
+        for (text, dtype, range) in [
+            ("1e400", Dtype::F64, "Float64"),
+            ("-1e400", Dtype::F64, "Float64"),
+            ("1e39", Dtype::F32, "Float32"),
+        ] {
+            let err = compile(text, "reals", dtype).unwrap_err();
+            assert!(err.contains(range) && err.contains("range"), "{err}");
+        }
+        for (text, interval, expected, outside) in [
+            ("0.2", "interval(0.1, 0.2)", 0.2_f32, "0.200000001"),
+            ("0.7", "interval(0.7, 1.0)", 0.7_f32, "0.699999999"),
+        ] {
+            let result = compile(text, interval, Dtype::F32)?;
+            assert_eq!(returned(&result)[0][0] as f32, expected);
+            let err = compile(outside, interval, Dtype::F32).unwrap_err();
+            assert!(err.contains("outside"), "{err}");
+        }
+        let err = compile("1e-50", "posreals", Dtype::F32).unwrap_err();
+        assert!(err.contains("Float32") && err.contains("posreals"), "{err}");
+        assert!(returned(&compile("1e-50", "posreals", Dtype::F64)?)[0][0] > 0.);
+        for zero in ["-0", "-0.0", "-0e3"] {
+            assert!(returned(&compile(zero, "reals", Dtype::F64)?)[0][0].is_sign_negative());
+            assert_eq!(
+                returned(&compile(zero, "integers", Dtype::F64)?)[0][0].to_bits(),
+                0
+            );
+        }
+        let exact = compile("9007199254740993.00", "integers", Dtype::F64)?;
+        assert!(
+            integer_constants(&exact).contains(&(9007199254740993, 64)),
+            "{exact}"
+        );
+        compile("0.99999999999999999", "unitinterval", Dtype::F64)?;
+    }
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
 }

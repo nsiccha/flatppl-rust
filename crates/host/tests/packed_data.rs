@@ -127,6 +127,23 @@ fn fixed_data_costs_one_node_per_array_whatever_its_length() {
 }
 
 #[test]
+fn packing_preserves_exact_decimal_spellings() {
+    let mut m =
+        flatppl_syntax::parse("a = [1.0, 1.0000000000000001]\nb = [1e-324, 0.0]\nc = [1.0, 2.0]")
+            .unwrap();
+    let original = flatppl_syntax::print(&m);
+    assert!(original.contains("1.0000000000000001"));
+    assert!(original.contains("1e-324"));
+    assert_eq!(m.pack_literal_vectors(), 1);
+    let c = m.intern("c");
+    assert!(matches!(
+        m.node(m.binding(m.binding_by_name(c).unwrap()).rhs),
+        Node::Packed(_)
+    ));
+    assert_eq!(flatppl_syntax::print(&m), original);
+}
+
+#[test]
 fn packed_vectors_lower_as_their_literal_vectors() {
     // Twelve groups of three fixed observations and two singleton groups.
     let mut g: Vec<usize> = (0..36).map(|i| i / 3 + 1).collect();

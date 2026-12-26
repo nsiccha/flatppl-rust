@@ -1,6 +1,7 @@
 //! Fixed gather partitions reuse scalar-family reductions on occupied groups.
 
 mod common_normal;
+mod lines;
 
 use std::collections::HashMap;
 
@@ -10,46 +11,12 @@ use super::{
 };
 use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{
-    Call, CallHead, Dim, Inputs, Module, Node, NodeId, Ref, Scalar, ScalarType, Type, ValueSet,
+    Call, CallHead, Dim, Inputs, Module, Node, NodeId, Ref, ScalarType, Type, ValueSet,
 };
 
 // A small selector evaluator. It never follows a promoted query input's RHS.
 pub(super) fn fixed_indices(m: &Module, id: NodeId, r: &Reducer) -> Option<Vec<i64>> {
-    let id = resolve_record_field(m, id, &r.boundary);
-    if let Node::Lit(Scalar::Int(i)) = m.node(id) {
-        return Some(vec![*i]);
-    }
-    if let Node::Packed(p) = m.node(id) {
-        return match p {
-            flatppl_core::Packed::Int(v) => Some(v.to_vec()),
-            _ => None,
-        };
-    }
-    if let Some(c) = call(m, id, "vector") {
-        return c
-            .args
-            .iter()
-            .map(|&id| match m.node(resolve(m, id, &r.boundary)) {
-                Node::Lit(Scalar::Int(i)) => Some(*i),
-                _ => None,
-            })
-            .collect();
-    }
-    let (c, origin) = call(m, id, "get")
-        .map(|c| (c, 1))
-        .or_else(|| call(m, id, "get0").map(|c| (c, 0)))?;
-    let [array, selector] = *c.args else {
-        return None;
-    };
-    let array = fixed_indices(m, array, r)?;
-    fixed_indices(m, selector, r)?
-        .into_iter()
-        .map(|i| {
-            array
-                .get(usize::try_from(i.checked_sub(origin)?).ok()?)
-                .copied()
-        })
-        .collect()
+    crate::fixed_values::fixed_indices(m, id, &r.boundary)
 }
 
 fn uses(m: &Module, root: NodeId, local: Ref) -> bool {
@@ -370,7 +337,7 @@ pub(super) fn reduce(r: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Node
         link_law(r, m, id);
         return None;
     };
-    reduce_factor(r, m, &f)
+    lines::reduce(r, m, &f).or_else(|| reduce_factor(r, m, &f))
 }
 
 /// A §09 logit or log regression law scores its cells with a probability or
@@ -390,6 +357,47 @@ fn link_law(r: &mut Reducer, m: &Module, id: NodeId) {
     if link && cells {
         r.fallback = "parameters need shared scalars or fixed, in-range gather selectors";
     }
+}
+
+/// Indices are checked and one-based. Keep the first occurrence order even
+/// when a sparse or shuffled subset of labels is occupied.
+fn partition(selectors: &[&[i64]], count: usize) -> Vec<(Vec<i64>, Vec<usize>)> {
+    let mut groups = Vec::<(Vec<i64>, Vec<usize>)>::new();
+    if let &[labels] = selectors
+        && let Some(&max) = labels.iter().max()
+        && max <= count as i64
+    {
+        let mut sizes = vec![0; max as usize];
+        for &label in labels {
+            sizes[label as usize - 1] += 1;
+        }
+        let mut positions = vec![None; max as usize];
+        for (i, &label) in labels.iter().enumerate() {
+            let k = label as usize - 1;
+            let at = *positions[k].get_or_insert_with(|| {
+                groups.push((vec![label], Vec::with_capacity(sizes[k])));
+                groups.len() - 1
+            });
+            groups[at].1.push(i);
+        }
+    } else {
+        let mut lookup = HashMap::new();
+        let mut key = Vec::with_capacity(selectors.len());
+        for i in 0..count {
+            key.clear();
+            key.extend(selectors.iter().map(|column| column[i]));
+            let at = if let Some(&at) = lookup.get(&key) {
+                at
+            } else {
+                let at = groups.len();
+                groups.push((key.clone(), Vec::new()));
+                lookup.insert(key.clone(), at);
+                at
+            };
+            groups[at].1.push(i);
+        }
+    }
+    groups
 }
 
 pub(super) fn reduce_factor(r: &mut Reducer, m: &mut Module, f: &Factor) -> Option<NodeId> {
@@ -443,22 +451,14 @@ pub(super) fn reduce_factor(r: &mut Reducer, m: &mut Module, f: &Factor) -> Opti
         r.fallback = "runtime observations require explicit preparation for grouping";
         return None;
     }
-    let mut groups = Vec::<(Vec<i64>, Vec<usize>)>::new();
-    let mut lookup = HashMap::new();
-    for i in 0..count {
-        let key = parameters
-            .iter()
-            .filter_map(|(_, p)| match p {
-                Parameter::Gather { indices, .. } => Some(indices[i]),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let at = *lookup.entry(key.clone()).or_insert_with(|| {
-            groups.push((key, Vec::new()));
-            groups.len() - 1
-        });
-        groups[at].1.push(i);
-    }
+    let selectors = parameters
+        .iter()
+        .filter_map(|(_, p)| match p {
+            Parameter::Gather { indices, .. } => Some(indices.as_slice()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let groups = partition(&selectors, count);
     if groups.len() == count {
         r.fallback = "every occupied parameter tuple occurs only once";
         return None;

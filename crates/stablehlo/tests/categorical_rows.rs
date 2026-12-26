@@ -58,7 +58,7 @@ fn selected_simplex_verdicts_keep_first_occurrence_order() {
         assert!(
             enabled
                 .lines()
-                .any(|line| line.contains("stablehlo.log") && line.ends_with("tensor<128xf64>"))
+                .any(|line| line.contains("stablehlo.log") && line.ends_with("tensor<2xf64>"))
         );
         assert!(enabled.contains("flatppl.runtime_status = 1"));
         assert!(!disabled.contains("tensor<2xi64>"));
@@ -90,7 +90,31 @@ fn live_rows_and_other_check_profiles_keep_the_original_validation() {
                 ..opts
             },
         );
-        assert_eq!(lower(&references, &opts), original);
+        let counted = lower(&references, &opts);
+        if target == Target::Gpu {
+            assert_eq!(counted, original);
+            continue;
+        }
+        assert!(
+            counted
+                .lines()
+                .any(|line| line.contains("stablehlo.log ") && line.contains("tensor<2xf"))
+        );
+        assert_eq!(
+            counted.contains("flatppl.runtime_status"),
+            original.contains("flatppl.runtime_status")
+        );
+        let live_labels = references.replace("inputs = p", "inputs = (p, y)");
+        assert_eq!(
+            lower(&live_labels, &opts),
+            lower(
+                &live_labels,
+                &EmitOptions {
+                    sufficient_statistics: false,
+                    ..opts
+                }
+            )
+        );
     }
 }
 
@@ -144,5 +168,36 @@ outputs=(sum(builtin_logdensityof.(Categorical0,broadcast(record,p=rows),words))
             &options,
         );
         assert!(!live.contains("\"stablehlo.case\""));
+    }
+}
+
+#[test]
+fn repeated_categories_count_pairs_only_for_the_total() {
+    // One word occurs in both documents. The second document also has a
+    // different word. The first pair occurs twice as often as either other pair.
+    let docs = [1_i64; 32].into_iter().chain([2; 32]).collect::<Vec<_>>();
+    let words = [0_i64; 48].into_iter().chain([1; 16]).collect::<Vec<_>>();
+    for (m, v) in [(2, 3), (10, 32)] {
+        let source = format!(
+            "a=external(cartpow(stdsimplex(2),{m}))\n\
+             b=external(cartpow(stdsimplex({v}),2))\n\
+             docs={docs:?}\nwords={words:?}\ninputs=(a,b)\n\
+             mix(t,P)=transpose(P)*t\nprob=mix.(a,fill(rowstack(b),{m}))\n\
+             cells=builtin_logdensityof.(Categorical0,broadcast(record,p=prob[docs]),words)\n\
+             outputs=sum(cells)"
+        );
+        let opts = EmitOptions::default();
+        let logs = |s: &str, n| {
+            lower(s, &opts).lines().any(|line| {
+                line.contains("stablehlo.log ") && line.contains(&format!("tensor<{n}xf"))
+            })
+        };
+        assert!(logs(&source, 3));
+        assert!(logs(&source.replace("sum(cells)", "cells"), 64));
+        assert!(logs(&source.replace("sum(cells)", "(sum(cells),prob)"), 3));
+        assert!(!logs(
+            &source.replace("inputs=(a,b)", "inputs=(a,b,words)"),
+            3
+        ));
     }
 }

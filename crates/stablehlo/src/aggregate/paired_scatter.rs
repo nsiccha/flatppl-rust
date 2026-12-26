@@ -14,6 +14,7 @@ pub(super) struct PairedScatter {
     docs: NodeId,
     words: NodeId,
     seed: NodeId,
+    guard_zero: bool,
     rows: u64,
     columns: u64,
     doc_base: i64,
@@ -31,20 +32,24 @@ impl PairedScatter {
         let [lhs, rhs] = *dotted(e, mask, "equal")? else {
             return None;
         };
-        let [zero_seed, seed_zero, division] = *dotted(e, quotient, "ifelse")? else {
-            return None;
-        };
-        if !is_positive_zero(e, zero) || !is_positive_zero(e, seed_zero) {
+        if !is_positive_zero(e, zero) {
             return None;
         }
+        // AD drops the zero-cotangent guard for known positive counts.
+        let (division, guard) = match dotted(e, quotient, "ifelse") {
+            Some(&[test, z, division]) if is_positive_zero(e, z) => (division, Some(test)),
+            _ => (quotient, None),
+        };
         let [numerator, denominator] = *dotted(e, division, "divide")? else {
             return None;
         };
-        let [tested] = *dotted(e, zero_seed, "iszero")? else {
-            return None;
-        };
-        if resolve(e, numerator) != resolve(e, tested) {
-            return None;
+        if let Some(test) = guard {
+            let [tested] = *dotted(e, test, "iszero")? else {
+                return None;
+            };
+            if resolve(e, numerator) != resolve(e, tested) {
+                return None;
+            }
         }
         let seed = added_axes(e, numerator, 0, 1)?;
         let (words, word_base) =
@@ -59,19 +64,21 @@ impl PairedScatter {
         if resolve(e, docs) != resolve(e, row.indices) {
             return None;
         }
-        let matrix = full_rows_matrix(e, nested)?;
-        let [Dim::Static(rows), Dim::Static(columns)] = *array_shape(e, matrix, ScalarType::Real)?
-        else {
+        let matrix = full_rows_matrix(e, nested).unwrap_or(nested);
+        let (MlirTy::Ranked(shape), ElemKind::Real) = e.node_ty(matrix).ok()? else {
+            return None;
+        };
+        let [Some(rows), Some(columns)] = shape[..] else {
             return None;
         };
         let [Dim::Static(count)] = *array_shape(e, docs, ScalarType::Integer)? else {
             return None;
         };
-        if row.len != u64::from(rows)
+        if row.len != rows
             || rows == 0
             || columns == 0
             || count == 0
-            || u64::from(rows) * u64::from(columns) > i32::MAX as u64
+            || rows * columns > i32::MAX as u64
             || array_shape(e, words, ScalarType::Integer)? != [Dim::Static(count)]
             || array_shape(e, seed, ScalarType::Real)? != [Dim::Static(count)]
         {
@@ -83,8 +90,9 @@ impl PairedScatter {
             docs,
             words,
             seed,
-            rows: rows.into(),
-            columns: columns.into(),
+            guard_zero: guard.is_some(),
+            rows,
+            columns,
             doc_base: row.base,
             word_base,
         })
@@ -130,9 +138,13 @@ impl PairedScatter {
         let flat = e.reshape(&matrix, MlirTy::Ranked(vec![Some(cells)]));
         let selected = e.gather(&flat, &linear, 0);
         let quotient = e.div(&seed, &selected);
-        let zero = e.scalar(0.0);
-        let zero_seed = e.compare("EQ", &seed, &zero);
-        let updates = e.select(&zero_seed, &zero, &quotient);
+        let updates = if self.guard_zero {
+            let zero = e.scalar(0.0);
+            let zero_seed = e.compare("EQ", &seed, &zero);
+            e.select(&zero_seed, &zero, &quotient)
+        } else {
+            quotient
+        };
         let valid = e.and(&valid_docs, &valid_words);
         let missing = e.int_value_const(-1);
         let scatter_indices = e.select(&valid, &linear, &missing);
@@ -142,7 +154,7 @@ impl PairedScatter {
 }
 
 // A row lambda over the full ordered axis is a view of its held matrix.
-fn full_rows_matrix(e: &Emitter, node: NodeId) -> Option<NodeId> {
+pub(crate) fn full_rows_matrix(e: &Emitter, node: NodeId) -> Option<NodeId> {
     let [callback, range, held] = *args(e, node, "broadcast")? else {
         return None;
     };
@@ -170,6 +182,12 @@ fn full_rows_matrix(e: &Emitter, node: NodeId) -> Option<NodeId> {
     let [(_, row_parameter), (_, matrix_parameter)] = parameters.as_ref() else {
         return None;
     };
+    if row_parameter == matrix_parameter
+        || row_parameter.ns != flatppl_core::RefNs::Local
+        || matrix_parameter.ns != flatppl_core::RefNs::Local
+    {
+        return None;
+    }
     let [m, r, all] = *builtin_args(e, body, "get")? else {
         return None;
     };

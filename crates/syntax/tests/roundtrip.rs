@@ -934,3 +934,49 @@ fn negated_literal_emits_a_neg_call() {
         "no emitted literal carries a leading sign:\n{pir}"
     );
 }
+
+#[test]
+fn numeric_magnitudes_survive_both_texts_and_json() {
+    use flatppl_flatpir::{read, read_json, to_json, write};
+    for (token, expected, key) in [
+        ("9007199254740993", "9007199254740993", "int"),
+        ("0x20000000000001", "9007199254740993", "int"),
+        ("0x8000000000000000", "9223372036854775808", "int"),
+        ("0x1_0000_0000_0000_0000", "18446744073709551616", "int"),
+        ("18446744073709551617", "18446744073709551617", "int"),
+        (
+            "0xffffffffffffffffffffffffffffffff",
+            "340282366920938463463374607431768211455",
+            "int",
+        ),
+        ("1.0000000000000001", "1.0000000000000001", "real"),
+        ("0.39894228040143267794", "0.39894228040143267794", "real"),
+        (
+            "0.0001234567890123456789",
+            "0.0001234567890123456789",
+            "real",
+        ),
+        ("9223372036854774784.0", "9223372036854774784.0", "real"),
+        ("10000000000000001e-16", "1.0000000000000001", "real"),
+        ("9007199254740993.", "9007199254740993.0", "real"),
+        ("1e-324", "1e-324", "real"),
+        ("1e309", "1e309", "real"),
+        (".25e401", "2.5e400", "real"),
+    ] {
+        let surface = parse(&format!("x = {token}")).unwrap();
+        let ir = read(&format!("(%module (%public x) (%bind x {token}))")).unwrap();
+        for module in [surface, ir] {
+            let text = write(&module);
+            assert!(text.contains(&format!("(%bind x {expected})")), "{text}");
+            let source = print(&read(&text).unwrap());
+            assert_eq!(source.trim(), format!("x = {expected}"));
+            assert_eq!(
+                write(&flatppl_flatpir::from_json(&to_json(&module)).unwrap()),
+                text
+            );
+            let json = flatppl_flatpir::write_json(&parse(&source).unwrap()).unwrap();
+            assert!(json.contains(&format!("\"{key}\":{expected}")), "{json}");
+            assert_eq!(write(&read_json(&json).unwrap()), text);
+        }
+    }
+}

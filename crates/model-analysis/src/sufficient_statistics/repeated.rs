@@ -84,6 +84,30 @@ fn pointwise(name: &str) -> Option<&'static str> {
 }
 
 impl Predictor {
+    fn partition(&self, count: usize, max_groups: usize) -> Option<(Vec<usize>, Vec<i64>)> {
+        let mut lookup = HashMap::new();
+        let mut rows = Vec::new();
+        let mut indices = Vec::with_capacity(count);
+        let mut key = Vec::with_capacity(self.columns.len());
+        for i in 0..count {
+            key.clear();
+            key.extend(self.columns.iter().map(|c| c.keys[i]));
+            let at = if let Some(&at) = lookup.get(&key) {
+                at
+            } else {
+                let at = rows.len();
+                lookup.insert(key.clone(), at);
+                rows.push(i);
+                at
+            };
+            if rows.len() > max_groups {
+                return None;
+            }
+            indices.push(at as i64 + 1);
+        }
+        Some((rows, indices))
+    }
+
     fn visit(
         &mut self,
         m: &Module,
@@ -220,6 +244,96 @@ impl Predictor {
     }
 }
 
+// Pool counts for repeated predictor rows before differentiating the link.
+// A product of Binomial masses has a different coefficient from the pooled
+// mass. Retain the difference, including when every observation is fixed.
+pub(super) fn binomial(r: &Reducer, m: &mut Module, id: NodeId, f: &Factor) -> Option<Expr> {
+    use crate::fixed_values::fixed_indices;
+    use flatppl_core::{BuiltinId, ConstRef, graph};
+
+    let [mapped] = *call(m, id, "sum")?.args else {
+        return None;
+    };
+    let mapped = resolve(m, mapped, &r.boundary);
+    let [head, kernel, record, _] = *call(m, mapped, "broadcast")?.args else {
+        return None;
+    };
+    if m.const_ref(head) != Some(ConstRef::Builtin(BuiltinId::BuiltinLogdensityof)) {
+        return None;
+    }
+    let record = resolve(m, record, &r.boundary);
+    let [record_head] = *call(m, record, "broadcast")?.args else {
+        return None;
+    };
+    let [(a, lhs), (b, rhs)] = *f.parameters else {
+        return None;
+    };
+    let (n, p) = match (m.resolve(a), m.resolve(b)) {
+        ("n", "p") => (lhs, rhs),
+        ("p", "n") => (rhs, lhs),
+        _ => return None,
+    };
+    let counts = |id| fixed_indices(m, resolve_record_field(m, id, &r.boundary), &r.boundary);
+    let trials = counts(n)?;
+    let hits = counts(f.observed)?;
+    let count = hits.len();
+    if !(2..=4096).contains(&count) || ![1, count].contains(&trials.len()) {
+        return None;
+    }
+    let mut predictor = Predictor::default();
+    let plan = predictor.visit(m, r, p, count as u32, 0)?;
+    if predictor.columns.is_empty() || r.data_only(m, p) {
+        return None;
+    }
+    let (rows, groups) = predictor.partition(count, count / 2)?;
+    let mut totals = vec![(0, 0); rows.len()];
+    let mut adjustment = 0.0;
+    let mut work = 0;
+    // Bound the work on fixed data and keep every total exactly representable in f32.
+    let log_choose = |n: i64, y: i64| {
+        let k = y.min(n - y);
+        (1..=k)
+            .map(|i| ((n - k + i) as f64 / i as f64).ln())
+            .sum::<f64>()
+    };
+    for ((&n, &k), group) in trials.iter().cycle().zip(&hits).zip(groups) {
+        if !(1..=4096).contains(&n) || !(0..=n).contains(&k) {
+            return None;
+        }
+        work += n;
+        if work > 65_536 {
+            return None;
+        }
+        adjustment += log_choose(n, k);
+        let (total, successes) = &mut totals[group as usize - 1];
+        *total += n;
+        *successes += k;
+    }
+    for &(n, k) in &totals {
+        adjustment -= log_choose(n, k);
+    }
+    let n = materialize(
+        m,
+        op("vector", totals.iter().map(|&(n, _)| Expr::Integer(n))),
+    );
+    let k = materialize(
+        m,
+        op("vector", totals.iter().map(|&(_, k)| Expr::Integer(k))),
+    );
+    let p = predictor.rebuild(m, plan, &rows, &mut vec![None; predictor.plans.len()]);
+    let fields = if m.resolve(a) == "n" {
+        [record_head, n, p]
+    } else {
+        [record_head, p, n]
+    };
+    let params = graph::rebuild_with_children(m, record, &fields);
+    let scores = graph::rebuild_with_children(m, mapped, &[head, kernel, params, k]);
+    Some(op(
+        "add",
+        [op("sum", [Expr::Node(scores)]), super::num(adjustment)],
+    ))
+}
+
 pub(super) fn reduce(r: &mut Reducer, m: &mut Module, id: NodeId) -> Option<NodeId> {
     let f = per_cell(m, id, &r.boundary)?;
     if !r.data_only(m, f.observed) || (!r.preparing && !r.fixed(m, f.observed)) {
@@ -262,26 +376,17 @@ pub(super) fn reduce(r: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Node
     } else {
         64
     };
-    let mut lookup = HashMap::new();
-    let mut rows = Vec::new();
-    let mut indices = Vec::new();
-    for i in 0..count as usize {
-        let key = predictor
-            .columns
-            .iter()
-            .map(|c| c.keys[i])
-            .collect::<Vec<_>>();
-        let next = rows.len();
-        let at = *lookup.entry(key).or_insert_with(|| {
-            rows.push(i);
-            next
-        });
-        if rows.len() > max_groups {
-            return None;
-        }
-        indices.push(at as i64 + 1);
-    }
-    if rows.len() == count as usize {
+    let (rows, indices) = predictor.partition(count as usize, max_groups)?;
+    // A grouped Normal reads both a count and a centre for each row.
+    // Keep the original score when these exceed the response length.
+    // A varying trial count can also make the joint partition almost
+    // unique. The logit reduction can then count successes separately.
+    let binomial = matches!(
+        m.resolve(f.constructor),
+        "Binomial" | "%density_binomial_logit"
+    );
+    if rows.len() == count as usize || (fixed_normal || binomial) && 2 * rows.len() > count as usize
+    {
         return None;
     }
     // Ordinary lowering precedes fixed-data preparation. Leave new scalar

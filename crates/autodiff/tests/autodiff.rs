@@ -398,8 +398,8 @@ outputs = lp
 ",
     );
     let text = flatppl_syntax::print(&gradient(&module, &["a"]).unwrap());
-    // As jax.scipy.stats.gamma.logpdf: log(x) never sees x < 0, and the slope there is 0.
-    assert!(text.contains("x >= 0.0"), "{text}");
+    // The log density evaluates log(x) only for positive observations.
+    assert!(text.contains("x > 0.0"), "{text}");
     let mut reparsed = flatppl_syntax::parse(&text).unwrap();
     assert_inferred(&mut reparsed);
 }

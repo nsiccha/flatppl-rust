@@ -426,7 +426,11 @@ impl Constant {
                 PosReals => value > 0.0,
                 NonNegReals => value >= 0.0,
                 UnitInterval => (0.0..=1.0).contains(&value),
-                Interval(lo, hi) => *lo <= value && value <= *hi,
+                // A closed endpoint must contain its own rounded representation.
+                Interval(lo, hi) => match self {
+                    Self::Real32(x) => (*lo as f32) <= *x && *x <= (*hi as f32),
+                    _ => *lo <= value && value <= *hi,
+                },
                 _ => {
                     return match set {
                         Anything => Ok(true),

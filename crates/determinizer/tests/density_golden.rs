@@ -2306,119 +2306,51 @@ lp = logdensityof(truncate(lawof(z), interval(0.0, inf)), 0.3)",
     }
 }
 
-// The spec-LEGAL `kernelof` spelling: §04 "Kernels and `kernelof`" reifies a VALUE
-// ("`x` must not be a measure") and makes `kernelof(x)` equivalent to
-// `functionof(lawof(x))`. So `kernelof(a)` scored as a measure must match `lawof(a)`,
-// which §04's identity law makes `a`'s own `Normal(0, 1)`.
 #[test]
-fn kernelof_of_a_value_lowers_identically_to_lawof_of_that_value() {
-    let reified = "\
-a = draw(Normal(mu = 0.0, sigma = 1.0))
-lp = logdensityof(kernelof(a), 0.5)";
-    let plain = "\
-a = draw(Normal(mu = 0.0, sigma = 1.0))
-lp = logdensityof(lawof(a), 0.5)";
-    let pir_reified = flatppl_flatpir::write(&determinize_src(reified));
-    let pir_plain = flatppl_flatpir::write(&determinize_src(plain));
-    assert!(
-        pir_reified.contains("builtin_logdensityof"),
-        "kernelof of a value must lower:\n{pir_reified}"
-    );
-    assert_eq!(
-        pir_reified, pir_plain,
-        "kernelof(a) and lawof(a) lower to identical FlatPDL:\nkernelof:\n{pir_reified}\nlawof:\n{pir_plain}"
-    );
-}
-
-// §04 "Kernels and `kernelof`": "`kernelof(x, kwargs...)` is equivalent to
-// `functionof(lawof(x), kwargs...)` […]" — the elided tail scopes what the inner `lawof`
-// marginalizes over to the subgraph the `kwargs` delimit, which is vacuous for the
-// boundary-less spellings here. So `M = kernelof(a)` and `M = functionof(lawof(a))` are
-// one expression in two spellings, and `logdensityof(M, 0.5)` is one request
-// either way. The `functionof(lawof(a))` spelling lowered while `kernelof(a)` refused:
-// both wrappers are `Kernel`-typed, but only the `kernelof` one made the
-// measure-expression guard admit the WRAPPER and then run the draw walk on `a`'s own
-// `draw` — a VALUE. The guard now reads the unwrapped body, so the spellings agree.
-//
-// Pinned BYTE-IDENTICAL (same binding name in each) rather than merely both-lowering:
-// anything less lets the §04 equivalence drift apart again. The scored value is
-// `logpdf(Normal(0, 1), 0.5) = -1.0439385332046727` (Distributions.jl) — `a`'s own law,
-// since §04 "Phase of the reified law" has the reification absorb `a`'s stochasticity
-// ("`lawof` absorbs stochasticity into the reified law rather than propagating it
-// outward"), leaving nothing to marginalize.
-//
-// The outer `lawof` takes a MEASURE, which §04 states no rule for ("`lawof` reifies a
-// value node"). That admissibility question is settled separately, and either way it
-// applies to both spellings alike, so it cannot pull them apart.
-#[test]
-fn lawof_of_a_closed_kernelof_lowers_identically_to_its_section_04_equivalent() {
-    let mut emitted: Vec<String> = Vec::new();
-    for reifier in ["kernelof(a)", "functionof(lawof(a))"] {
-        let src = format!(
-            "\
-a = draw(Normal(mu = 0.0, sigma = 1.0))
-M = {reifier}
-lp = logdensityof(M, 0.5)"
-        );
-        let pir = flatppl_flatpir::write(&determinize_src(&src));
+fn missing_reification_inputs_do_not_turn_a_callable_into_a_measure() {
+    for reifier in [
+        "kernelof(a)",
+        "functionof(lawof(a))",
+        "functionof(Normal(0.0, 1.0))",
+    ] {
+        let src = format!("a ~ Normal(0.0, 1.0)\nlp = logdensityof({reifier}, 0.5)");
+        let mut m = flatppl_syntax::parse(&src).unwrap();
+        let diagnostics = flatppl_infer::infer(&mut m);
         assert!(
-            !pir.contains("1.4142135623730951"),
-            "nothing is marginalized here, so no widened sigma:\n{pir}"
+            diagnostics
+                .iter()
+                .any(|d| d.message.contains("requires at least one input")),
+            "{diagnostics:?}"
         );
-        emitted.push(pir);
+        assert!(determinize(&m).is_err(), "{reifier}");
     }
-    assert_eq!(
-        emitted[0], emitted[1],
-        "§04 makes `kernelof(a)` and `functionof(lawof(a))` one expression; \
-         their laws must lower identically:\nkernelof:\n{}\nfunctionof(lawof):\n{}",
-        emitted[0], emitted[1]
-    );
-
-    // And scoring the closed kernel WITHOUT the outer `lawof` — legal on its own terms,
-    // since §06 "Uniform kernel extension" identifies a closed kernel with its measure
-    // and `logdensityof` "require[s] closed measures (i.e. nullary kernels) as inputs" —
-    // reaches the same term. This is the pair the split was measured on.
-    let direct = flatppl_flatpir::write(&determinize_src(
-        "\
-a = draw(Normal(mu = 0.0, sigma = 1.0))
-M = kernelof(a)
-lp = logdensityof(M, 0.5)",
-    ));
-    assert_eq!(
-        direct, emitted[0],
-        "`logdensityof(kernelof(a), v)` and `logdensityof(lawof(kernelof(a)), v)` are one \
-         request:\ndirect:\n{direct}\nvia lawof:\n{}",
-        emitted[0]
-    );
-    assert!(
-        direct.contains("builtin_logdensityof Normal")
-            && direct.contains("(%field mu 0.0)")
-            && direct.contains("(%field sigma 1.0)"),
-        "the scored term must be `a`'s own Normal(0, 1) density at 0.5 \
-         (-1.0439385332046727, Distributions.jl):\n{direct}"
-    );
 }
 
-// §04's `kernelof` equivalence holds for ANY `x`, not just a bare `draw`, so the fix
-// generalizes past the roster pair above and these classes must be pinned too. Each row
-// is `kernelof(b)` against the plain `lawof(b)`, BYTE-IDENTICAL — the `kernelof` is
-// written inline so both modules carry the same bindings and the whole emission compares.
-//
-// All three refused at `b79517a`, the first two through the MARGINAL-law fall-through and
-// the third through the value-versus-measure arm. Each value is Distributions.jl:
-//
-// * `b = 2.0 * a`  — affine pushforward, `logpdf(Normal(0, 2), 0.5) = -1.643335713764618`,
-//   emitted as `logdensityof(Normal(0, 1), 0.25) - log(abs(2.0))`.
-// * `b = exp(a)`   — `logpdf(LogNormal(0, 1), 0.5) = -0.46601785960382813`, emitted with
-//   §06's support gate on `posreals`.
-// * `b = draw(Normal(mu = a, sigma = 1.0))` — a MARGINAL body, so `lawof` does integrate
-//   `a` out here: `logpdf(Normal(0, √2), 0.5) = -1.3280121234846454`.
-//
-// The third row is the one that shows the guard still marginalizes when the body calls for
-// it: reading the unwrapped body suppressed nothing, it only stopped the walk from
-// treating a VALUE body as a draw-parameterized measure.
 #[test]
-fn lawof_of_a_closed_kernelof_over_a_derived_value_matches_the_plain_spelling() {
+fn applied_kernelof_matches_the_reified_law_at_the_same_input() {
+    let plain = flatppl_flatpir::write(&determinize_src(
+        "a ~ Normal(0.0,1.0)\nlp = logdensityof(lawof(a),0.5)",
+    ));
+    let expected = pir_binding(&plain, "lp");
+    assert!(
+        expected.contains("builtin_logdensityof Normal")
+            && expected.contains("(%field mu 0.0)")
+            && expected.contains("(%field sigma 1.0)"),
+        "{plain}"
+    );
+    for reifier in ["kernelof(a)", "functionof(lawof(a))"] {
+        for query in [format!("{reifier}(mu = 0.0)"), "K(mu = 0.0)".to_owned()] {
+            let src = format!(
+                "mu = elementof(reals)\na ~ Normal(mu,1.0)\nK = {reifier}\nlp = logdensityof({query},0.5)"
+            );
+            let pir = flatppl_flatpir::write(&determinize_src(&src));
+            assert_eq!(pir_binding(&pir, "lp"), expected, "{src}");
+        }
+    }
+}
+
+#[test]
+fn applying_a_reified_derived_law_preserves_its_marginal() {
     for (body, expected) in [
         ("2.0 * a", "(abs 2.0)"),
         ("exp(a)", "posreals"),
@@ -2427,21 +2359,34 @@ fn lawof_of_a_closed_kernelof_over_a_derived_value_matches_the_plain_spelling() 
             "(%field sigma 1.4142135623730951)",
         ),
     ] {
-        let reified = flatppl_flatpir::write(&determinize_src(&format!(
-            "\
-a = draw(Normal(mu = 0.0, sigma = 1.0))
-b = {body}
-lp = logdensityof(kernelof(b), 0.5)"
-        )));
-        let plain = flatppl_flatpir::write(&determinize_src(&format!(
-            "\
-a = draw(Normal(mu = 0.0, sigma = 1.0))
-b = {body}
-lp = logdensityof(lawof(b), 0.5)"
-        )));
+        // A kernel application instantiates its own draws. Compare the
+        // requested marginal without asking for the original draw as output.
+        let score = |measure: &str| {
+            let src = format!(
+                "mu = elementof(reals)\na ~ Normal(mu, 1.0)\nb = {body}\nlp = logdensityof({measure}, 0.5)"
+            );
+            let mut m = flatppl_syntax::parse(&src).unwrap();
+            let errors = flatppl_infer::infer(&mut m);
+            assert!(
+                errors
+                    .iter()
+                    .all(|d| d.severity != flatppl_infer::Severity::Error),
+                "{errors:?}"
+            );
+            let roots = [m.intern("lp")];
+            let out = flatppl_determinizer::determinize_with_roots(
+                &m,
+                &flatppl_infer::ModuleBundle::new(),
+                Some(&roots),
+            )
+            .unwrap();
+            flatppl_flatpir::write(&out)
+        };
+        let reified = score("functionof(lawof(b), mu = mu)(mu = mu)");
+        let plain = score("lawof(b)");
         assert_eq!(
             reified, plain,
-            "`kernelof(b)` must lower as `lawof(b)` for b = {body}:\nreified:\n{reified}\nplain:\n{plain}"
+            "the applied law must lower as `lawof(b)` for b = {body}:\nreified:\n{reified}\nplain:\n{plain}"
         );
         assert!(
             reified.contains(expected),
@@ -2450,13 +2395,6 @@ lp = logdensityof(lawof(b), 0.5)"
     }
 }
 
-// §04's `kernelof` clause on a MEASURE argument — the sibling of
-// `nested_kernelof_is_a_static_error` and the same clause. This replaces the
-// `kernelof(Normal(…))` row removed from
-// `lawof_of_a_closed_reification_lowers_identically_to_its_body`, which used to pin that
-// the ill-formed spelling at least agreed with the well-formed one it resembles. The
-// diagnostic points at `functionof`, which §04 (per flatppl-design#73) names as the
-// construct that DOES reify a measure node to a kernel directly.
 #[test]
 fn kernelof_of_a_measure_is_a_static_error() {
     let mut m = flatppl_syntax::parse(
@@ -2491,23 +2429,14 @@ lp = logdensityof(F(0.0), 0.5)",
     );
 }
 
-// §04's `kernelof` clause, now ENFORCED in `infer` — this test was the placeholder for the
-// flip and its predecessor's TODO named exactly this change. §04 "Kernels and `kernelof`"
-// says `kernelof` "reifies (typically stochastic) value nodes" and "`x` must not be a
-// measure"; a closed `kernelof(a)` IS a measure by §06 "Uniform kernel extension"
-// ("identify measures with nullary kernels"), so the OUTER `kernelof` here is ill-formed.
-//
-// It used to infer with NO diagnostic and lower to the same term as the single-layer
-// spelling — the previous wave pinned that equality defensively, to record a defensible
-// value for an ill-formed module rather than to bless the spelling. `infer` now rejects it,
-// so the pin becomes a rejection test and the equality it asserted is moot.
 #[test]
 fn nested_kernelof_is_a_static_error() {
     let mut m = flatppl_syntax::parse(
         "\
-a = draw(Normal(mu = 0.0, sigma = 1.0))
+mu = elementof(reals)
+a ~ Normal(mu, 1.0)
 M = kernelof(kernelof(a))
-lp = logdensityof(M, 0.5)",
+lp = logdensityof(M(mu = 0.0), 0.5)",
     )
     .unwrap();
     let diags = flatppl_infer::infer(&mut m);
@@ -2522,9 +2451,10 @@ lp = logdensityof(M, 0.5)",
     // layer, not `kernelof` of a value.
     let mut ok = flatppl_syntax::parse(
         "\
-a = draw(Normal(mu = 0.0, sigma = 1.0))
+mu = elementof(reals)
+a ~ Normal(mu, 1.0)
 M = kernelof(a)
-lp = logdensityof(M, 0.5)",
+lp = logdensityof(M(mu = 0.0), 0.5)",
     )
     .unwrap();
     let ok_diags = flatppl_infer::infer(&mut ok);
@@ -2655,12 +2585,15 @@ w = y + 1.0
 lp = logdensityof(lawof(y), 0.3)",
             "(%bind w 1.3)",
         ),
-        // A reified body.
+        // The point pins the draw from the applied kernel.
         (
             "\
-y = draw(Normal(mu = 0.0, sigma = 1.0))
-w = y + 1.0
-lp = logdensityof(functionof(lawof(y)), 0.3)",
+mu = elementof(reals)
+y ~ Normal(mu, 1.0)
+K = functionof(lawof(y))
+x ~ K(mu = 0.0)
+w = x + 1.0
+lp = logdensityof(lawof(x), 0.3)",
             "(%bind w 1.3)",
         ),
         // A `likelihoodof` kernel, scored at the baked observation.
