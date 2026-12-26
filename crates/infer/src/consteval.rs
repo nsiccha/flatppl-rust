@@ -27,7 +27,6 @@
 
 use std::{cmp::Ordering, collections::HashSet};
 
-use flatppl_core::query::promoted_input_names;
 use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{
     Call, CallHead, Dim, Node, NodeId, Phase, RefNs, Scalar, ScalarType, Symbol, Type,
@@ -138,17 +137,10 @@ fn const_eval(inf: &mut Inferencer<'_, '_>, node: NodeId, depth: u32) -> ConstEv
         // Reals/bools/strings are not shape values → `Dynamic` (conservative;
         // the richer interpreter value represents them, this one need not).
         Node::Ref(r) if r.ns == RefNs::SelfMod => {
-            let Some(binding) = inf.module.binding_by_name(r.name) else {
+            let Some(rhs) = FixedReader::new(inf).binding(r.name) else {
                 return ConstEval::Dynamic;
             };
-            let rhs = inf.module.binding(binding).rhs;
-            // A non-fixed binding's value varies between evaluations — the
-            // §17.1 "legitimately %dynamic" case, never an op-gap.
-            if inf.node_annotation(rhs).1 == Phase::Fixed {
-                const_eval(inf, rhs, depth + 1)
-            } else {
-                ConstEval::Dynamic
-            }
+            const_eval(inf, rhs, depth + 1)
         }
         Node::Call(c) => eval_call(inf, node, &c, depth),
         // As its `vector` call of literals: integers are shape values.
@@ -290,16 +282,23 @@ fn reduce(inf: &mut Inferencer<'_, '_>, c: &Call, depth: u32, op: &str) -> Const
     }
 }
 
-/// A single integer index into a fixed vector — `get(v, i)` / `get0(v, i)`, the
-/// shape case `sizeof(A)[2]`. `base` is 1 for `get`, 0 for `get0`. Only this
-/// single-scalar-into-vector form folds; record / multi-index / subset `get`
-/// shapes stay `Dynamic`.
+/// A named record field or a single integer index into a fixed vector.
+/// The index base (1 for `get`, 0 for `get0`) only applies to vectors.
 fn index(inf: &mut Inferencer<'_, '_>, c: &Call, depth: u32, base: i64) -> ConstEval {
-    // Exactly one selector (a second would be multi-dim array indexing).
-    let (Some(&container), Some(&sel), None) = (c.args.first(), c.args.get(1), c.args.get(2))
-    else {
+    let [container, sel] = *c.args else {
         return ConstEval::Dynamic;
     };
+    if let Node::Lit(Scalar::Str(field)) = inf.module.node(sel) {
+        // Demand only the selected expression, using the same operations
+        // and gap diagnostics as for a standalone size.
+        if !c.named.is_empty() || inf.is_substituted(sel) {
+            return ConstEval::Dynamic;
+        }
+        let Some(value) = FixedReader::new(inf).field(container, field, depth) else {
+            return ConstEval::Dynamic;
+        };
+        return const_eval(inf, value, depth + 1);
+    }
     match (
         const_eval(inf, container, depth + 1),
         const_eval(inf, sel, depth + 1),
@@ -412,15 +411,13 @@ fn dim_to_ce(d: Dim) -> ConstEval {
 // index range. A runtime source or an unsupported predicate stays dynamic.
 const MAX_FIXED_FILTER_INDICES: u32 = 65_536;
 
-struct Filter<'a, 'm, 's> {
+struct FixedReader<'a, 'm, 's> {
     inf: &'a Inferencer<'m, 's>,
-    promoted: HashSet<Symbol>,
 }
 
-impl<'a, 'm, 's> Filter<'a, 'm, 's> {
+impl<'a, 'm, 's> FixedReader<'a, 'm, 's> {
     fn new(inf: &'a Inferencer<'m, 's>) -> Self {
-        let promoted = promoted_input_names(inf.module);
-        Self { inf, promoted }
+        Self { inf }
     }
 
     fn fold_kept<T>(
@@ -453,7 +450,7 @@ pub(crate) fn fixed_filter_count(
     }
     let pred = pred?;
     let data = data?;
-    let filter = Filter::new(inf);
+    let filter = FixedReader::new(inf);
     if let Some(keep) = filter.constant_predicate(pred) {
         let Type::Array { shape, .. } = inf.node_annotation(data).0 else {
             return None;
@@ -478,7 +475,7 @@ pub(crate) fn fixed_selectbins_count(
     let Dim::Static(count) = count else {
         return None;
     };
-    let reader = Filter::new(inf);
+    let reader = FixedReader::new(inf);
     let (edges, edges32) = reader.bin_edges(edges)?;
     if edges.len() != (count as usize).checked_add(1)? {
         return None;
@@ -510,21 +507,14 @@ pub(crate) fn fixed_real(inf: &Inferencer<'_, '_>, node: NodeId) -> Option<f64> 
     if inf.level < Level::Shape {
         return None;
     }
-    as_real(&Filter::new(inf).number(node, None, 0)?)
+    as_real(&FixedReader::new(inf).number(node, None, 0)?)
 }
 
-/// The `filter` call behind `node`, through refs to fixed bindings.
+/// The `filter` call behind a fixed binding or record field.
 fn fixed_filter_call(inf: &mut Inferencer<'_, '_>, node: NodeId, depth: u32) -> Option<Call> {
-    if depth > 64 {
-        return None;
-    }
-    match inf.module.node(node).clone() {
-        Node::Ref(r) if r.ns == RefNs::SelfMod => {
-            let rhs = inf.module.binding(inf.module.binding_by_name(r.name)?).rhs;
-            (inf.node_annotation(rhs).1 == Phase::Fixed).then_some(())?;
-            fixed_filter_call(inf, rhs, depth + 1)
-        }
-        Node::Call(c) if matches!(c.head, CallHead::Builtin(BuiltinId::Filter)) => Some(c),
+    let node = FixedReader::new(inf).container(node, depth)?;
+    match inf.module.node(node) {
+        Node::Call(c) if matches!(c.head, CallHead::Builtin(BuiltinId::Filter)) => Some(c.clone()),
         _ => None,
     }
 }
@@ -536,7 +526,7 @@ fn filter_value(inf: &mut Inferencer<'_, '_>, c: &Call, depth: u32) -> ConstEval
     let [pred, data] = *c.args else {
         return ConstEval::Dynamic;
     };
-    Filter::new(inf)
+    FixedReader::new(inf)
         .fold_kept(pred, data, Vec::new(), |mut kept, value| {
             kept.push(value);
             kept
@@ -546,9 +536,32 @@ fn filter_value(inf: &mut Inferencer<'_, '_>, c: &Call, depth: u32) -> ConstEval
         })
 }
 
-impl Filter<'_, '_, '_> {
-    // Resolve literal containers and record projections without observing the
-    // authored value of a promoted input.
+impl FixedReader<'_, '_, '_> {
+    // A promoted input replaces its authored value even if its phase is fixed.
+    fn binding(&self, name: Symbol) -> Option<NodeId> {
+        if self.inf.is_promoted_input(name) {
+            return None;
+        }
+        let module = &self.inf.module;
+        let rhs = module.binding(module.binding_by_name(name)?).rhs;
+        (self.inf.lookup_phase(rhs)? == Phase::Fixed).then_some(rhs)
+    }
+
+    fn field(&self, record: NodeId, field: &str, depth: u32) -> Option<NodeId> {
+        let module = &self.inf.module;
+        let record = self.container(record, depth + 1)?;
+        let Node::Call(c) = module.node(record) else {
+            return None;
+        };
+        if !is_builtin(self.inf, c, "record") || !c.args.is_empty() {
+            return None;
+        }
+        c.named
+            .iter()
+            .find(|a| module.resolve(a.name) == field)
+            .map(|a| a.value)
+    }
+
     fn container(&self, node: NodeId, depth: u32) -> Option<NodeId> {
         if depth > 64 || self.inf.is_substituted(node) {
             return None;
@@ -556,33 +569,22 @@ impl Filter<'_, '_, '_> {
         let module = &self.inf.module;
         match module.node(node) {
             Node::Ref(r) if r.ns == RefNs::SelfMod => {
-                if self.promoted.contains(&r.name) {
-                    return None;
-                }
-                let rhs = module.binding(module.binding_by_name(r.name)?).rhs;
-                (self.inf.node_annotation(rhs).1 == Phase::Fixed).then_some(())?;
-                self.container(rhs, depth + 1)
+                self.container(self.binding(r.name)?, depth + 1)
             }
-            Node::Call(c) if is_builtin(self.inf, c, "get") && c.named.is_empty() => {
-                let [record, field] = *c.args else {
+            Node::Call(c)
+                if matches!(c.head, CallHead::Builtin(BuiltinId::Get | BuiltinId::Get0))
+                    && c.named.is_empty() =>
+            {
+                let [record, key] = *c.args else {
                     return Some(node);
                 };
-                let Node::Lit(Scalar::Str(field)) = module.node(field) else {
+                let Node::Lit(Scalar::Str(field)) = module.node(key) else {
                     return Some(node);
                 };
-                let record = self.container(record, depth + 1)?;
-                let Node::Call(record) = module.node(record) else {
-                    return None;
-                };
-                if !is_builtin(self.inf, record, "record") || !record.args.is_empty() {
+                if self.inf.is_substituted(key) {
                     return None;
                 }
-                let value = record
-                    .named
-                    .iter()
-                    .find(|a| module.resolve(a.name) == &**field)?
-                    .value;
-                self.container(value, depth + 1)
+                self.container(self.field(record, field, depth)?, depth + 1)
             }
             _ => Some(node),
         }
