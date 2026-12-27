@@ -403,27 +403,28 @@ fn scan_in_a_broadcast_callable_keeps_its_state_frame() -> Result<(), Box<dyn st
         None,
         None,
     )?;
-    let outputs = [
-        query.compile(&EmitOptions::default())?,
-        query.compile_batched(
+    let single = query.compile(&EmitOptions::default())?.stablehlo;
+    let batched = query
+        .compile_batched(
             &EmitOptions::default(),
             &BatchSpec {
                 shape: vec![2, 3],
                 input_axes: vec![vec![Some(0), Some(1)]],
             },
-        )?,
-    ];
-    for export in outputs {
-        let loop_line = export
-            .stablehlo
+        )?
+        .stablehlo;
+    // Each mapped point has its own state and history. Batch axes come first.
+    for (module, state) in [
+        (single, "tensor<2xf32>, tensor<2x3xf32>"),
+        (batched, "tensor<2x3x2xf32>, tensor<2x3x2x3xf32>"),
+    ] {
+        let loop_line = module
             .lines()
             .find(|line| line.contains("stablehlo.while") && line.contains("tensor<3xf32>"))
             .expect("scan loop");
-        assert!(
-            loop_line.contains("tensor<2xf32>, tensor<2x3xf32>"),
-            "{loop_line}"
-        );
-        assert!(!export.stablehlo.contains("(tensor<2xf32>) -> tensor<f32>"));
+        assert!(loop_line.contains(state), "{loop_line}");
+        assert!(!module.contains("_cell("), "lane loop:\n{module}");
+        assert!(!module.contains("(tensor<2xf32>) -> tensor<f32>"));
     }
     Ok(())
 }

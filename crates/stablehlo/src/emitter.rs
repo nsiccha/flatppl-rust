@@ -5946,6 +5946,36 @@ impl<'m> Emitter<'m> {
             .tensor(id)
     }
 
+    /// The operand of the broadcast `id` for each input in `entries`, by keyword or position.
+    fn broadcast_operands(
+        &self,
+        id: NodeId,
+        entries: &[(Symbol, Ref)],
+        positional: &[NodeId],
+    ) -> Result<Vec<NodeId>, EmitError> {
+        let named = match self.m.node(id) {
+            Node::Call(c) => c.named.as_ref(),
+            _ => &[],
+        };
+        entries
+            .iter()
+            .enumerate()
+            .map(|(i, (input, _))| {
+                named
+                    .iter()
+                    .find(|n| n.kind == NamedKind::Kwarg && n.name == *input)
+                    .map(|n| n.value)
+                    .or_else(|| positional.get(i).copied())
+                    .ok_or_else(|| {
+                        EmitError::at(
+                            id,
+                            format!("broadcast: missing input '{}'", self.m.resolve(*input)),
+                        )
+                    })
+            })
+            .collect()
+    }
+
     /// [`Emitter::lower_broadcast_userfn`] for any result structure: a callable
     /// returning a record gives a table, one column per field (spec §03
     /// "Tables").
@@ -5956,31 +5986,12 @@ impl<'m> Emitter<'m> {
         positional_rest: &[NodeId],
     ) -> Result<sequences::Components, EmitError> {
         let (body, entries) = self.callable_parts(fn_id)?;
-        let kwargs: Vec<_> = match self.m.node(id) {
-            Node::Call(c) => c
-                .named
-                .iter()
-                .filter(|n| n.kind == NamedKind::Kwarg)
-                .map(|n| (n.name, n.value))
-                .collect(),
-            _ => Vec::new(),
-        };
+        let operands = self.broadcast_operands(id, &entries, positional_rest)?;
         let mut args = Vec::with_capacity(entries.len());
         let mut types = Vec::with_capacity(entries.len());
         let mut mapped = Vec::with_capacity(entries.len());
         let mut leaves = Vec::new();
-        for (i, (param, _)) in entries.iter().enumerate() {
-            let arg = kwargs
-                .iter()
-                .find(|(name, _)| name == param)
-                .map(|(_, value)| *value)
-                .or_else(|| positional_rest.get(i).copied())
-                .ok_or_else(|| {
-                    EmitError::at(
-                        id,
-                        format!("broadcast: missing input '{}'", self.m.resolve(*param)),
-                    )
-                })?;
+        for arg in operands {
             let mut parts = self.lower_components(arg)?;
             let is_collection = !matches!(self.type_of(arg), Some(Type::Record(_)));
             let item_type = self.sequence_item_type(arg)?;
