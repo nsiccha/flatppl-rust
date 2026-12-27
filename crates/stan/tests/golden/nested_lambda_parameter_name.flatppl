@@ -1,0 +1,6 @@
+flatppl_compat = "0.1"
+u = draw(iid(Normal(0.0, 1.0), 4))
+cell(x) = sum(broadcast(x -> ifelse(x <= 0.5, x, 2.0 * x), x))
+obs = draw(Normal(cell(u), 1.0))
+L = likelihoodof(kernelof(record(obs = obs), u = u), record(obs = 0.5))
+post = bayesupdate(L, lawof(record(u = u)))
