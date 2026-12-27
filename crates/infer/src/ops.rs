@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use flatppl_core::{BuiltinId, CatalogueId, ConstRef, DistId};
 use flatppl_core::{
     Call, CallHead, Dim, Idx, Inputs, Mass, Node, NodeId, Phase, Ref, RefNs, Scalar, ScalarType,
-    Symbol, Type, ValueSet, Variance,
+    Symbol, Type, ValueSet, Variance, graph,
 };
 
 use crate::Level;
@@ -6458,61 +6458,28 @@ fn likelihood_of_kernel(
     }
 }
 
-/// Recover the obstype for a kernel that came from `disintegrate`. The
-/// desugaring of `fk, prior = disintegrate(sel, joint)` produces
-/// `fk = get(__synth, 1)` where `__synth` is bound to the `disintegrate`
-/// call. We follow the `get` → ref → `disintegrate` chain and re-derive the
-/// SELECTED-variate record (the mirror of `disintegrate_type`'s complement
-/// computation, but keeping the selected fields instead of the complement).
-/// Returns `None` when the chain is absent or the joint is not a record-domain
-/// measure with a static selector (honest — never fabricates a type).
-fn disintegrate_kernel_obstype(inf: &mut Inferencer<'_, '_>, mut node: NodeId) -> Option<Type> {
-    // Follow any self-module refs on the kernel node.
-    loop {
-        match inf.module.node(node) {
-            Node::Ref(r) if r.ns == RefNs::SelfMod => {
-                let b = inf.module.binding_by_name(r.name)?;
-                node = inf.module.binding(b).rhs;
-            }
-            _ => break,
-        }
+/// Recover the selector and joint behind a projection of the
+/// `(kernel, marginal)` pair, including the binding made by destructuring.
+fn disintegrate_args(inf: &Inferencer<'_, '_>, tuple: NodeId) -> Option<(NodeId, NodeId)> {
+    let (node, _) = graph::resolve_ref(inf.module, tuple);
+    let call = graph::expect_call(inf.module, node, BuiltinId::Disintegrate)?;
+    match *call.args {
+        [selector, joint] => Some((selector, joint)),
+        _ => None,
     }
-    // Expect: `get(<tuple_ref>, 1)` — the first component of the disintegrate
-    // tuple (1-based index). The second component is the marginal.
-    let Node::Call(get_call) = inf.module.node(node).clone() else {
+}
+
+/// The first part of a disintegration is the kernel over the selected fields.
+fn disintegrate_kernel_obstype(inf: &mut Inferencer<'_, '_>, node: NodeId) -> Option<Type> {
+    let (node, _) = graph::resolve_ref(inf.module, node);
+    let get = graph::expect_call(inf.module, node, BuiltinId::Get)?;
+    let [tuple, index] = *get.args else {
         return None;
     };
-    if !matches!(get_call.head, CallHead::Builtin(BuiltinId::Get)) {
+    if !matches!(inf.module.node(index), Node::Lit(Scalar::Int(1))) {
         return None;
     }
-    // arg[0] = tuple ref, arg[1] = index literal 1 (1-based first component)
-    let (tuple_arg, idx_arg) = (
-        get_call.args.first().copied()?,
-        get_call.args.get(1).copied()?,
-    );
-    if !matches!(inf.module.node(idx_arg), Node::Lit(Scalar::Int(1))) {
-        return None;
-    }
-    // Follow the tuple ref to the disintegrate call.
-    let mut tuple_node = tuple_arg;
-    loop {
-        match inf.module.node(tuple_node) {
-            Node::Ref(r) if r.ns == RefNs::SelfMod => {
-                let b = inf.module.binding_by_name(r.name)?;
-                tuple_node = inf.module.binding(b).rhs;
-            }
-            _ => break,
-        }
-    }
-    let Node::Call(dis_call) = inf.module.node(tuple_node).clone() else {
-        return None;
-    };
-    if !matches!(dis_call.head, CallHead::Builtin(BuiltinId::Disintegrate)) {
-        return None;
-    }
-    // Recover the selector field names (arg[0]) and the joint's record domain (arg[1]).
-    let sel_node = *dis_call.args.first()?;
-    let joint_node = *dis_call.args.get(1)?;
+    let (sel_node, joint_node) = disintegrate_args(inf, tuple)?;
     let sel = selector_field_names(inf, sel_node)?;
     let joint_ty = inf.lookup_type(joint_node)?.clone();
     let domain = match &joint_ty {
@@ -11903,6 +11870,17 @@ pub(crate) fn call_valueset(
         BuiltinId::Lawof => args
             .first()
             .map_or(ValueSet::Unknown, |(n, _, _)| inf.lookup_valueset(*n)),
+        BuiltinId::Restrict => args.first().map_or(ValueSet::Unknown, |(joint, ..)| {
+            marginal_support(inf.lookup_valueset(*joint), ty)
+        }),
+        // A tuple has no value set (§04). Only its second component, the
+        // marginal, is measure-typed for either spelling of tuple access.
+        BuiltinId::Get | BuiltinId::Get0 if matches!(ty, Type::Measure { .. }) => args
+            .first()
+            .and_then(|(tuple, ..)| disintegrate_args(inf, *tuple))
+            .map_or(ValueSet::Unknown, |(_, joint)| {
+                marginal_support(inf.lookup_valueset(joint), ty)
+            }),
         // `relabel` renames the variate's entries without moving any (§04
         // "Interface adaptation"): the operand's set, with the new field names.
         BuiltinId::Relabel => relabel_valueset(inf, args),
@@ -12147,6 +12125,36 @@ fn support_or_natural(inf: &Inferencer<'_, '_>, node: NodeId, ty: &Type) -> Valu
     match inf.lookup_valueset(node) {
         ValueSet::Unknown | ValueSet::Deferred => ValueSet::natural_of(ty),
         set => set,
+    }
+}
+
+/// §06: restriction reweights the marginal, so both keep the joint's
+/// constraints on the remaining fields. The type rule already determined
+/// which fields remain and their order. A table repeats the projected row.
+fn marginal_support(joint: ValueSet, ty: &Type) -> ValueSet {
+    let Type::Measure { domain, .. } = ty else {
+        return ValueSet::Unknown;
+    };
+    let (record, fields, rows) = match (joint, domain.as_ref()) {
+        (set, Type::Record(fields)) => (set, fields, None),
+        (ValueSet::CartPow(row, n), Type::Table { columns, .. }) => (*row, columns, Some(n)),
+        _ => return ValueSet::Unknown,
+    };
+    let ValueSet::RecordSet(parts) = record else {
+        return ValueSet::Unknown;
+    };
+    let mut sets: HashMap<_, _> = parts.into_vec().into_iter().collect();
+    let mut kept = Vec::with_capacity(fields.len());
+    for (name, _) in fields {
+        let Some(set) = sets.remove(name) else {
+            return ValueSet::Unknown;
+        };
+        kept.push((*name, set));
+    }
+    let projected = ValueSet::RecordSet(kept.into());
+    match rows {
+        Some(n) => ValueSet::CartPow(Box::new(projected), n),
+        None => projected,
     }
 }
 
