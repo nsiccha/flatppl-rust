@@ -89,6 +89,66 @@ fn a_posterior_keeps_its_prior_support() {
     );
 }
 
+#[test]
+fn conditioning_keeps_the_unobserved_fields_in_joint_order() {
+    let mut m = infer(
+        r#"
+s ~ Exponential(1.0)
+y ~ Normal(s, 1.0)
+p ~ Beta(2.0, 3.0)
+z ~ Normal(p, s)
+model = lawof(record(s = s, y = y, p = p, z = z))
+data = record(z = 0.1, y = 0.5)
+conditioned = restrict(model, data)
+K, prior = disintegrate(["z", "y"], model)
+updated = bayesupdate(likelihoodof(K, data), prior)
+"#,
+    );
+    for name in ["conditioned", "prior", "updated"] {
+        assert_eq!(
+            support(&mut m, name),
+            "cartprod(s = nonnegreals, p = unitinterval)",
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn disintegration_projects_only_the_marginal_of_an_aliased_pair() {
+    let mut m = infer(
+        r#"
+model = joint(obs = Normal(0.0, 1.0), w = Dirichlet([1.0, 2.0, 3.0]))
+pair = disintegrate("obs", model)
+alias = pair
+kernel = get(alias, 1)
+one_based = get(alias, 2)
+zero_based = get0(alias, 1)
+selector = "obs"
+other, unresolved = disintegrate(selector, model)
+"#,
+    );
+    for name in ["one_based", "zero_based"] {
+        assert_eq!(support(&mut m, name), "cartprod(w = stdsimplex(3))");
+    }
+    // Neither tuple nor kernel has a set, and a deferred complement
+    // (non-literal selector) cannot pick any fields yet.
+    for name in ["pair", "kernel", "unresolved"] {
+        assert_eq!(support(&mut m, name), "unknown");
+    }
+}
+
+#[test]
+fn restricting_table_columns_keeps_the_row_support_and_count() {
+    let mut m = infer(
+        "rows = iid(joint(s = Exponential(1.0), obs = Normal(0.0, 1.0)), 3)\n\
+         conditioned = restrict(rows, record(obs = [1.0, 2.0, 3.0]))",
+    );
+    assert_eq!(
+        support(&mut m, "conditioned"),
+        "cartpow(cartprod(s = nonnegreals), 3)"
+    );
+}
+
 const COMBINATORS: &str = r#"
 a = Exponential(rate = 1.0)
 b = Beta(2.0, 3.0)
