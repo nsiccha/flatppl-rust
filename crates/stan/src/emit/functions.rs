@@ -323,20 +323,10 @@ impl<'m> Emitter<'m> {
         entries: &[(Symbol, Ref)],
         arg_tys: &[Type],
     ) -> Result<HashMap<NodeId, Type>> {
-        let mut seeds = Vec::new();
-        let mut stack = vec![body];
-        let mut seen = HashSet::new();
-        while let Some(id) = stack.pop() {
-            if !seen.insert(id) {
-                continue;
-            }
-            if let Node::Ref(r) = self.m.node(id)
-                && let Some(k) = entries.iter().position(|(_, e)| e == r)
-            {
-                seeds.push((id, arg_tys[k].clone()));
-            }
-            self.m.for_each_child(id, |c| stack.push(c));
-        }
+        let mut seeds: Vec<_> = flatppl_core::graph::input_reads(self.m, body, entries)
+            .into_iter()
+            .map(|(id, k)| (id, arg_tys[k].clone()))
+            .collect();
         // A module-binding input is seeded at its right-hand side, as infer
         // seeds a call's body: the bindings that read it are typed at the
         // argument too.

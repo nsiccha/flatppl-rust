@@ -410,6 +410,7 @@ impl Emitter<'_> {
         // A body can reach a scan through a self-reference. Its call frame
         // must retain the mapped arguments while that binding is lowered.
         let call_frame = std::mem::replace(&mut self.call_frame, self.broadcast_frame.clone());
+        let reads = flatppl_core::graph::input_reads(self.m, body, entries);
         let mut dependent = HashMap::new();
         let mut stack = vec![(body, false)];
         while let Some((node, ready)) = stack.pop() {
@@ -425,9 +426,7 @@ impl Emitter<'_> {
             {
                 children.push(self.m.binding(binding).rhs);
             }
-            if let Node::Ref(reference) = self.m.node(node)
-                && let Some(index) = entries.iter().position(|(_, r)| r == reference)
-            {
+            if let Some(&index) = reads.get(&node) {
                 dependent.insert(node, true);
                 self.scoped_inputs.insert(node, types[index].clone());
                 self.memo.remove(&node);

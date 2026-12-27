@@ -1,11 +1,11 @@
 //! Build and rewrite the binding graph of a module.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::ty::{VariateKind, variate_kind};
 use crate::{
-    BindingId, BuiltinId, Call, CallHead, MemberId, MemberRef, Module, NamedArg, NamedKind, Node,
-    NodeId, Ref, RefNs, StdModule, Symbol,
+    BindingId, BuiltinId, Call, CallHead, Inputs, MemberId, MemberRef, Module, NamedArg, NamedKind,
+    Node, NodeId, Ref, RefNs, StdModule, Symbol,
 };
 
 /// Follow `(%ref self x)` indirection through every bare-name alias: return the
@@ -59,6 +59,61 @@ pub fn resolve_ref_one(m: &Module, id: NodeId) -> (NodeId, Option<BindingId>) {
         return (m.binding(bid).rhs, Some(bid));
     }
     (id, None)
+}
+
+/// The references in `body` that read one of a callable's `inputs`, each with the index
+/// of that input. References to other bindings are followed to their right-hand sides.
+///
+/// §04 "Placeholder variables" scopes an input to the nearest enclosing reification that
+/// declares it. A reference inside a nested reification with an equal input reads that
+/// callable's input, so it is not in the result.
+pub fn input_reads(m: &Module, body: NodeId, inputs: &[(Symbol, Ref)]) -> HashMap<NodeId, usize> {
+    let mut reads = HashMap::new();
+    // A scope marks the inputs that no reification on the path from `body` declares again.
+    let mut scopes = vec![vec![true; inputs.len()]];
+    let mut seen = HashSet::new();
+    let mut pending = vec![(body, 0)];
+    while let Some((id, mut scope)) = pending.pop() {
+        if !seen.insert((id, scope)) {
+            continue;
+        }
+        match m.node(id) {
+            Node::Ref(reference) => {
+                if let Some(index) = inputs.iter().position(|(_, input)| input == reference) {
+                    if scopes[scope][index] {
+                        reads.insert(id, index);
+                    }
+                } else if let (rhs, Some(_)) = resolve_ref_one(m, id) {
+                    pending.push((rhs, scope));
+                }
+            }
+            Node::Call(call) => {
+                let nested = match &call.inputs {
+                    Some(Inputs::Spec(entries)) if call.is_reification() => entries.as_ref(),
+                    Some(Inputs::Auto) if call.is_reification() => {
+                        m.auto_inputs_of(id).unwrap_or_default()
+                    }
+                    _ => &[],
+                };
+                if !nested.is_empty() {
+                    let active: Vec<_> = inputs
+                        .iter()
+                        .zip(&scopes[scope])
+                        .map(|((_, input), &active)| {
+                            active && !nested.iter().any(|(_, target)| target == input)
+                        })
+                        .collect();
+                    scope = scopes.iter().position(|s| *s == active).unwrap_or_else(|| {
+                        scopes.push(active);
+                        scopes.len() - 1
+                    });
+                }
+                m.for_each_child(id, |child| pending.push((child, scope)));
+            }
+            _ => {}
+        }
+    }
+    reads
 }
 
 /// Is `node` exactly the boundary-input reference `(%ref self|%local input)` —
