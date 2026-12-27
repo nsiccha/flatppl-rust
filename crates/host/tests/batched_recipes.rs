@@ -107,3 +107,57 @@ outputs=sum(builtin_logdensityof.(Categorical0,broadcast(record,p=rows),[2,2,4,0
     assert!(!gpu.contains("\"stablehlo.case\""));
     Ok(())
 }
+
+#[test]
+fn scanned_steps_map_helpers_that_multiply() -> Result<(), Box<dyn std::error::Error>> {
+    // The body of a mapped helper is typed at the arguments of its call. The name of its
+    // parameter, `$`, does not matter, even when the step uses the same one.
+    let vectors = "u = elementof(cartpow(cartpow(reals, 2), 3))\n";
+    let cells = "u = elementof(cartpow(cartpow(cartpow(reals, 2), 2), 3))\n";
+    let scalars = "u = elementof(cartpow(reals, 3))\n";
+    for (input, functions) in [
+        (vectors, "h($) = 2.0 * $\nstep(x, y) = x + sum(h.(y))\n"),
+        (vectors, "h($) = 2.0 * $\nstep(y, x) = y + sum(h.(x))\n"),
+        (cells, "h($) = sum(2.0 * $)\nstep(y, x) = y + sum(h.(x))\n"),
+        (
+            scalars,
+            "h($) = 2.0 * $\nstep(x, y) = x + y * sum(h.([1.0, 2.0]))\n",
+        ),
+        (
+            vectors,
+            "h(k, $) = sum(k * $)\nstep(x, y) = 0.5 * x + h(x + 1.0, y)\n",
+        ),
+        (
+            vectors,
+            "h($) = exp($) + 0.25\nstep(x, y) = x + sum(h.(y))\n",
+        ),
+        (
+            vectors,
+            "h($, k) = k * $\nstep(x, y) = x + sum(broadcast(h, k = 3.0, $ = y))\n",
+        ),
+        (
+            cells,
+            "g($) = 2.0 * $\nh(b) = sum(g.(b)) * b[1]\nstep(x, y) = x + sum(h.(y))\n",
+        ),
+    ] {
+        let source = format!("{input}{functions}inputs = (u)\noutputs = sum(scan(step, 0.0, u))\n");
+        let distinct = batched(&source.replace('$', "a"), &EmitOptions::default())?;
+        let shared = batched(&source.replace('$', "y"), &EmitOptions::default())?;
+        assert!(
+            !distinct.contains("_cell("),
+            "lane loop:\n{functions}{distinct}"
+        );
+        assert_eq!(distinct, shared, "{functions}");
+    }
+    Ok(())
+}
+
+#[test]
+fn mapped_matrix_products_keep_the_lane_loop() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "u = elementof(cartpow(cartpow(reals, 2), 3))\nh($) = sum($ * $)\nstep(y, x) = y + sum(h.([rowstack([x, x])]))\ninputs = (u)\noutputs = sum(scan(step, 0.0, u))\n";
+    for name in ["a", "y"] {
+        let module = batched(&source.replace('$', name), &EmitOptions::default())?;
+        assert!(module.contains("_cell("), "{name}:\n{module}");
+    }
+    Ok(())
+}

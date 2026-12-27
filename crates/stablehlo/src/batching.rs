@@ -3,12 +3,31 @@
 //! array. Nesting survives independently of MLIR's flattened tensor shape.
 
 use super::*;
-use flatppl_core::Idx;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Axes {
     pub batch: usize,
     pub layers: Vec<usize>,
+}
+
+/// The callable inputs visible at one point of [`Emitter::can_tensorize_call`].
+#[derive(Default)]
+struct CallScope {
+    /// Inputs of every enclosing callable.
+    bound: Vec<Ref>,
+    /// The type of each reference that reads one of them.
+    inputs: HashMap<NodeId, Type>,
+    /// Types inferred for the innermost body with those inputs.
+    types: HashMap<NodeId, Type>,
+}
+
+/// The type of one item of a mapped or scanned collection. Other values stay whole.
+fn item_type(ty: &Type) -> Type {
+    match ty {
+        Type::Array { elem, .. } | Type::TVector { elem, .. } => (**elem).clone(),
+        Type::Table { columns, .. } => Type::Record(columns.clone()),
+        ty => ty.clone(),
+    }
 }
 
 pub(super) fn shape(ty: &MlirTy) -> &[Option<u64>] {
@@ -30,17 +49,53 @@ pub(super) fn tensor(dims: Vec<Option<u64>>) -> MlirTy {
 impl Emitter<'_> {
     /// Whether reachable operations have a tensor lowering over host batch axes.
     /// Other programs retain their scalar lowering inside a device-side map.
-    pub fn can_tensorize_call(&self, outputs: &[NodeId]) -> bool {
-        self.can_tensorize_nodes(outputs, &[], &HashMap::new())
+    pub fn can_tensorize_call(&mut self, outputs: &[NodeId]) -> bool {
+        let mut module = self.inference_module.take();
+        let result = self.can_tensorize_nodes(outputs, &CallScope::default(), &mut module);
+        self.inference_module = module;
+        result
+    }
+
+    /// [`Emitter::can_tensorize_call`] for a callable body whose inputs have the types in
+    /// `arguments`. A callable has no types of its own: each use types its body again.
+    fn can_tensorize_body(
+        &self,
+        body: NodeId,
+        entries: &[(Symbol, Ref)],
+        arguments: &[Type],
+        scope: &CallScope,
+        module: &mut Option<Module>,
+    ) -> bool {
+        let mut inputs = scope.inputs.clone();
+        for (node, index) in flatppl_core::graph::input_reads(self.m, body, entries) {
+            inputs.insert(node, arguments[index].clone());
+        }
+        let seeds = inputs
+            .iter()
+            .map(|(&node, ty)| (node, ty.clone()))
+            .collect::<Vec<_>>();
+        let (types, _) = flatppl_infer::infer_expression(
+            module.get_or_insert_with(|| self.m.clone()),
+            body,
+            &seeds,
+        );
+        let mut bound = scope.bound.clone();
+        bound.extend(entries.iter().map(|(_, r)| *r));
+        let scope = CallScope {
+            bound,
+            inputs,
+            types,
+        };
+        self.can_tensorize_nodes(&[body], &scope, module)
     }
 
     fn can_tensorize_nodes(
         &self,
         outputs: &[NodeId],
-        bound: &[Ref],
-        types: &HashMap<NodeId, Type>,
+        scope: &CallScope,
+        module: &mut Option<Module>,
     ) -> bool {
-        let type_of = |id| types.get(&id).or_else(|| self.type_of(id));
+        let type_of = |id| scope.types.get(&id).or_else(|| self.type_of(id));
         let mut pending = outputs.to_vec();
         let mut seen = HashSet::new();
         while let Some(id) = pending.pop() {
@@ -48,7 +103,7 @@ impl Emitter<'_> {
                 continue;
             }
             match self.m.node(id) {
-                Node::Ref(r) if bound.contains(r) => {}
+                Node::Ref(r) if scope.bound.contains(r) => {}
                 Node::Ref(r) if r.ns == RefNs::SelfMod => {
                     let Some(binding) = self.m.binding_by_name(r.name) else {
                         return false;
@@ -73,57 +128,55 @@ impl Emitter<'_> {
                         {
                             return false;
                         }
-                        let item = |ty: &Type| match ty {
-                            Type::Array { elem, .. } | Type::TVector { elem, .. } => {
-                                (**elem).clone()
-                            }
-                            Type::Table { columns, .. } => Type::Record(columns.clone()),
-                            ty => ty.clone(),
-                        };
                         let Some(state) = type_of(id) else {
                             return false;
                         };
                         // The step reads an element of `xs`, then `p` whole.
-                        let mut arguments = vec![item(state)];
+                        let mut arguments = vec![item_type(state)];
                         for (i, sequence) in sequences.iter().enumerate() {
                             let Some(input) = type_of(*sequence) else {
                                 return false;
                             };
-                            arguments.push(if i == 0 { item(input) } else { input.clone() });
+                            arguments.push(if i == 0 {
+                                item_type(input)
+                            } else {
+                                input.clone()
+                            });
                         }
-                        let mut seeds = types.clone();
-                        for i in 0..self.m.node_count() {
-                            let node = NodeId::from_usize(i);
-                            if let Node::Ref(r) = self.m.node(node)
-                                && let Some(index) = entries.iter().position(|(_, arg)| arg == r)
-                            {
-                                seeds.insert(node, arguments[index].clone());
-                            }
-                        }
-                        let mut module = self.m.clone();
-                        let (types, _) = flatppl_infer::infer_expression(
-                            &mut module,
-                            body,
-                            &seeds.into_iter().collect::<Vec<_>>(),
-                        );
-                        let mut scope = bound.to_vec();
-                        scope.extend(entries.iter().map(|(_, r)| *r));
-                        if !self.can_tensorize_nodes(&[body], &scope, &types) {
+                        if !self.can_tensorize_body(body, &entries, &arguments, scope, module) {
                             return false;
                         }
                         pending.push(*init);
                         pending.extend(sequences.iter().copied());
                         continue;
                     }
-                    if name == "mul" && !matches!(type_of(id), Some(Type::Scalar(_))) {
+                    // A mapped function reads one item of each argument. Without the
+                    // argument types, its body is checked below as part of this scope.
+                    if name == "broadcast"
+                        && let [function, positional @ ..] = call.args.as_ref()
+                        && let Ok((body, entries)) = self.callable_parts(*function)
+                        && let Ok(operands) = self.broadcast_operands(id, &entries, positional)
+                        && let Some(arguments) = operands
+                            .iter()
+                            .map(|&operand| type_of(operand).map(item_type))
+                            .collect::<Option<Vec<_>>>()
+                    {
+                        if !self.can_tensorize_body(body, &entries, &arguments, scope, module) {
+                            return false;
+                        }
+                        pending.extend(operands);
+                        continue;
+                    }
+                    // `*` is elementwise when an operand is a scalar. The matrix and
+                    // vector products keep the scalar lowering.
+                    let is_scalar = |id| matches!(type_of(id), Some(Type::Scalar(_)));
+                    if name == "mul"
+                        && !is_scalar(id)
+                        && !call.args.iter().any(|&operand| is_scalar(operand))
+                    {
                         return false;
                     }
-                    if name == "in"
-                        && !call
-                            .args
-                            .first()
-                            .is_some_and(|&point| matches!(type_of(point), Some(Type::Scalar(_))))
-                    {
+                    if name == "in" && !call.args.first().is_some_and(|&point| is_scalar(point)) {
                         return false;
                     }
                     if matches!(name, "get" | "get0")
