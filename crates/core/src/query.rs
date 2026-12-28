@@ -1,6 +1,8 @@
 //! The declared input boundary of a FlatPPL query.
 
-use crate::{BindingId, CallHead, Module, Node, NodeId, Ref, RefNs, Scalar, Symbol, Type};
+use crate::{
+    BindingId, CallHead, Idx, Inputs, Module, Node, NodeId, Ref, RefNs, Scalar, Symbol, Type,
+};
 use std::collections::HashSet;
 
 /// A component that the query ABI binds to its own value.
@@ -58,6 +60,24 @@ pub fn promoted_input_names(m: &Module) -> HashSet<Symbol> {
             _ => None,
         })
         .flat_map(|name| m.alias_chain(name))
+        .collect()
+}
+
+/// Return every binding that a function or kernel lists as an input. A call
+/// replaces its value inside that callable's body (spec §04 "Specifying
+/// reification boundaries").
+pub fn callable_input_names(m: &Module) -> HashSet<Symbol> {
+    (0..m.node_count())
+        .filter_map(|index| match m.node(Idx::from_usize(index)) {
+            Node::Call(call) if call.is_reification() => match &call.inputs {
+                Some(Inputs::Spec(entries)) => Some(entries),
+                _ => None,
+            },
+            _ => None,
+        })
+        .flatten()
+        .filter(|(_, target)| target.ns == RefNs::SelfMod)
+        .map(|(_, target)| target.name)
         .collect()
 }
 

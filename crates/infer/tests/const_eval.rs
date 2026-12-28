@@ -230,6 +230,116 @@ fn conditional_sizes_preserve_the_fixed_value_boundary() {
     );
 }
 
+/// A name stands for its value (§04), so a size bound first equals the size
+/// written inline. A shape observer is known from the type of a parametric
+/// input (§17.1).
+#[test]
+fn a_size_reads_through_the_name_of_a_known_length() {
+    for (bindings, size, dims) in [
+        ("n = lengthof(v)", "n", "5"),
+        ("n = lengthof(v)", "div(n + 1, 2)", "3"),
+        ("n = lengthof(v) - 2\nm = n", "m", "3"),
+        ("s = sizeof(A)", "s", "3 7"),
+        ("s = sizeof(A)", "s[2]", "7"),
+        ("d = record(n = lengthof(v), p = 2)", "[d.n, d.p]", "5 2"),
+        ("n = lengthof(v)\nshort = n < 5", "ifelse(short, 2, 4)", "4"),
+    ] {
+        let src = format!(
+            "v = elementof(cartpow(reals, 5))\nA = elementof(cartpow(reals, [3, 7]))\n\
+             {bindings}\nx = zeros({size})"
+        );
+        let out = ir_at(&src, Level::Shape);
+        let rank = dims.split(' ').count();
+        assert!(
+            out.contains(&format!(
+                "(%bind x (%meta ((%array {rank} ({dims}) (%scalar real))"
+            )),
+            "{bindings}: {size} should have extents {dims}, got:\n{out}"
+        );
+        assert!(diags_at(&src, Level::Shape).is_empty(), "{bindings}");
+    }
+}
+
+/// The caller's value replaces a named length, as an input of the module, a function
+/// or a kernel (§04). The authored length 5 must not survive there, directly or
+/// through another name, and must not refuse an observation of another length.
+#[test]
+fn a_replaced_named_length_does_not_keep_its_authored_value() {
+    let src = "v = elementof(cartpow(reals, 5))\nn = lengthof(v)\ninputs = (v, n)\nx = zeros(n)";
+    let out = ir_at(src, Level::Shape);
+    assert!(
+        out.contains("(%bind x (%meta ((%array 1 (%dynamic) (%scalar real))"),
+        "{out}"
+    );
+    assert!(diags_at(src, Level::Shape).is_empty());
+
+    let src = "v = elementof(cartpow(reals, 5))\nn = lengthof(v)\n\
+               m = n - 1\nf = functionof(zeros([n, m]), n = n)\nx = f(3)";
+    let out = ir_at(src, Level::Shape);
+    assert!(
+        ["3 2", "%dynamic %dynamic"]
+            .iter()
+            .any(|dims| out.contains(&format!(
+                "(%bind x (%meta ((%array 2 ({dims}) (%scalar real))"
+            ))),
+        "{out}"
+    );
+    assert!(diags_at(src, Level::Shape).is_empty());
+
+    for size in ["n", "m"] {
+        let src = format!(
+            "v = elementof(cartpow(reals, 5))\nn = lengthof(v)\nm = n + 0\nmu = elementof(reals)\n\
+             b = draw(iid(Normal(mu, 1.0), {size}))\n\
+             K = kernelof(record(b = b), n = n, mu = mu)\n\
+             L = likelihoodof(K, record(b = [0.9, 1.1, 0.3]))\n\
+             lp = logdensityof(L, record(n = 3, mu = 0.5))"
+        );
+        let ds = diags_at(&src, Level::Shape);
+        assert!(ds.is_empty(), "{size}: {ds:?}");
+    }
+}
+
+/// A named size that depends on a runtime value stays unknown without a
+/// diagnostic, also when the expression contains an unsupported operation.
+#[test]
+fn a_varying_named_size_stays_dynamic() {
+    for size in [
+        "k",
+        "min(lengthof(v), k)",
+        "lengthof(v) + k",
+        "k + pow(6, 2)",
+        "ifelse(k < 2, 3, 4)",
+    ] {
+        let src = format!(
+            "v = elementof(cartpow(reals, 5))\nk = elementof(posintegers)\n\
+             n = {size}\nx = zeros(n)"
+        );
+        let out = ir_at(&src, Level::Shape);
+        assert!(
+            out.contains("(%bind x (%meta ((%array 1 (%dynamic) (%scalar real))"),
+            "{size}: {out}"
+        );
+        let ds = diags_at(&src, Level::Shape);
+        assert!(ds.is_empty(), "{size}: {ds:?}");
+    }
+}
+
+/// Each name in this chain reads the previous one twice. The walk ends at the first
+/// varying operand, so the work grows with the chain and not with its 2^30 paths.
+#[test]
+fn a_chain_of_varying_names_is_read_once_per_level() {
+    let mut src = "k0 = elementof(posintegers)\n".to_string();
+    for i in 1..=30 {
+        src.push_str(&format!("k{i} = k{0} + k{0}\n", i - 1));
+    }
+    src.push_str("x = zeros(k30)");
+    let out = ir_at(&src, Level::Shape);
+    assert!(
+        out.contains("(%bind x (%meta ((%array 1 (%dynamic) (%scalar real))"),
+        "{out}"
+    );
+}
+
 /// An extremum of a size that varies between evaluations stays `%dynamic` with
 /// no diagnostic, whichever operand is fixed.
 #[test]
