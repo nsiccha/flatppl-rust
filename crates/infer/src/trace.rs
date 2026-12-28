@@ -37,6 +37,7 @@ enum Work {
 /// Mutable annotations belong to one substitution context, not to the graph.
 struct Scope {
     promoted_inputs: OnceCell<HashSet<Symbol>>,
+    callable_inputs: Rc<OnceCell<HashSet<Symbol>>>,
     diags: Vec<Diagnostic>,
     inferred: HashMap<NodeId, (Type, Phase)>,
     vsets: HashMap<NodeId, ValueSet>,
@@ -223,6 +224,8 @@ pub(crate) struct Inferencer<'m, 's> {
     pub(crate) module: &'m mut Module,
     // Collect the query boundary only when a fixed-value read follows a name.
     promoted_inputs: OnceCell<HashSet<Symbol>>,
+    // One module's bodies share the scan for the names its callables replace.
+    callable_inputs: Rc<OnceCell<HashSet<Symbol>>>,
     pub(crate) level: Level,
     pub(crate) concrete_empty_axes: bool,
     body_memos: BodyMemos,
@@ -329,6 +332,7 @@ impl<'m, 's> Inferencer<'m, 's> {
         Inferencer {
             module,
             promoted_inputs: OnceCell::new(),
+            callable_inputs: Rc::default(),
             level,
             concrete_empty_axes: false,
             session,
@@ -365,6 +369,7 @@ impl<'m, 's> Inferencer<'m, 's> {
     fn suspend_scope(&mut self) -> Scope {
         Scope {
             promoted_inputs: std::mem::take(&mut self.promoted_inputs),
+            callable_inputs: std::mem::take(&mut self.callable_inputs),
             diags: std::mem::take(&mut self.diags),
             inferred: std::mem::take(&mut self.inferred),
             vsets: std::mem::take(&mut self.vsets),
@@ -381,6 +386,7 @@ impl<'m, 's> Inferencer<'m, 's> {
 
     fn restore_scope(&mut self, scope: Scope) {
         self.promoted_inputs = scope.promoted_inputs;
+        self.callable_inputs = scope.callable_inputs;
         self.diags = scope.diags;
         self.inferred = scope.inferred;
         self.vsets = scope.vsets;
@@ -832,6 +838,13 @@ impl<'m, 's> Inferencer<'m, 's> {
     pub(crate) fn is_promoted_input(&self, name: Symbol) -> bool {
         self.promoted_inputs
             .get_or_init(|| flatppl_core::query::promoted_input_names(self.module))
+            .contains(&name)
+    }
+
+    /// Whether some function or kernel of this module lists the binding as an input.
+    pub(crate) fn is_callable_input(&self, name: Symbol) -> bool {
+        self.callable_inputs
+            .get_or_init(|| flatppl_core::query::callable_input_names(self.module))
             .contains(&name)
     }
 
@@ -1456,6 +1469,7 @@ impl<'m, 's> Inferencer<'m, 's> {
     ) {
         let scope = self.suspend_scope();
         self.seed_inputs(&seeds);
+        self.callable_inputs = Rc::clone(&scope.callable_inputs);
         // A same-module body remains inside the enclosing reification boundary.
         // New arguments override inherited substitutions at the same node.
         for (&node, annotation) in &scope.seeds {

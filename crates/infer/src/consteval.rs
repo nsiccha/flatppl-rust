@@ -238,16 +238,12 @@ fn eval_all(
 }
 
 fn binary(inf: &mut Inferencer<'_, '_>, c: &Call, depth: u32, op: &str) -> ConstEval {
-    let (Some(&a), Some(&b)) = (c.args.first(), c.args.get(1)) else {
-        return ConstEval::Dynamic;
-    };
-    match (const_eval(inf, a, depth + 1), const_eval(inf, b, depth + 1)) {
-        (ConstEval::Val(x), ConstEval::Val(y)) => {
-            eval_binary(op, &x, &y).map_or(ConstEval::Dynamic, ConstEval::Val)
-        }
-        // `Dynamic` dominates `Gap`.
-        (ConstEval::Dynamic, _) | (_, ConstEval::Dynamic) => ConstEval::Dynamic,
-        (ConstEval::Gap(g), _) | (_, ConstEval::Gap(g)) => ConstEval::Gap(g),
+    match eval_all(inf, &c.args, depth) {
+        Ok(values) => match values.as_slice() {
+            [x, y] => eval_binary(op, x, y).map_or(ConstEval::Dynamic, ConstEval::Val),
+            _ => ConstEval::Dynamic,
+        },
+        Err(e) => e,
     }
 }
 
@@ -550,13 +546,17 @@ fn filter_value(inf: &mut Inferencer<'_, '_>, c: &Call, depth: u32) -> ConstEval
 
 impl FixedReader<'_, '_, '_> {
     // A promoted input replaces its authored value even if its phase is fixed.
+    // Another name of parametric phase can still have a known value: `lengthof(x)`
+    // follows from the type of `x`. An input of a function or kernel does not (§04),
+    // because the annotations of a body hold for every value that a call supplies.
     fn binding(&self, name: Symbol) -> Option<NodeId> {
         if self.inf.is_promoted_input(name) {
             return None;
         }
         let module = &self.inf.module;
         let rhs = module.binding(module.binding_by_name(name)?).rhs;
-        (self.inf.lookup_phase(rhs)? == Phase::Fixed).then_some(rhs)
+        (self.inf.lookup_phase(rhs)? == Phase::Fixed || !self.inf.is_callable_input(name))
+            .then_some(rhs)
     }
 
     fn field(&self, record: NodeId, field: &str, depth: u32) -> Option<NodeId> {
