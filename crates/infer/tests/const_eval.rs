@@ -53,6 +53,34 @@ fn runtime_size_vector_retains_its_known_rank() {
     );
 }
 
+#[test]
+fn checked_sizes_require_a_successful_fixed_assertion() {
+    // §07: the check preserves the value, including in a size position.
+    let source = "v = [4, 4, 4]\nk = checked(4, lall(v .== 4))\nz = zeros(k)";
+    let out = ir_at(source, Level::Shape);
+    assert!(
+        out.contains("(%bind z (%meta ((%array 1 (4) (%scalar real))"),
+        "{out}"
+    );
+    assert!(diags_at(source, Level::Shape).is_empty());
+    let any = source.replace(
+        "checked(4, lall(v .== 4))",
+        "checked(condition = lany(xs = v .== 4), value = 4)",
+    );
+    assert!(ir_at(&any, Level::Shape).contains("(%bind z (%meta ((%array 1 (4) (%scalar real))"));
+    let mismatch = source.replace("[4, 4, 4]", "[4, 3, 5]");
+    let errors = diags_at(&mismatch, Level::Shape);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message.contains("`checked` assertion failed")),
+        "{errors:?}"
+    );
+    let live = format!("{source}\ninputs = v");
+    assert!(ir_at(&live, Level::Shape).contains("(%array 1 (%dynamic) (%scalar real))"));
+    assert!(diags_at(&live, Level::Shape).is_empty());
+}
+
 /// A field projection (§03) demands only that field's fixed value (§17.1).
 /// An unrelated, still-unbound external must not hide a known shape.
 #[test]

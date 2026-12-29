@@ -52,6 +52,101 @@ fn imported_json_uses_its_source_path_and_declared_fields_and_prefixes()
 }
 
 #[test]
+fn checked_validates_loaded_lengths_before_lowering() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = directory("checked");
+    let path = dir.join("query.flatppl");
+    let compile = |expr: &str| {
+        let src = format!(
+            r#"bound = load_data("data.json", cartprod(n = cartpow(integers, 3), k = integers))
+x = elementof(reals)
+inputs = x
+add(a, b) = a + b
+ok = lall(bound.n .== bound.k)
+outputs = {expr}"#
+        );
+        Context::default()
+            .parse(&src, None, path.to_str())?
+            .compile(&EmitOptions::default())
+            .map(|e| e.stablehlo)
+    };
+    let scan = "scan(add, x, zeros(checked(bound.k, ok)) .+ x)";
+    let checks = [
+        "checked(x, lall(bound.n .== bound.k))",
+        "checked(condition = lall(bound.n .== 2), value = x)",
+        "checked(checked(x, ok), true)",
+        // §07: simplifying the projection must not erase the assertion.
+        "get(checked([x, x], ok), 1)",
+    ];
+    std::fs::write(dir.join("data.json"), r#"{"n":[2,2,2],"k":2}"#)?;
+    let identity = compile("x")?;
+    for expr in checks {
+        assert_eq!(compile(expr)?, identity, "{expr}");
+    }
+    assert_eq!(compile(scan)?, compile("scan(add, x, zeros(2) .+ x)")?);
+    // Cover a loop as well as a short, unrolled scan.
+    std::fs::write(dir.join("data.json"), r#"{"n":[12,12,12],"k":12}"#)?;
+    let expected = compile("scan(add, x, zeros(12) .+ x)")?;
+    assert!(expected.contains("stablehlo.while"), "{expected}");
+    assert_eq!(compile(scan)?, expected);
+    // Same total length, different partition. Check before using the size
+    // even if the invalid size would itself fail shape inference.
+    for data in [r#"{"n":[1,3,2],"k":2}"#, r#"{"n":[2,2,1],"k":-1}"#] {
+        std::fs::write(dir.join("data.json"), data)?;
+        for expr in checks.into_iter().chain([scan]) {
+            let err = compile(expr).unwrap_err();
+            assert!(
+                err.message.contains("`checked` assertion failed"),
+                "{expr}: {err}"
+            );
+        }
+    }
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn checked_uses_the_imported_data_source() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = directory("checked-import");
+    let model = dir.join("model");
+    std::fs::create_dir_all(&model)?;
+    std::fs::write(
+        model.join("main.flatppl"),
+        r#"v = load_data(source = "data.json", valueset = cartpow(integers, 3))
+k = checked(7, lall(v .== 7))"#,
+    )?;
+    let src = "m = load_module(\"model/main.flatppl\")\noutputs = m.k";
+    let compile = || {
+        Context::default()
+            .parse(src, None, dir.join("main.flatppl").to_str())?
+            .compile(&EmitOptions::default())
+            .map(|e| e.stablehlo)
+    };
+    std::fs::write(model.join("data.json"), "[7,7,7]")?;
+    assert_eq!(compile()?, compile_at("outputs = 7")?);
+    std::fs::write(model.join("data.json"), "[7,6,8]")?;
+    let error = compile().unwrap_err();
+    assert!(
+        error.message.contains("`checked` assertion failed"),
+        "{error}"
+    );
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn checked_never_assumes_a_runtime_input_has_its_authored_value() {
+    // §07 needs a fixed condition even when the value itself is parametric.
+    let err = refusal("v = [2,2,2]\ninputs = v\noutputs = checked(5, lall(v .== 2))");
+    assert!(err.contains("`checked` requires a fixed Boolean"), "{err}");
+    let err = refusal(
+        "v = load_data(\"missing.json\", cartpow(integers, 3))\ninputs = v\noutputs = checked(5, lall(v .== 2))",
+    );
+    assert!(err.contains("`checked` requires a fixed Boolean"), "{err}");
+    let err = refusal("x = elementof(reals)\ninputs = x\noutputs = checked(x, false)");
+    assert!(err.contains("`checked` assertion failed"), "{err}");
+}
+
+#[test]
 fn module_integer_sizes_a_scan_over_loaded_weights() -> Result<(), Box<dyn std::error::Error>> {
     let dir = directory("conditional-size");
     std::fs::write(dir.join("data.json"), r#"{"w":[1.0,1.5,1.0]}"#)?;

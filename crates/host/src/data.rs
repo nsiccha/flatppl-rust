@@ -104,20 +104,24 @@ pub fn load_fixed_data(
 pub fn load_fixed_data_for_dtype(
     module: &mut Module,
     dtype: Dtype,
+    read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<(), DataError> {
+    load_from(module, None, dtype, read)
+}
+
+/// When checking assertions before lowering, read only their dependencies
+/// and share those same literals with the query that uses the checked values.
+pub(crate) fn load_from(
+    module: &mut Module,
+    conditions: Option<&mut [NodeId]>,
+    dtype: Dtype,
     mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Result<(), DataError> {
-    let inputs: HashSet<Symbol> = binding(module, "inputs")
-        .map(|node| signature(module, node))
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|node| match module.node(node) {
-            Node::Ref(reference) if reference.ns == RefNs::SelfMod => Some(reference.name),
-            _ => None,
-        })
-        .flat_map(|name| module.alias_chain(name))
-        .collect();
-    let mut pending = binding(module, "outputs")
-        .map(|node| vec![node])
+    let inputs = flatppl_core::query::promoted_input_names(module);
+    let mut pending = conditions
+        .as_deref()
+        .map(<[_]>::to_vec)
+        .or_else(|| binding(module, "outputs").map(|node| vec![node]))
         .unwrap_or_else(|| {
             module
                 .bindings()
@@ -188,10 +192,15 @@ pub fn load_fixed_data_for_dtype(
         }
     }
     if !replacements.is_empty() {
-        rewrite(module, &mut |_, node| Ok(replacements.get(&node).copied()))?;
-        if let Some(error) = flatppl_infer::infer(module)
-            .into_iter()
-            .find(|error| error.severity == flatppl_infer::Severity::Error)
+        let query = conditions.is_none();
+        rewrite_roots(module, conditions.unwrap_or_default(), &mut |_, node| {
+            Ok(replacements.get(&node).copied())
+        })?;
+        // The assertion pass re-infers the query only after validation.
+        if query
+            && let Some(error) = flatppl_infer::infer(module)
+                .into_iter()
+                .find(|error| error.severity == flatppl_infer::Severity::Error)
         {
             return Err(error.message.into());
         }
@@ -673,18 +682,16 @@ fn builtin(module: &Module, node: NodeId, name: &str) -> bool {
     matches!(module.node(node), Node::Call(call) if matches!(call.head, CallHead::Builtin(head) if module.resolve(head) == name))
 }
 
-fn signature(module: &Module, node: NodeId) -> Vec<NodeId> {
-    if builtin(module, node, "tuple")
-        && let Node::Call(call) = module.node(node)
-    {
-        call.args.to_vec()
-    } else {
-        vec![node]
-    }
-}
-
 pub(crate) fn rewrite(
     module: &mut Module,
+    replace: &mut impl FnMut(&mut Module, NodeId) -> Result<Option<NodeId>, String>,
+) -> Result<(), String> {
+    rewrite_roots(module, &mut [], replace)
+}
+
+fn rewrite_roots(
+    module: &mut Module,
+    extra: &mut [NodeId],
     replace: &mut impl FnMut(&mut Module, NodeId) -> Result<Option<NodeId>, String>,
 ) -> Result<(), String> {
     fn visit(
@@ -732,6 +739,9 @@ pub(crate) fn rewrite(
     for (binding, node) in roots {
         let rhs = visit(module, node, replace, &mut memo)?;
         module.set_binding_rhs(binding, rhs);
+    }
+    for node in extra {
+        *node = visit(module, *node, replace, &mut memo)?;
     }
     Ok(())
 }

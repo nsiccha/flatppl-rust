@@ -427,6 +427,41 @@ impl<'m, 's> Inferencer<'m, 's> {
         crate::consteval::fixed_int(&mut self, root)
     }
 
+    /// Validate every distinct condition in a shared trace, without inferring
+    /// the (possibly parametric) values that the assertions guard.
+    pub(crate) fn check_conditions(mut self, conditions: &[NodeId]) -> Result<(), Diagnostic> {
+        let mut seen = HashSet::new();
+        for &condition in conditions {
+            if !seen.insert(condition) {
+                continue;
+            }
+            self.drain_work(&mut vec![Work::Enter(condition)]);
+            if let Some(error) = self
+                .diags
+                .drain(..)
+                .find(|e| e.severity == crate::Severity::Error)
+            {
+                return Err(error);
+            }
+            match crate::consteval::fixed_bool(&mut self, condition, 0) {
+                Some(true) => continue,
+                Some(false) => {
+                    return Err(Diagnostic::error_at(
+                        condition,
+                        crate::consteval::FAILED_CHECK,
+                    ));
+                }
+                _ => {
+                    return Err(Diagnostic::error_at(
+                        condition,
+                        "`checked` requires a fixed Boolean condition evaluable before compilation (spec §07)",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn run_expression(
         mut self,
         root: NodeId,

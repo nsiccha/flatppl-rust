@@ -34,6 +34,7 @@ pub struct Module {
     /// Retain the decimal when printing the numeric value would change its digits.
     authored_literals: HashMap<NodeId, Node>,
     has_graph_ad: bool,
+    has_checks: bool,
     /// Reference handles for derivative boundaries, used when specializing local parameters.
     derivative_boundaries: SecondaryMap<NodeId, Box<[NodeId]>>,
     bindings: Arena<BindingId, Binding>,
@@ -197,6 +198,11 @@ impl Module {
         {
             self.has_graph_ad = true;
         }
+        if matches!(&node, Node::Call(call) if call.head.builtin() == Some(crate::BuiltinId::Checked))
+            || matches!(&node, Node::Const(name) if self.resolve(*name) == "checked")
+        {
+            self.has_checks = true;
+        }
         let id = self.nodes.alloc(node);
         if let Some(boundary) = boundary {
             self.derivative_boundaries.insert(id, boundary);
@@ -207,6 +213,12 @@ impl Module {
     /// Conservative constant-time gate for graph differentiation passes.
     pub fn has_graph_ad(&self) -> bool {
         self.has_graph_ad
+    }
+
+    /// Conservative gate for the host's fixed assertion pass.
+    #[doc(hidden)]
+    pub fn has_checks(&self) -> bool {
+        self.has_checks
     }
 
     /// Reference nodes corresponding to the ordered `Call.inputs` derivative boundary.

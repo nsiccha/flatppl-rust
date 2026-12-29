@@ -166,6 +166,29 @@ fn eval_call(inf: &mut Inferencer<'_, '_>, node: NodeId, c: &Call, depth: u32) -
         op @ ("neg" | "lnot") => unary(inf, c, depth, op),
         "ifelse" => select(inf, c, depth),
         op @ ("prod" | "sum") => reduce(inf, c, depth, op),
+        op @ ("lall" | "lany") => {
+            let Some(xs) = argument(inf, c, 0, "xs") else {
+                return ConstEval::Dynamic;
+            };
+            FixedReader::new(inf)
+                .boolean_reduction(xs, op == "lall", depth)
+                .map_or(ConstEval::Dynamic, |b| ConstEval::Val(FixedValue::Bool(b)))
+        }
+        "checked" => {
+            // §07: a size is available through the assertion only once it
+            // succeeds. The call rule diagnoses failure at the assertion.
+            let (Some(value), Some(condition)) = (
+                argument(inf, c, 0, "value"),
+                argument(inf, c, 1, "condition"),
+            ) else {
+                return ConstEval::Dynamic;
+            };
+            if fixed_bool(inf, condition, depth + 1) == Some(true) {
+                const_eval(inf, value, depth + 1)
+            } else {
+                ConstEval::Dynamic
+            }
+        }
         "get" => index(inf, c, depth, 1),
         "get0" => index(inf, c, depth, 0),
         "vector" => match eval_all(inf, &c.args, depth) {
@@ -403,6 +426,28 @@ fn sizeof_observer(inf: &mut Inferencer<'_, '_>, c: &Call) -> ConstEval {
 pub(crate) fn fixed_int(inf: &mut Inferencer<'_, '_>, node: NodeId) -> Option<i64> {
     match const_eval(inf, node, 0) {
         ConstEval::Val(FixedValue::Int(n)) => Some(n),
+        _ => None,
+    }
+}
+
+fn argument(inf: &Inferencer<'_, '_>, c: &Call, index: usize, name: &str) -> Option<NodeId> {
+    c.args.get(index).copied().or_else(|| {
+        c.named
+            .iter()
+            .find(|a| inf.module.resolve(a.name) == name)
+            .map(|a| a.value)
+    })
+}
+
+pub(crate) const FAILED_CHECK: &str = "`checked` assertion failed: condition is false (spec §07)";
+
+/// A fixed assertion is independent of every substituted or promoted input.
+pub(crate) fn fixed_bool(inf: &mut Inferencer<'_, '_>, node: NodeId, depth: u32) -> Option<bool> {
+    if inf.lookup_phase(node)? != Phase::Fixed {
+        return None;
+    }
+    match const_eval(inf, node, depth) {
+        ConstEval::Val(FixedValue::Bool(value)) => Some(value),
         _ => None,
     }
 }
@@ -803,7 +848,43 @@ impl FixedReader<'_, '_, '_> {
         self.cell(data, &coordinates, depth + 1)
     }
 
-    // Read a single fixed cell to determine the length of a filtered sequence.
+    // §07: reduce in place, including the identity on an empty array. Visit
+    // every operand even after a decisive cell: a live input elsewhere in
+    // the array still makes the condition unavailable at load time.
+    fn boolean_reduction(&self, node: NodeId, all: bool, depth: u32) -> Option<bool> {
+        let Type::Array { shape, elem } = self.inf.lookup_type(node)? else {
+            return None;
+        };
+        if !matches!(elem.as_ref(), Type::Scalar(ScalarType::Boolean)) {
+            return None;
+        }
+        let mut coordinates = vec![0; shape.len()];
+        let mut result = all;
+        if shape.contains(&Dim::Static(0)) {
+            return Some(result);
+        }
+        'cells: loop {
+            let Scalar::Bool(value) = self.cell(node, &coordinates, depth + 1)? else {
+                return None;
+            };
+            if all {
+                result &= value;
+            } else {
+                result |= value;
+            }
+            for (index, dim) in coordinates.iter_mut().zip(shape.iter()).rev() {
+                let Dim::Static(size) = dim else { return None };
+                *index += 1;
+                if *index < *size as usize {
+                    continue 'cells;
+                }
+                *index = 0;
+            }
+            return Some(result);
+        }
+    }
+
+    // Read a single fixed cell for a filter or Boolean reduction.
     // Scalar broadcasts and singleton axes do not require materializing a mask.
     fn cell(&self, node: NodeId, coordinates: &[usize], depth: u32) -> Option<Scalar> {
         let node = self.container(node, depth)?;
@@ -818,7 +899,7 @@ impl FixedReader<'_, '_, '_> {
                 FixedValue::Vec(_) => None,
             };
         }
-        let Type::Array { shape, elem } = self.inf.node_annotation(node).0 else {
+        let Type::Array { shape, elem } = self.inf.lookup_type(node)? else {
             return None;
         };
         if coordinates.len() != shape.len()
@@ -899,6 +980,12 @@ impl FixedReader<'_, '_, '_> {
                         Some(Scalar::Bool(*lhs || *rhs))
                     }
                     ("lnot", [Scalar::Bool(value)]) => Some(Scalar::Bool(!value)),
+                    (op @ ("equal" | "unequal"), [Scalar::Int(x), Scalar::Int(y)]) => {
+                        Some(Scalar::Bool((x == y) == (op == "equal")))
+                    }
+                    (op @ ("equal" | "unequal"), [Scalar::Bool(x), Scalar::Bool(y)]) => {
+                        Some(Scalar::Bool((x == y) == (op == "equal")))
+                    }
                     (op, [lhs, rhs]) => fixed_comparison(
                         op,
                         &scalar_number(lhs.clone())?,
@@ -927,7 +1014,7 @@ impl FixedReader<'_, '_, '_> {
     }
 
     fn broadcast_cell(&self, node: NodeId, coordinates: &[usize], depth: u32) -> Option<Scalar> {
-        match self.inf.node_annotation(node).0 {
+        match self.inf.lookup_type(node)? {
             Type::Scalar(_) => self.cell(node, &[], depth + 1),
             Type::Array { shape, .. } if shape.len() == coordinates.len() => {
                 let indices = shape.iter().zip(coordinates).map(|(dim, &index)| {
