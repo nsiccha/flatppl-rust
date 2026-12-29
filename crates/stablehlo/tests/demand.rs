@@ -129,6 +129,9 @@ fn folded_point_counts_include_only_the_finite_grid() {
 #[test]
 fn derived_zero_sizes_emit_empty_arrays() {
     for (output, shape) in [
+        ("zeros(n)", "0"),
+        ("ones([2, n])", "2x0"),
+        ("eye(n)", "0x0"),
         ("tile(x, n)", "0"),
         ("bandedmat(x, n)", "0x3"),
         ("linspace(0.0, 1.0, n)", "0"),
@@ -140,4 +143,29 @@ fn derived_zero_sizes_emit_empty_arrays() {
         let hlo = emit(&query, Dtype::F64).unwrap();
         assert!(hlo.contains(&format!("-> tensor<{shape}xf64>")), "{hlo}");
     }
+}
+
+#[test]
+fn empty_scan_survives_demand_pruning() {
+    // Selecting x drops the other vector cell and triggers shape inference
+    // on the rewritten query, including the unrelated scan.
+    let query = "x = external(reals)\ny = external(reals)\nstep(s, t) = s + t\n\
+                 n = lengthof([1, 2]) - 2\ninputs = (x, y)\n\
+                 outputs = sum(scan(step, x, zeros(n))) + get([x, y], 1)";
+    let hlo = emit(query, Dtype::F64).unwrap();
+    assert!(!hlo.contains("stablehlo.concatenate"), "{hlo}");
+    assert!(!hlo.contains("stablehlo.while"), "{hlo}");
+}
+
+#[test]
+fn an_input_overrides_its_computed_zero_size() {
+    // A promoted input replaces its definition (§13), even if another
+    // dimension in the same query resolves to zero at compile time.
+    let query = "x = external(cartpow(reals, 4))\nn = lengthof(x) - 4\n\
+                 inputs = (x, n)\noutputs = (ones(lengthof(x) - 4), sum(zeros(n)))";
+    let error = emit(query, Dtype::F64).unwrap_err();
+    assert!(
+        error.msg.contains("zeros requires a static size"),
+        "{error}"
+    );
 }

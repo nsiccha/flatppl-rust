@@ -165,6 +165,11 @@ pub fn emit_query(
         module = optimised;
         output_node = rhs;
     }
+    // Optimisation can rebuild portable annotations. Recover empty extents
+    // on the final graph so the host schema and the emitter agree.
+    if let Some(specialized) = flatppl_infer::specialize_empty_axes(&module) {
+        module = specialized;
+    }
     let roots = input_roots(&module, &names);
     let mut arguments = Vec::new();
     let mut inputs = Vec::new();
