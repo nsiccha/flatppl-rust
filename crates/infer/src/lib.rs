@@ -698,6 +698,14 @@ pub fn fixed_int_value(module: &mut Module, root: NodeId) -> Option<i64> {
     trace::Inferencer::new(module, Level::Shape, &session).run_fixed_int(root)
 }
 
+/// Check §07 assertions after the host has supplied their fixed data.
+#[doc(hidden)]
+pub fn check_conditions(module: &mut Module, conditions: &[NodeId]) -> Result<(), Diagnostic> {
+    let bundle = ModuleBundle::new();
+    let session = InferSession::new(&bundle);
+    trace::Inferencer::new(module, Level::Shape, &session).check_conditions(conditions)
+}
+
 /// Infer one expression's type and support without replacing module annotations.
 /// Used when callable substitution rebuilt a measure whose density needs a safe
 /// point inside its support. Failed inference does not provide such a proof.

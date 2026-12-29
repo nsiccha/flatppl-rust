@@ -534,7 +534,8 @@ impl LoadedModule {
             preserve_rand_tuple: true,
             ..options.lowering_options()
         };
-        let differentiated = self.lower_expression_requests(&roots, &lowering, rules)?;
+        let differentiated =
+            self.lower_expression_requests(&roots, &lowering, rules, options.dtype)?;
         let typed = differentiated.as_ref();
         let mut lowered = match report.as_mut() {
             Some((reductions, trace)) => {
@@ -586,20 +587,69 @@ impl LoadedModule {
         Ok(lowered)
     }
 
+    /// Validate assertions on the source query before differentiation, shape
+    /// specialization or a rewrite can drop the last use of a checked value.
+    fn checked_query(
+        &self,
+        roots: &[flatppl_core::Symbol],
+        dtype: Dtype,
+    ) -> Result<std::borrow::Cow<'_, Module>, Diagnostic> {
+        if !self.typed.has_checks() && !self.bundle.modules().any(Module::has_checks) {
+            return Ok(std::borrow::Cow::Borrowed(&self.typed));
+        }
+        let fail = |message: String| Diagnostic::new("infer", self.source_name(), message);
+        let mut query = self.typed.clone();
+        flatppl_core::graph::retain_reachable(&mut query, roots);
+        if self.bundle.modules().next().is_some() {
+            query = flatppl_determinizer::graft_imports(&query, &self.bundle)
+                .map_err(|e| fail(e.reason))?
+                .module;
+            // Imported load_data declarations need their domains in this graph.
+            let _ = flatppl_infer::infer(&mut query);
+        }
+        let mut conditions = flatppl_determinizer::extract_checks(&mut query)
+            .map_err(|e| fail(e.reason).at(&query, Some(e.node), self.source()))?;
+        if conditions.is_empty() {
+            return Ok(std::borrow::Cow::Borrowed(&self.typed));
+        }
+        crate::data::load_from(&mut query, Some(&mut conditions), dtype, |source| {
+            self.read_data(source)
+        })
+        .map_err(|e| {
+            Diagnostic::new("load_data", self.source_name(), e.to_string()).at(
+                &query,
+                e.node,
+                self.source(),
+            )
+        })?;
+        flatppl_infer::check_conditions(&mut query, &conditions)
+            .map_err(|e| fail(e.message).at(&query, e.node, self.source()))?;
+        flatppl_core::graph::retain_reachable(&mut query, roots);
+        if let Some(error) = flatppl_infer::infer(&mut query)
+            .into_iter()
+            .find(|e| e.severity == Severity::Error)
+        {
+            return Err(fail(error.message).at(&query, error.node, self.source()));
+        }
+        Ok(std::borrow::Cow::Owned(query))
+    }
+
     fn lower_expression_requests(
         &self,
         roots: &[flatppl_core::Symbol],
         lowering: &flatppl_determinizer::LoweringOptions<'_>,
         rules: &RulePolicy,
+        dtype: Dtype,
     ) -> Result<std::borrow::Cow<'_, Module>, Diagnostic> {
-        let typed = &self.typed;
+        let query = self.checked_query(roots, dtype)?;
+        let typed = query.as_ref();
         if !flatppl_autodiff::has_graph_requests(typed)
             && !self
                 .bundle
                 .modules()
                 .any(flatppl_autodiff::has_graph_requests)
         {
-            return Ok(std::borrow::Cow::Borrowed(typed));
+            return Ok(query);
         }
         let prepared = flatppl_determinizer::prepare_graph_requests(
             typed,
@@ -718,6 +768,15 @@ impl Context {
         module: &LoadedModule,
         data_inputs: &[String],
     ) -> Result<(Module, flatppl_determinizer::ModelAnalysis), Diagnostic> {
+        self.analyze_model_for_dtype(module, data_inputs, Dtype::F64)
+    }
+
+    fn analyze_model_for_dtype(
+        &self,
+        module: &LoadedModule,
+        data_inputs: &[String],
+        dtype: Dtype,
+    ) -> Result<(Module, flatppl_determinizer::ModelAnalysis), Diagnostic> {
         let fail =
             |message: String| Diagnostic::new("analyze_model", module.source_name(), message);
         if !self.owns(module) {
@@ -739,7 +798,8 @@ impl Context {
             preserve_rand_tuple: true,
             ..Default::default()
         };
-        let typed = module.lower_expression_requests(&roots, &lowering, &RulePolicy::default())?;
+        let typed =
+            module.lower_expression_requests(&roots, &lowering, &RulePolicy::default(), dtype)?;
         let lowered = flatppl_determinizer::determinize_with_options(
             &typed,
             &module.bundle,
@@ -818,7 +878,7 @@ impl Context {
         let fail = |message: String| {
             Diagnostic::new("prepare_normal_coordinate", module.source_name(), message)
         };
-        let (mut lowered, _) = self.analyze_model(module, data_inputs)?;
+        let (mut lowered, _) = self.analyze_model_for_dtype(module, data_inputs, dtype)?;
         crate::load_fixed_data_for_dtype(&mut lowered, dtype, |source| module.read_data(source))
             .map_err(|error| fail(error.to_string()))?;
         let precision = real_precision(dtype);
@@ -851,7 +911,7 @@ impl Context {
         let fail = |message: String| {
             Diagnostic::new("prepare_normal_coordinates", module.source_name(), message)
         };
-        let (mut lowered, _) = self.analyze_model(module, data_inputs)?;
+        let (mut lowered, _) = self.analyze_model_for_dtype(module, data_inputs, dtype)?;
         crate::load_fixed_data_for_dtype(&mut lowered, dtype, |source| module.read_data(source))
             .map_err(|error| fail(error.to_string()))?;
         let precision = real_precision(dtype);
@@ -892,6 +952,7 @@ impl Context {
             &roots,
             &Default::default(),
             &RulePolicy::default(),
+            Dtype::F64,
         )?;
         let (mut query, terms) =
             flatppl_determinizer::inspection_query(&typed, &module.bundle).map_err(fail)?;
@@ -1045,7 +1106,8 @@ impl Context {
             preserve_rand_tuple: true,
             ..Default::default()
         };
-        let differentiated = module.lower_expression_requests(&roots, &lowering, rules)?;
+        let differentiated =
+            module.lower_expression_requests(&roots, &lowering, rules, Dtype::F64)?;
         let typed = differentiated.as_ref();
         let mut lowered = flatppl_determinizer::determinize_with_options_and_rules(
             typed,

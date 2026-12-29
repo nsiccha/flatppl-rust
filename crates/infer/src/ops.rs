@@ -542,6 +542,17 @@ fn op_rule(
         // (`identity` itself, `ifelse`, `real`, `imag` are catalogue rows —
         // SameAsArg / CommonOf / RealOfArgShape.)
         Some(BuiltinId::Checked | BuiltinId::Fixed) => {
+            if op == Some(BuiltinId::Checked)
+                && inf.level >= Level::Shape
+                && let Some(&(condition, _, _)) = args.get(1)
+                && crate::consteval::fixed_bool(inf, condition, 0) == Some(false)
+            {
+                inf.diags.push(crate::Diagnostic::error_at(
+                    id,
+                    crate::consteval::FAILED_CHECK,
+                ));
+                return Ready((Type::Failed(crate::consteval::FAILED_CHECK.into()), joined));
+            }
             args.first().map_or(Type::Deferred, |(_, t, _)| t.clone())
         }
 

@@ -588,6 +588,33 @@ fn graft_application_callees(
     })
 }
 
+/// Split a private query into its values and the §07 assertions that must
+/// succeed before using them. Normalize keyword and aggregate calls first.
+/// The bottom-up walk keeps nested checks, even inside another condition.
+#[must_use = "the host must validate every condition before using the query"]
+pub fn extract_checks(m: &mut Module) -> Result<Vec<NodeId>, RefuseError> {
+    if crate::canon::normalize_call_wrappers(m) {
+        // A normalized load_data call needs its domain before the host reads it.
+        let _ = flatppl_infer::infer(m);
+    }
+    let mut conditions = Vec::new();
+    rewrite_calls(m, |m, id| {
+        let Some(call) = graph::expect_call(m, id, BuiltinId::Checked) else {
+            return Ok(None);
+        };
+        let [value, condition] = *call.args else {
+            return Err(crate::density::refuse(
+                id,
+                m,
+                "`checked` needs a value and a condition",
+            ));
+        };
+        conditions.push(condition);
+        Ok(Some(value))
+    })?;
+    Ok(conditions)
+}
+
 fn rewrite_calls(
     m: &mut Module,
     mut rewrite: impl FnMut(&mut Module, NodeId) -> Result<Option<NodeId>, RefuseError>,
