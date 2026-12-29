@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use flatppl_host::{Context, Dtype, EmitOptions};
+use flatppl_host::{Context, Dtype, EmitOptions, Schema};
 
 #[test]
 fn malformed_arrow_reports_its_format() {
@@ -77,6 +77,44 @@ result(x) = score(x, n)"#
     let expected = compile("div(k * (k - 1), 2)")?;
     for size in ["ifelse(k < 2, 1, 3)", "q(k * (k - 1), 2)", "-q(-7, 2)"] {
         assert_eq!(compile(size)?, expected, "{size}");
+    }
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn loaded_counts_can_size_an_empty_scan() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = directory("empty-scan");
+    let compile = |counts: &str, output: &str| -> Result<_, Box<dyn std::error::Error>> {
+        std::fs::write(dir.join("data.json"), format!(r#"{{"n":{counts}}}"#))?;
+        std::fs::write(
+            dir.join("model.flatppl"),
+            format!(
+                r#"m = external(integers)
+bound = load_data("data.json", cartprod(n = cartpow(integers, m)))
+step(s, t) = s + t
+score(x) = {output}"#
+            ),
+        )?;
+        let main = r#"model = load_module("model.flatppl", m = 3)
+x = elementof(reals)
+inputs = x
+outputs = model.score(x)"#;
+        let query = Context::default().parse(main, None, dir.join("main.flatppl").to_str())?;
+        Ok(query.compile(&EmitOptions::default())?)
+    };
+    let scan = "scan(step, x, zeros(sum(bound.n) - lengthof(bound.n)))";
+    let sum = compile("[1,1,1]", &format!("sum({scan})"))?;
+    assert!(matches!(sum.output, Schema::Tensor { shape, .. } if shape.is_empty()));
+    assert_eq!(returned(&sum.stablehlo), vec![vec![0.0]]);
+    assert!(
+        !sum.stablehlo.contains("stablehlo.while"),
+        "{}",
+        sum.stablehlo
+    );
+    for (counts, n) in [("[1,1,1]", 0), ("[2,2,2]", 3), ("[2,4,3]", 6)] {
+        let history = compile(counts, scan)?;
+        assert!(matches!(history.output, Schema::Tensor { shape, .. } if shape == [n]));
     }
     std::fs::remove_dir_all(dir)?;
     Ok(())

@@ -8662,6 +8662,11 @@ const WRITTEN_SIZE_ARGS: &[(&str, &str, usize, &str)] = &[
     ("LKJCholesky", "n", 0, "§08 `LKJCholesky`"),
 ];
 
+pub(crate) fn has_size_argument(op: BuiltinId) -> bool {
+    let name = op.name();
+    WRITTEN_SIZE_ARGS.iter().any(|(op, ..)| *op == name)
+}
+
 /// Refuse a non-positive size written in source (see [`WRITTEN_SIZE_ARGS`]).
 ///
 /// Only the WRITTEN spelling is read — an integer literal, a negated one, or a

@@ -331,6 +331,10 @@ pub(crate) fn emit_logdensity_abi(
     } else {
         (m, abi.outputs.as_slice())
     };
+    // A rewrite re-infers portable shapes, where a derived zero is dynamic.
+    // Specialize the final graph before binding inputs and lowering outputs.
+    let specialized = flatppl_infer::specialize_empty_axes(m);
+    let m = specialized.as_ref().unwrap_or(m);
     let mut e = Emitter::for_query_with_rules(m, opts, rules);
     let mut args: Vec<(String, MlirTy, ElemKind)> = Vec::with_capacity(abi.inputs.len());
     let mut next_arg = 0usize;
@@ -429,6 +433,8 @@ pub(crate) fn emit_sample_abi(
         ));
     }
 
+    let specialized = flatppl_infer::specialize_empty_axes(m);
+    let m = specialized.as_ref().unwrap_or(m);
     // Outputs that read no draw consume no randomness. Keep the threaded-key
     // signature and return the state unchanged.
     if find_rng_source(m, &abi.outputs).is_none()

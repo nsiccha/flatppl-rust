@@ -616,15 +616,23 @@ pub fn infer_module(module: &mut Module, bundle: &ModuleBundle, level: Level) ->
 /// derived zero extents dynamic.
 #[doc(hidden)]
 pub fn specialize_empty_axes(module: &Module) -> Option<Module> {
-    use flatppl_core::graph::expect_builtin_call;
-    use flatppl_core::{Dim, Idx, Phase};
+    use flatppl_core::{CallHead, Dim, Idx, Node, Phase};
 
+    // Both a fixed filter and an explicitly sized array can hide a known
+    // zero behind %dynamic. The array's elements may themselves be inputs.
     if !(0..module.node_count()).any(|index| {
         let id = NodeId::from_usize(index);
-        expect_builtin_call(module, id, "filter").is_some()
-            && module.phase_of(id) == Some(Phase::Fixed)
-            && matches!(module.type_of(id), Some(Type::Array { shape, .. })
-                if shape.as_ref() == [Dim::Dynamic])
+        let (Node::Call(call), Some(Type::Array { shape, .. })) =
+            (module.node(id), module.type_of(id))
+        else {
+            return false;
+        };
+        shape.contains(&Dim::Dynamic)
+            && match call.head {
+                CallHead::Builtin(BuiltinId::Filter) => module.phase_of(id) == Some(Phase::Fixed),
+                CallHead::Builtin(op) => ops::has_size_argument(op),
+                _ => false,
+            }
     }) {
         return None;
     }
