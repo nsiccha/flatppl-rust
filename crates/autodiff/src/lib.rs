@@ -1186,7 +1186,10 @@ impl<'a> Plan<'a> {
 
     fn collect_rules(&self, mode: Mode, requests: &mut BTreeSet<rules::RuleKey<'a>>) {
         for step in &self.steps {
-            if matches!(step.op, scan::OP | companion_scan::OP) {
+            if matches!(
+                step.op,
+                scan::OP | companion_scan::OP | batched_regression::CALLBACK
+            ) {
                 continue;
             }
             if let Some(scope) = self.integrals.get(&step.node) {
@@ -1551,6 +1554,18 @@ impl<'a> Plan<'a> {
             ("pack matrix rows", vec![matrix], false)
         } else if let Some(args) = callbacks::packed_vectors(self.module, node) {
             ("pack vector cells", args.to_vec(), false)
+        } else if head == Some(BuiltinId::Broadcast)
+            && let Some(shape) = tensor::real_shape(self.module, node)
+            && !shape.is_empty()
+            && call.named.is_empty()
+            && let Some((&function, args)) = call.args.split_first()
+            && let Some((body, formals)) =
+                recurrence::callback(self.module, &self.query.inputs, function)
+            && formals.len() == args.len()
+            && recurrence::captured_inputs(self.module, &self.query.inputs, body).is_empty()
+        {
+            self.batched_regressions.insert(node);
+            (batched_regression::CALLBACK, args.to_vec(), false)
         } else if let Some((head, args)) = positional_broadcast
             .filter(|(key, _, _)| !structural(key))
             .map(|(key, _, args)| (key, args))
@@ -2142,7 +2157,8 @@ fn multivariate_density(op: &str) -> bool {
 fn structural(op: &str) -> bool {
     matches!(
         op,
-        "Uniform log density"
+        batched_regression::CALLBACK
+            | "Uniform log density"
             | "sum"
             | "cumsum"
             | "cumprod"

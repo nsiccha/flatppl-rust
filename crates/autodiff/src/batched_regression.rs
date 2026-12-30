@@ -1,4 +1,4 @@
-//! Lift derivative templates over outer broadcast frames.
+//! Lift derivative templates and differentiated callbacks over broadcast frames.
 
 use flatppl_core::graph;
 use flatppl_core::graph::fold_add;
@@ -7,7 +7,14 @@ use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{CatalogueId, MemberId};
 use flatppl_core::{Dim, Module, Node, NodeId, Type};
 
-use crate::{Boundary, Emitter, Error, Key, Mode, Step, callbacks, contract, real, rules, tensor};
+use std::collections::HashMap;
+
+use crate::{
+    Boundary, Emitter, Error, Input, Key, Mode, Step, callbacks, contract, real, recurrence, rules,
+    tensor,
+};
+
+pub(super) const CALLBACK: &str = "broadcast callback";
 
 pub(super) fn rule(tag: CatalogueId) -> Option<(&'static str, &'static [&'static str])> {
     let CatalogueId::Member(MemberId::Regression(glm)) = tag else {
@@ -163,7 +170,7 @@ pub(super) fn pushforward<'a>(
     emitter: &mut Emitter,
     rules: &rules::Rules<'a>,
     step: &Step<'a>,
-    tangents: &std::collections::HashMap<Key, NodeId>,
+    tangents: &HashMap<Key, NodeId>,
 ) -> Result<NodeId, Error> {
     let seeds: Vec<_> = step
         .targets
@@ -311,9 +318,8 @@ fn mapped<'a>(
     seeds: &[(usize, NodeId)],
 ) -> Result<NodeId, Error> {
     let type_error = || Error::new(Some(step.node), "unknown broadcast operand or result type");
-    // GLM rules use only their parameters and observation. Other lifted
-    // rules also receive the primal result so Out has the actual cell value.
-    let use_result = !step.op.ends_with(" GLM log density");
+    // Only structural templates refer to the primal cell result via Out.
+    let use_result = step.op != CALLBACK && !step.op.ends_with(" GLM log density");
     let primal_result = use_result.then(|| emitter.primal(step.node));
     let m = &mut emitter.module;
     let result_type = cell_type(m.type_of(step.node).ok_or_else(type_error)?).clone();
@@ -325,26 +331,12 @@ fn mapped<'a>(
         m.set_type(reference, ty);
         args.push(reference);
     }
-    let cell_result = if use_result {
-        callbacks::callback_input(m, "cell_output", &mut boundary)
-    } else {
-        real(m, 0.0)
-    };
-    m.set_type(cell_result, result_type.clone());
-    let cell = Step {
-        node: cell_result,
-        operator: step.operator,
-        law: step.law,
-        op: step.op,
-        args,
-        targets: Vec::new(),
-        broadcast: false,
-    };
-    cell.check_types(m)?;
+    let cell_result =
+        use_result.then(|| callbacks::callback_input(m, "cell_output", &mut boundary));
     let mut refs = Vec::with_capacity(seeds.len());
     for &(slot, _) in seeds {
         let seed_type = if mode == Mode::Jvp {
-            m.type_of(cell.args[slot]).ok_or_else(type_error)?.clone()
+            m.type_of(args[slot]).ok_or_else(type_error)?.clone()
         } else {
             result_type.clone()
         };
@@ -352,17 +344,33 @@ fn mapped<'a>(
         m.set_type(seed, seed_type);
         refs.push((slot, seed));
     }
-    let inline = std::mem::replace(&mut emitter.inline, true);
-    let terms: Result<Vec<_>, Error> = refs
-        .into_iter()
-        .map(|(slot, seed)| {
-            cell.rule(rules, mode, slot)?
-                .instantiate(emitter, &cell, slot, seed)
-        })
-        .collect();
-    emitter.inline = inline;
+    let body = if step.op == CALLBACK {
+        callback_product(emitter, step.node, &args, &refs, mode)?
+    } else {
+        let node = cell_result.unwrap_or_else(|| real(m, 0.0));
+        m.set_type(node, result_type);
+        let cell = Step {
+            node,
+            operator: step.operator,
+            law: step.law,
+            op: step.op,
+            args,
+            targets: Vec::new(),
+            broadcast: false,
+        };
+        cell.check_types(m)?;
+        let inline = std::mem::replace(&mut emitter.inline, true);
+        let terms: Result<Vec<_>, Error> = refs
+            .into_iter()
+            .map(|(slot, seed)| {
+                cell.rule(rules, mode, slot)?
+                    .instantiate(emitter, &cell, slot, seed)
+            })
+            .collect();
+        emitter.inline = inline;
+        fold_add(&mut emitter.module, &terms?)
+    };
     let m = &mut emitter.module;
-    let body = fold_add(m, &terms?);
     let function = callbacks::reify(m, body, boundary);
     let operands: Vec<_> = std::iter::once(function)
         .chain(step.args.iter().copied())
@@ -370,4 +378,46 @@ fn mapped<'a>(
         .chain(seeds.iter().map(|&(_, seed)| seed))
         .collect();
     Ok(graph::call(m, BuiltinId::Broadcast, &operands))
+}
+
+// Differentiate a single specialization of the helper. The local arguments and
+// seeds are bound by the derivative broadcast, even when a value is repeated.
+fn callback_product(
+    emitter: &mut Emitter,
+    node: NodeId,
+    args: &[NodeId],
+    seeds: &[(usize, NodeId)],
+    mode: Mode,
+) -> Result<NodeId, Error> {
+    let fail = || Error::new(Some(node), "cannot specialize broadcast callback");
+    let m = &mut emitter.module;
+    let mut boundary = Boundary {
+        graph: true,
+        ..Default::default()
+    };
+    let call = graph::expect_call(m, node, BuiltinId::Broadcast).ok_or_else(fail)?;
+    let (body, formals) =
+        recurrence::callback(m, &boundary.inputs, call.args[0]).ok_or_else(fail)?;
+    let bindings: Vec<_> = formals.into_iter().zip(args.iter().copied()).collect();
+    let originals = m.bindings().map(|(id, _)| id).collect();
+    let body = recurrence::substitute(m, &originals, body, &bindings, &mut HashMap::new(), 0)
+        .ok_or_else(fail)?;
+    let mut directions = Vec::new();
+    for &(slot, seed) in seeds {
+        let reference = args[slot];
+        let Node::Ref(arg) = m.node(reference) else {
+            return Err(fail());
+        };
+        boundary.wrt.push(Input {
+            name: arg.name,
+            key: Key::Local(arg.name),
+            reference,
+        });
+        directions.push(seed);
+    }
+    let (inner, product) =
+        recurrence::local_product(m, node, body, args, &boundary, mode, &directions)?;
+    emitter.module = inner.module;
+    emitter.folded.extend(inner.folded);
+    Ok(product[0])
 }

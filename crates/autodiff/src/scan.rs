@@ -11,7 +11,7 @@
 
 use flatppl_core::BuiltinId;
 use flatppl_core::graph;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use flatppl_core::graph::build_record;
 use flatppl_core::{
@@ -19,8 +19,7 @@ use flatppl_core::{
 };
 
 use crate::{
-    Boundary, Emitter, Error, Input, Key, Mode, Plan, Step, callbacks, record, recurrence, rules,
-    tensor,
+    Boundary, Emitter, Error, Input, Key, Mode, Step, callbacks, record, recurrence, tensor,
 };
 
 pub(super) const OP: &str = "scan";
@@ -930,30 +929,19 @@ impl Scan {
         } else {
             body
         };
-        // The body is a scoped graph root, including when it has no module binding.
-        let (types, diagnostics) = flatppl_infer::infer_expression(&mut module, body, &[]);
-        if let Some(diag) = diagnostics
-            .into_iter()
-            .find(|d| d.severity == flatppl_infer::Severity::Error)
-        {
-            return Err(Error::new(Some(self.node), diag.message));
-        }
-        for (node, ty) in types {
-            module.set_type(node, ty);
-        }
-        let root = boundary.key(&module, body)?;
-        let mut plan = Plan::new(&module, &boundary, None);
-        plan.visit(root, 0)?;
-        let mut inner = Emitter::new(&module, &boundary.inputs, None);
-        inner.inline = true;
         let (mode, directions) = match product {
             Product::Forward(seeds) => (Mode::Jvp, seeds.to_vec()),
             Product::Reverse { seed } => (Mode::Vjp, vec![seed]),
         };
-        let mut requests = BTreeSet::new();
-        plan.collect_rules(mode, &mut requests);
-        let rules = rules::Rules::load(requests)?;
-        let derived = plan.product(&mut inner, &rules, &[root], &[body], &directions, mode)?;
+        let (mut inner, derived) = recurrence::local_product(
+            &mut module,
+            self.node,
+            body,
+            &local,
+            &boundary,
+            mode,
+            &directions,
+        )?;
         let actual: Vec<_> = self
             .spread(&mut inner.module, &state_time[..1])
             .into_iter()

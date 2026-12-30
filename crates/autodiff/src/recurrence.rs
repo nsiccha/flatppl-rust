@@ -1,12 +1,12 @@
-//! Callback bodies of recurrences: read, substitute and bind.
+//! Scoped callback bodies for recurrences and broadcasts.
 
 use flatppl_core::BuiltinId;
 use flatppl_core::graph;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use flatppl_core::calling::reified_inputs;
 
-use crate::record;
+use crate::{Boundary, Emitter, Error, Mode, Plan, record, rules};
 use flatppl_core::graph::{rebuild_with_children, resolve_ref_one};
 use flatppl_core::{
     Binding, BindingId, Call, CallHead, DEFAULT_MAX_DEPTH, Inputs, Module, Node, NodeId, Ref,
@@ -137,6 +137,48 @@ fn depends_on_input(
     }
     memo.insert(binding, found);
     found
+}
+
+/// Differentiate one invocation. Seed inference with argument types because
+/// a scan inside a broadcast can read values local to the outer invocation.
+pub(super) fn local_product(
+    module: &mut Module,
+    call: NodeId,
+    body: NodeId,
+    args: &[NodeId],
+    boundary: &Boundary,
+    mode: Mode,
+    directions: &[NodeId],
+) -> Result<(Emitter, Vec<NodeId>), Error> {
+    let inputs = args
+        .iter()
+        .map(|&id| {
+            let ty = module
+                .type_of(id)
+                .ok_or_else(|| Error::new(Some(call), "unknown callback argument type"))?;
+            Ok((id, ty.clone()))
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let (types, diagnostics) = flatppl_infer::infer_expression(module, body, &inputs);
+    if let Some(diag) = diagnostics
+        .into_iter()
+        .find(|d| d.severity == flatppl_infer::Severity::Error)
+    {
+        return Err(Error::new(Some(call), diag.message));
+    }
+    for (node, ty) in types {
+        module.set_type(node, ty);
+    }
+    let root = boundary.key(module, body)?;
+    let mut plan = Plan::new(module, boundary, None);
+    plan.visit(root, 0)?;
+    let mut requests = BTreeSet::new();
+    plan.collect_rules(mode, &mut requests);
+    let rules = rules::Rules::load(requests)?;
+    let mut inner = Emitter::new(module, &boundary.inputs, None);
+    inner.inline = true;
+    let derived = plan.product(&mut inner, &rules, &[root], &[body], directions, mode)?;
+    Ok((inner, derived))
 }
 
 pub(super) fn substitute(
