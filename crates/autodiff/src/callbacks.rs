@@ -11,7 +11,7 @@ use flatppl_core::{
 };
 use flatppl_core::{BuiltinId, ConstRef, DistId};
 
-use crate::{Query, affine_scan, metric, probability_scan, scan, tensor};
+use crate::{Query, affine_scan, metric, probability_scan, recurrence, scan, tensor};
 
 pub(super) fn legalize(
     module: &Module,
@@ -152,6 +152,11 @@ impl Walker<'_> {
                     .or_else(|| selected_product(self.module, self.inputs, current))
                     .or_else(|| selected_link(self.module, self.inputs, current))
                     .or_else(|| expand_static_cells(self.module, self.inputs, current))
+                    .or_else(|| {
+                        let ordered = ordered_broadcast(self.module, self.inputs, current)?;
+                        self.expansions.insert(current, ordered);
+                        Some(current)
+                    })
                     .or_else(|| metric::lower(self.module, current))
                     .or_else(|| affine_scan::square_scan(self.module, self.inputs, current))
                     .or_else(|| probability_scan::projection(self.module, self.inputs, current))
@@ -288,6 +293,90 @@ pub(super) enum Lift {
     Derivative(NodeId),
 }
 
+struct Broadcast {
+    body: NodeId,
+    entries: Vec<(Symbol, Ref)>,
+    operands: Vec<NodeId>,
+}
+
+impl Broadcast {
+    fn read(module: &mut Module, inputs: &HashSet<BindingId>, node: NodeId) -> Option<Self> {
+        let call = graph::expect_call(module, node, BuiltinId::Broadcast)?.clone();
+        let (&head, positional) = call.args.split_first()?;
+        let head = resolve_unpromoted(module, inputs, head)?;
+        let function = graph::expect_call(module, head, BuiltinId::Functionof)?;
+        let [body] = *function.args else { return None };
+        let boundary = function.inputs.as_ref()?;
+        let entries = reified_inputs(module, head, boundary)?.to_vec();
+        let names: Vec<_> = entries.iter().map(|&(label, _)| label).collect();
+        let keyword_only = matches!(boundary, Inputs::Auto);
+        let operands = bind_call_args(module, &names, positional, &call.named, keyword_only)?;
+        Some(Self {
+            body,
+            entries,
+            operands,
+        })
+    }
+}
+
+// Give the retained map one positional operand per formal. Captured inputs
+// become shared arguments so their cotangents are summed across the frame.
+fn ordered_broadcast(
+    module: &mut Module,
+    inputs: &HashSet<BindingId>,
+    node: NodeId,
+) -> Option<NodeId> {
+    let call = graph::expect_call(module, node, BuiltinId::Broadcast)?;
+    let expected = module.type_of(node)?.clone();
+    let rank = tensor::real_shape_of(&expected)?.len();
+    if rank == 0 {
+        return None;
+    }
+    let positional = call.args.len().checked_sub(1)?;
+    let mut map = Broadcast::read(module, inputs, node)?;
+    let captures = recurrence::captured_inputs(module, inputs, map.body);
+    if positional == map.entries.len() && captures.is_empty() {
+        return None;
+    }
+    let mut entries = Vec::new();
+    let mut bindings = Vec::new();
+    for (_, formal) in map.entries {
+        let arg = callback_input(module, &format!("mapped_{}", entries.len()), &mut entries);
+        bindings.push((formal, arg));
+    }
+    for value in captures {
+        let Node::Ref(formal) = *module.node(value) else {
+            return None;
+        };
+        if bindings.iter().any(|&(bound, _)| bound == formal) {
+            continue;
+        }
+        let arg = callback_input(module, &format!("mapped_{}", entries.len()), &mut entries);
+        bindings.push((formal, arg));
+        let operand = if tensor::real_shape(module, value)?.is_empty() {
+            value
+        } else if rank == 1 {
+            graph::call(module, BuiltinId::Vector, &[value])
+        } else {
+            return None;
+        };
+        map.operands.push(operand);
+    }
+    let originals = module.bindings().map(|(id, _)| id).collect();
+    let body = recurrence::substitute(
+        module,
+        &originals,
+        map.body,
+        &bindings,
+        &mut HashMap::new(),
+        0,
+    )?;
+    let function = reify(module, body, entries);
+    let args: Vec<_> = std::iter::once(function).chain(map.operands).collect();
+    let result = graph::call(module, BuiltinId::Broadcast, &args);
+    annotate_equivalent(module, result, &expected)
+}
+
 pub(super) fn lift_broadcast(
     module: &mut Module,
     inputs: &HashSet<BindingId>,
@@ -303,14 +392,11 @@ pub(super) fn lift_broadcast(
     if let Some(result) = lift_matrix_vector_map(module, inputs, node) {
         return Some(Lift::Both(result));
     }
-    let call = graph::expect_call(module, node, BuiltinId::Broadcast)?.clone();
-    let (&head, positional) = call.args.split_first()?;
-    let head = resolve_unpromoted(module, inputs, head)?;
-    let function = graph::expect_call(module, head, BuiltinId::Functionof)?;
-    let [body] = *function.args else { return None };
-    let boundary = function.inputs.as_ref()?;
-    let entries = reified_inputs(module, head, boundary)?.to_vec();
-    let keyword_only = matches!(boundary, Inputs::Auto);
+    let Broadcast {
+        body,
+        entries,
+        operands,
+    } = Broadcast::read(module, inputs, node)?;
     let expected = module.type_of(node)?.clone();
     let (shape, elem) = match &expected {
         Type::Array { shape, elem } => (shape.as_ref(), elem.as_ref()),
@@ -322,8 +408,6 @@ pub(super) fn lift_broadcast(
     {
         return None;
     }
-    let names: Vec<_> = entries.iter().map(|&(label, _)| label).collect();
-    let operands = bind_call_args(module, &names, positional, &call.named, keyword_only)?;
     let mut scope = Scope::new(module, inputs);
     for ((_, reference), value) in entries.into_iter().zip(operands) {
         let mapped = scope.broadcast_operand(value)?;
@@ -2355,7 +2439,7 @@ fn expand_static_cells(
     node: NodeId,
 ) -> Option<NodeId> {
     // Explicit cells make one copy of the body per lane. Keep this fallback
-    // bounded until the AD graph can describe a vectorized structured map.
+    // bounded. Larger scalar callbacks can keep the broadcast around their derivative.
     const MAX_EXPLICIT_CELLS: u32 = 32;
     let expected = module.type_of(node)?.clone();
     let length = match tensor::real_shape_of(&expected) {
@@ -2422,15 +2506,11 @@ fn expand_static_cells(
             cells.push(graph::call(module, op, &[cell]));
         }
     } else {
-        let function = graph::expect_call(module, head, BuiltinId::Functionof)?;
-        let [body] = *function.args else {
-            return None;
-        };
-        let boundary = function.inputs.as_ref()?;
-        let entries = reified_inputs(module, head, boundary)?.to_vec();
-        let keyword_only = matches!(boundary, Inputs::Auto);
-        let names: Vec<_> = entries.iter().map(|&(label, _)| label).collect();
-        let operands = bind_call_args(module, &names, args, &call.named, keyword_only)?;
+        let Broadcast {
+            body,
+            entries,
+            operands,
+        } = Broadcast::read(module, inputs, node)?;
         for index in 0..length {
             let mut scope = Scope::new(module, inputs);
             for ((_, reference), &value) in entries.iter().zip(&operands) {
