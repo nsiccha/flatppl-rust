@@ -43,11 +43,8 @@ impl Emitter<'_> {
             }
             return Ok(self.matrix_complex_qr(input, m, n));
         }
-        // Small matrices do not repay a second pass. On GPU, rolled QR
-        // also loses more launch time than the smaller workspace saves.
-        let compact = m >= 64
-            && m >= 8 * n
-            && (self.target == crate::Target::Cpu || n <= MATRIX_UNROLL_LIMIT);
+        // Keep tall designs in rectangular workspace, including rolled GPU QR.
+        let compact = m >= 8 * n;
         let unroll_limit = match self.target {
             // Unrolling both QR passes pays off only for tall inputs.
             crate::Target::Cpu if m < 256 || n <= 4 => CPU_MATRIX_UNROLL_LIMIT,
@@ -256,9 +253,13 @@ impl Emitter<'_> {
         result.into_iter().skip(1).collect()
     }
 
-    pub(super) fn decompose_small_matrix(&self, input: &Value, limit: u64) -> bool {
-        self.restrict_enzyme_compatible
-            && shape(&input.ty)[self.batch_rank(input)].is_some_and(|n| n <= limit)
+    pub(super) fn decompose_small_matrix(&self, input: &Value) -> bool {
+        let limit = match self.target {
+            crate::Target::Gpu => MATRIX_UNROLL_LIMIT,
+            crate::Target::Cpu if self.restrict_enzyme_compatible => CPU_MATRIX_UNROLL_LIMIT,
+            crate::Target::Cpu => return false,
+        };
+        shape(&input.ty)[self.batch_rank(input)].is_some_and(|n| n <= limit)
     }
 
     /// Right-looking Cholesky through rank-one Schur updates.
@@ -347,27 +348,31 @@ impl Emitter<'_> {
         self.join_complex(&re, &im)
     }
 
-    /// Forward substitution for lower-triangular matrix cells and matrix RHSs.
+    /// Forward or backward substitution for triangular matrix cells and matrix RHSs.
     /// Unrolling avoids native kernel-launch overhead for small GPU matrices.
-    pub(super) fn tri_solve_decomposed(&mut self, l: &Value, b: &Value) -> Value {
+    pub(super) fn tri_solve_decomposed(&mut self, l: &Value, b: &Value, lower: bool) -> Value {
         let batch = self.batch_rank(l);
         let n = shape(&l.ty)[batch].expect("static triangular solve dimension");
         let axes = self.axes_of(b);
-        let rows = self.axis_indices(l, batch);
         let rhs_rows = self.axis_indices(b, batch);
         let zero = self.constant_like(0.0, b);
-        let result = self.matrix_loop(n, MATRIX_UNROLL_LIMIT, &[zero], |e, index, args| {
+        let result = self.matrix_loop(n, MATRIX_UNROLL_LIMIT, &[zero], |e, step, args| {
+            let index = if lower {
+                step.clone()
+            } else {
+                let last = e.int_value_const(n as i64 - 1);
+                e.sub(&last, step)
+            };
             let x = e.axes_view(&args[0], axes.clone());
-            let at_row = e.compare("EQ", &rows, index);
-            let rhs_at_row = e.compare("EQ", &rhs_rows, index);
-            let row = e.selected_row(l, &at_row);
-            let rhs = e.selected_row(b, &rhs_at_row);
+            let rhs_at_row = e.compare("EQ", &rhs_rows, &index);
+            let row = e.indexed_matrix_axis(l, &index, 0);
+            let rhs = e.indexed_matrix_axis(b, &index, 0);
             let indices = e.axis_indices(&row, batch);
-            let at_pivot = e.compare("EQ", &indices, index);
+            let at_pivot = e.compare("EQ", &indices, &index);
             let row_zero = e.constant_like(0.0, &row);
             let pivot = e.select(&at_pivot, &row, &row_zero);
             let pivot = e.reduce_sum_last_axis(&pivot);
-            let before = e.compare("LT", &indices, index);
+            let before = e.compare(if lower { "LT" } else { "GT" }, &indices, &index);
             let coefficients = e.select(&before, &row, &row_zero);
             let coefficients = e.matrix_expand(&coefficients, &x, batch);
             let products = e.mul(&coefficients, &x);
@@ -965,7 +970,7 @@ impl Emitter<'_> {
                 let a12 = self.slice(&tail, &[0, end], &[width, n], &[1, 1]);
                 let zero = self.constant_like(0.0, &a12);
                 let a12 = self.select(&valid, &a12, &zero);
-                let u12 = self.native_tri_solve(&l11, &a12, false, true);
+                let u12 = self.tri_solve_matrix(&l11, &a12, false, true);
                 let l21 = self.slice(&panel, &[width, 0], &[height, width], &[1, 1]);
                 let a22 = self.slice(&tail, &[width, end], &[height, n], &[1, 1]);
                 let change = self.matmat(&l21, &u12);
@@ -1020,6 +1025,21 @@ impl Emitter<'_> {
         value
     }
 
+    /// A Cholesky factor and its transpose have a nonzero diagonal. No
+    /// further pivot search or singularity test is needed for either.
+    fn cholesky_triangle(&self, a: &Value) -> Option<bool> {
+        match &self.pointwise.get(&a.ssa)?.op {
+            Pointwise::Cholesky(_) => Some(true),
+            Pointwise::Transpose(l, perm)
+                if perm.ends_with(&[self.batch_rank(l) as u64 + 1, self.batch_rank(l) as u64])
+                    && matches!(self.pointwise.get(&l.ssa)?.op, Pointwise::Cholesky(_)) =>
+            {
+                Some(false)
+            }
+            _ => None,
+        }
+    }
+
     /// Partial-pivot solve for vector or matrix RHS cells, carrying a singularity
     /// predicate through the elimination. Matrix RHSs share one factorization;
     /// the language's `linsolve` caller still requires a vector.
@@ -1038,11 +1058,23 @@ impl Emitter<'_> {
         let batch = self.batch_rank(&a);
         let n = shape(&a.ty)[batch].expect("static square checked by caller");
         let vector_rhs = matches!(self.cell_ty(&b), MlirTy::Ranked(dims) if dims.len() == 1);
+        let triangle = self.cholesky_triangle(&a);
+        if vector_rhs && triangle == Some(true) {
+            return Ok(self.tri_solve_vector(&a, &b, n));
+        }
         let b = if vector_rhs {
             self.reshape_cell(&b, tensor(vec![Some(n), Some(1)]))
         } else {
             b
         };
+        if let Some(lower) = triangle {
+            let x = self.tri_solve_matrix(&a, &b, false, lower);
+            return Ok(if vector_rhs {
+                self.reshape_cell(&x, tensor(vec![Some(n)]))
+            } else {
+                x
+            });
+        }
         // Keep tiny solves available for scalar fusion. Explicit host batches
         // retain primitive replay until helper calls have a batching recipe.
         let (x, valid) = if (n >= 8
@@ -1137,8 +1169,8 @@ impl Emitter<'_> {
             let b = self.gather_axis(&b, &permutation, 0, 0);
             let zero = self.constant_like(0.0, &b);
             let b = self.select(&valid, &b, &zero);
-            let y = self.native_tri_solve(&lower, &b, false, true);
-            let x = self.native_tri_solve(&upper, &y, false, false);
+            let y = self.tri_solve_matrix(&lower, &b, false, true);
+            let x = self.tri_solve_matrix(&upper, &y, false, false);
             let x = self.select(&valid, &x, &zero);
             return (x, valid);
         }
@@ -1225,7 +1257,7 @@ impl Emitter<'_> {
             let safe_a = self.select(&valid, &a, &identity);
             let zero = self.constant_like(0.0, &b);
             let safe_b = self.select(&valid, &b, &zero);
-            let x = self.native_tri_solve(&safe_a, &safe_b, false, false);
+            let x = self.tri_solve_matrix(&safe_a, &safe_b, false, false);
             let x = self.select(&valid, &x, &zero);
             return (x, valid);
         }
@@ -1312,6 +1344,9 @@ impl Emitter<'_> {
         let cols = self.axis_indices(&input, batch + 1);
         let diagonal = self.compare("EQ", &rows, &cols);
         let identity = self.convert(&diagonal, ElemKind::Real);
+        if let Some(lower) = self.cholesky_triangle(&input) {
+            return Ok(self.tri_solve_matrix(&input, &identity, false, lower));
+        }
         if (n >= 8
             || self.target == crate::Target::Cpu && self.restrict_enzyme_compatible && n >= 3)
             && batch == 0

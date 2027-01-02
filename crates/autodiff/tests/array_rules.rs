@@ -85,6 +85,21 @@ fn exponential_gradient_reuses_the_primal_without_a_unit_array_product() {
 }
 
 #[test]
+fn standard_normal_prior_pullback_needs_only_negation() {
+    let m = lower(
+        "x = elementof(cartpow(reals, 7))\ninputs = x\noutputs = logdensityof(iid(Normal(0, 1), 7), x)\n",
+    );
+    let mut derivative = gradient(&m, &["x"]).unwrap();
+    prepare_source(&mut derivative);
+    let text = flatppl_syntax::print(&derivative);
+    assert!(
+        !text.contains("./") && !text.contains(".*") && !text.contains(".- [0]"),
+        "{text}"
+    );
+    lower(&text);
+}
+
+#[test]
 fn unit_products_keep_broadcast_expansion_and_promoted_values() {
     for (shape, inputs) in [("[2, 1]", "x"), ("[2, 3]", "(x, weights)")] {
         let source = format!(

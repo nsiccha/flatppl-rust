@@ -50,21 +50,20 @@ pub(super) fn share_broadcasts(m: &mut Module, lift_scopes: bool) -> bool {
             .iter()
             .map(|child| mapped[child.index()].expect("children precede parents"))
             .collect();
-        let rhs = if children == replacements {
+        let mut rhs = if children == replacements {
             id
         } else {
             crate::driver::rebuild_with_children(m, id, &replacements)
         };
-        let rhs = if lift_scopes
-            && is_numeric_broadcast(m, rhs)
+        if lift_scopes
+            && is_numeric_broadcast(m, id)
             && !contains_integral(m, rhs, &mut integral_free)
-            && let Some(lifted) = scoped::lift_broadcast(m, rhs)
+            && let Some(lifted) =
+                scoped::lift_broadcast(m, rhs).or_else(|| scoped::share_locals(m, rhs))
         {
             changed = true;
-            lifted
-        } else {
-            rhs
-        };
+            rhs = lifted;
+        }
         let replacement =
             if uses[id.index()] > 1 && closed.as_ref().is_some_and(|nodes| nodes[id.index()]) {
                 changed = true;

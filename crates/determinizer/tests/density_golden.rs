@@ -1944,33 +1944,20 @@ lp = logdensityof(nu, 1.6487212707001282)";
     assert!(!pir.contains("lawof"), "measure layer gone:\n{pir}");
 }
 
-// A value reaching TWO distinct draws is refused, and that refusal is what makes
-// the single-draw shape test safe: `resolve_component_draw` admits a transformed
-// value only when it is a function of exactly one draw, so a coupled joint can
-// never be read as a map of one of its draws. `x1 - x2` is §06 case 3 (a
-// dimension-reducing map that is not a coordinate projection), where a static
-// error is the default and symbolic/numeric fallbacks are explicitly optional —
-// so refusing is conformant, not a gap.
+// Outside the affine Gaussian case a function of two draws still cannot
+// be read as a bijection of one of them.
 #[test]
-fn bare_lawof_of_a_two_draw_value_refuses() {
+fn bare_lawof_of_a_nonlinear_two_draw_value_refuses() {
     let src = "\
 x1 = draw(Normal(mu = 0.0, sigma = 1.0))
 x2 = draw(Normal(mu = 0.0, sigma = 1.0))
-d = x1 - x2
+d = x1 * x2
 lp = logdensityof(lawof(d), 0.25)";
     let mut m = flatppl_syntax::parse(src).unwrap();
     let _ = flatppl_infer::infer(&mut m);
     let err = determinize(&m).expect_err("a value reaching two draws must refuse, not mislower");
-    // Asserted on the refused CONSTRUCT, not the message: this refusal's wording is
-    // itself slated to be rewritten (it names a "primitive measure", which tells
-    // the author of `x1 - x2` nothing), and that rewrite must not have to touch
-    // this test. The construct is the two-draw expression itself.
-    assert_eq!(
-        err.construct, "sub",
-        "the refusal must land on the two-draw expression — anywhere else means the \
-         single-draw shape test was widened and something new now lowers: {} / {}",
-        err.construct, err.reason
-    );
+    assert_eq!(err.construct, "mul");
+    assert!(err.reason.contains("marginal"), "{err:?}");
 }
 
 // Holds the dispatcher's order: a constructor is read BEFORE the node is offered to
@@ -2658,8 +2645,8 @@ lp = logdensityof(lawof(y), 0.3)";
 // guard reading the map's RESULT type as "unreadable map" once refused the bare spelling
 // when that type was `%deferred`, while the record one kept lowering. Same bar
 // `bare_lawof_of_derived_scalar_lowers_like_pushfwd` holds for the scalar case. The
-// second test keeps the `%deferred` result: its shift `atan2.(c, c)` is a valid vector
-// that inference has no broadcast rule for yet.
+// In the second test the extra broadcast applies atan2 to scalar pairs.
+// This has the same shift as atan2.(c, c), but its type is still deferred.
 #[test]
 fn bare_matrix_affine_value_law_lowers_like_the_record_spelling() {
     let prelude = "\
@@ -2691,7 +2678,7 @@ fn bare_matrix_affine_value_law_with_a_deferred_result_lowers_like_the_record_sp
     let prelude = "\
 A = rowstack([[2.0, 0.0], [0.0, 3.0]])
 c = [1.0, 1.0]
-b = atan2.(c, c)
+b = broadcasted(atan2).(c, c)
 x = draw(MvNormal(mu = [0.0, 0.0], cov = rowstack([[1.0, 0.0], [0.0, 1.0]])))
 y = A * x + b
 ";

@@ -14,6 +14,23 @@ pub(super) fn lower(
     rng: NodeId,
     sample_name: Option<Symbol>,
 ) -> Result<(NodeId, NodeId), RefuseError> {
+    let (scope, measure) = row_law(m, node)?;
+    if let Some(scope) = scope {
+        scope.sample(m, measure, rng, sample_name)
+    } else {
+        let draw = graph::call(m, BuiltinId::Draw, &[measure]);
+        lower_draw(m, draw, rng, sample_name)
+    }
+}
+
+pub(super) fn point(m: &mut Module, node: NodeId) -> Option<NodeId> {
+    let (scope, measure) = row_law(m, node).ok()?;
+    let measure = crate::kernel::reduce_kernel_application(m, measure).unwrap_or(measure);
+    let atom = crate::density::point_mass_atom(m, measure)?;
+    Some(scope.map_or(atom, |scope| scope.map(m, atom)))
+}
+
+fn row_law(m: &mut Module, node: NodeId) -> Result<(Option<Scope>, NodeId), RefuseError> {
     let call = graph::expect_call(m, node, BuiltinId::Broadcast)
         .unwrap()
         .clone();
@@ -103,18 +120,13 @@ pub(super) fn lower(
     {
         m.set_type(measure, Type::Measure { domain: elem, mass });
     }
-    if let Some(rank) = rank {
-        Scope {
-            inputs,
-            actuals,
-            rank,
-            event_rank,
-        }
-        .sample(m, measure, rng, sample_name)
-    } else {
-        let draw = graph::call(m, BuiltinId::Draw, &[measure]);
-        lower_draw(m, draw, rng, sample_name)
-    }
+    let scope = rank.map(|rank| Scope {
+        inputs,
+        actuals,
+        rank,
+        event_rank,
+    });
+    Ok((scope, measure))
 }
 
 struct Scope {
@@ -185,6 +197,10 @@ impl Scope {
         if let Some(body) = crate::kernel::reduce_kernel_application(m, measure) {
             return self.sample(m, body, rng, sample_name);
         }
+        if let Some(atom) = crate::density::point_mass_atom(m, measure) {
+            let point = self.map(m, atom);
+            return sample_point(m, point, rng, sample_name);
+        }
         if m.type_of(measure).is_none()
             && let Some(ty) = flatppl_infer::infer_expression(m, measure, &[])
                 .0
@@ -212,6 +228,11 @@ impl Scope {
                 });
             }
             Some(BuiltinId::Normalize) => {
+                if let Some(half) = restricted::symmetric_half(m, measure) {
+                    return self.sample_map(m, half.base, rng, sample_name, |m, point| {
+                        half.fold(m, point, false)
+                    });
+                }
                 if let Some((tag, parameters)) = restricted::parameters(m, measure) {
                     return Ok(self.sample_constructor(m, tag, parameters, rng, sample_name));
                 }

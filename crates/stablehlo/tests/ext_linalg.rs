@@ -37,6 +37,16 @@ fn matrix_rhs_solutions_keep_columns_and_replace_only_solution_rows() {
 }
 
 #[test]
+fn wide_real_cholesky_solve_uses_two_triangular_solves() {
+    let ir = emit(
+        "e=standard_module(\"ext-linear-algebra\",\"0.1\")\n\
+         A=external(cartpow(reals,[24,24]))\nb=external(cartpow(reals,[24,32]))\n\
+         inputs=(A,b)\noutputs=e.cholesky_solve(A,b)",
+    );
+    assert_eq!(ir.matches("stablehlo.triangular_solve").count(), 2);
+}
+
+#[test]
 fn pseudoinverse_exchanges_rectangular_axes_and_preserves_complex_elements() {
     let ir = emit(
         "e=standard_module(\"ext-linear-algebra\",\"0.1\")\n\

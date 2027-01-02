@@ -312,7 +312,7 @@ pub struct EmitOptions {
     pub restrict_enzyme_compatible: bool,
     /// The module is a source derivative, which no Enzyme pass differentiates.
     /// Refusals that exist only for Enzyme's sake are lifted where the restricted
-    /// lowering handles the case; every lowering choice stays as restricted.
+    /// lowering handles the case. The score can share work with its pullback.
     pub source_derivative: bool,
     /// Opt in to adaptive numerical integration. `None` requires exact lowering.
     pub integration: Option<IntegrationOptions>,
@@ -350,6 +350,16 @@ impl Default for IntegrationOptions {
 }
 
 impl EmitOptions {
+    /// Compress the shared count coefficient before source AD would emit a
+    /// digamma per observation. The GPU keeps the native pullbacks.
+    pub fn prepare_source_ad(&self, score: Module, rules: &RulePolicy) -> Module {
+        if self.sufficient_statistics && self.target == Target::Cpu {
+            flatppl_optimise::optimise_count_tails(&score, rules).unwrap_or(score)
+        } else {
+            score
+        }
+    }
+
     pub fn lowering_options(&self) -> flatppl_determinizer::LoweringOptions<'static> {
         flatppl_determinizer::LoweringOptions {
             disable_sufficient_statistics: !self.sufficient_statistics,
@@ -370,6 +380,8 @@ impl EmitOptions {
 /// pyhf helpers, so a source derivative reads their portable bodies.
 const SOURCE_DERIVATIVE_RETAINED: &[MemberId] = &[
     MemberId::SpecialFunctions(SpecialFunctions::LogNdtr),
+    MemberId::SpecialFunctions(SpecialFunctions::LogGammainc),
+    MemberId::SpecialFunctions(SpecialFunctions::LogGammaincc),
     MemberId::Splines(Splines::InterpLinear),
     MemberId::Splines(Splines::InterpCubic),
     MemberId::Splines(Splines::InterpPchip),
@@ -452,6 +464,8 @@ pub const LOWERING_OPTIONS: flatppl_determinizer::LoweringOptions<'static> =
         }),
         retain_standard_functions: &[
             MemberId::SpecialFunctions(SpecialFunctions::LogNdtr),
+            MemberId::SpecialFunctions(SpecialFunctions::LogGammainc),
+            MemberId::SpecialFunctions(SpecialFunctions::LogGammaincc),
             MemberId::Splines(Splines::InterpLinear),
             MemberId::Splines(Splines::InterpCubic),
             MemberId::Splines(Splines::InterpPchip),

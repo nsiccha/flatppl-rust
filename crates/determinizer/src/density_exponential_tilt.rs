@@ -647,6 +647,14 @@ pub(crate) fn guard(m: &mut Module, value: NodeId, valid: NodeId) -> NodeId {
     graph::call(m, BuiltinId::Ifelse, &[valid, value, nan])
 }
 
+/// An exact mass reduction can remove the operation that checked the
+/// parameters. Keep its domain check visible at the query boundary.
+pub(crate) fn checked_mass(m: &mut Module, value: NodeId, valid: NodeId) -> NodeId {
+    let guarded = guard(m, value, valid);
+    m.mark_measure_guard(guarded);
+    guarded
+}
+
 pub(crate) fn guard_sample(m: &mut Module, value: NodeId, valid: NodeId, integer: bool) -> NodeId {
     if integer {
         // These count laws have nonnegative support. Return an out-of-support

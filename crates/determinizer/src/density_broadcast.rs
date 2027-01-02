@@ -8,6 +8,54 @@ use flatppl_core::ConstRef;
 use flatppl_core::Idx;
 use flatppl_core::graph;
 
+/// Expose the predictors to the log-score and derivative rules. Only the
+/// density parameter changes, so other consumers still read the original link.
+pub(super) fn vector_link(
+    m: &mut Module,
+    family: Symbol,
+    field: Symbol,
+    value: NodeId,
+    obs: NodeId,
+) -> Option<NodeId> {
+    let link = match (m.resolve(family), m.resolve(field)) {
+        ("Poisson" | "ContinuedPoisson", "rate") => BuiltinId::Exp,
+        ("Bernoulli" | "Binomial", "p") => BuiltinId::Invlogit,
+        ("Categorical" | "Categorical0", "p") => BuiltinId::Softmax,
+        _ => return None,
+    };
+    // Avoid collecting input boundaries for ordinary scalar and array parameters.
+    let vector = graph::expect_call(m, resolve_ref(m, value).0, BuiltinId::Vector)?;
+    graph::expect_call(m, resolve_ref(m, *vector.args.first()?).0, link)?;
+    let inputs = crate::query_analysis::input_names(m);
+    let resolve = |id| crate::canon::authored_container(m, id, &inputs);
+    let vector = graph::expect_call(m, resolve(value), BuiltinId::Vector)?;
+    let mut predictors = Vec::with_capacity(vector.args.len());
+    for &cell in &vector.args {
+        let call = graph::expect_call(m, resolve(cell), link)?;
+        let [x] = *call.args else { return None };
+        if !call.named.is_empty() || call.inputs.is_some() {
+            return None;
+        }
+        predictors.push(x);
+    }
+    // Let the observations supply the broadcast axis when a link is shared.
+    let first = *predictors.first()?;
+    if matches!(m.type_of(obs), Some(Type::Array {shape, ..})
+        if matches!(shape.as_ref(), [Dim::Static(n)] if *n as usize == predictors.len()))
+        && predictors.iter().all(|&x| x == first)
+    {
+        if link == BuiltinId::Softmax {
+            let p = vector.args[0];
+            return Some(graph::call(m, BuiltinId::Vector, &[p]));
+        }
+        predictors.truncate(1);
+    }
+    let eta = graph::call(m, BuiltinId::Vector, &predictors);
+    let name = m.intern(link.name());
+    let op = m.alloc(Node::Const(name));
+    Some(graph::call(m, BuiltinId::Broadcast, &[op, eta]))
+}
+
 pub(crate) fn query_head(m: &Module, id: NodeId) -> Option<BuiltinId> {
     let call = graph::expect_call(m, id, BuiltinId::Broadcast)?;
     let (head, _) = resolve_ref_chain(m, *call.args.first()?);
@@ -49,6 +97,31 @@ pub(crate) fn lower_held_measure(m: &mut Module, id: NodeId, op: CallHead) -> Op
             inputs: None,
         })));
     }
+    // A dotted scalar constructor has no axes (§04). Resolve it here,
+    // before replacing its parameters with untyped mapping arguments.
+    let measure = if let Some(inner) =
+        graph::expect_call(m, resolve_ref(m, measure).0, BuiltinId::Broadcast)
+        && let Some((&head, args)) = inner.args.split_first()
+        && let Node::Const(name) = *m.node(head)
+        && m.const_ref(head)
+            .and_then(CatalogueId::of_const)
+            .and_then(flatppl_infer::constructor_param_names_of)
+            .is_some()
+        && args
+            .iter()
+            .copied()
+            .chain(inner.named.iter().map(|arg| arg.value))
+            .all(|id| matches!(m.type_of(id), Some(Type::Scalar(_))))
+    {
+        m.alloc(Node::Call(Call {
+            head: CallHead::of_symbol(m, name),
+            args: args.to_vec().into(),
+            named: inner.named.clone(),
+            inputs: None,
+        }))
+    } else {
+        measure
+    };
     let (label, reference, point) = placeholder(m, cell);
     let query = m.alloc(Node::Call(Call {
         head: op,
@@ -656,6 +729,60 @@ pub(crate) fn flat_coordinates(m: &mut Module, index: NodeId, shape: &[u32]) -> 
     coordinates
 }
 
+/// Specialize a score callback at its cell types before choosing the
+/// reduction. Its inputs can be vectors even when each call is scalar.
+pub(super) fn apply_cell_score(m: &mut Module, id: NodeId) -> Option<NodeId> {
+    let c = graph::expect_call(m, id, BuiltinId::Broadcast)?;
+    let (&head, args) = c.args.split_first()?;
+    let args = args.to_vec();
+    let named: Vec<_> = c.named.iter().map(|n| (n.name, n.value)).collect();
+    let bound = bind_call(m, CallHead::User(head), &args, &named).ok()?;
+    let query = crate::kernel::reduce_kernel_application(m, bound.measure)?;
+    let Node::Call(c) = m.node(query) else {
+        return None;
+    };
+    let [base, point] = *c.args else { return None };
+    let op = c.head.builtin()?;
+    if !matches!(op, BuiltinId::Logdensityof | BuiltinId::Densityof) {
+        return None;
+    }
+    let mut score = lower_measure_density(m, base, point).ok()?;
+    if op == BuiltinId::Densityof {
+        score = graph::call(m, BuiltinId::Exp, &[score]);
+    }
+    if bound.inputs.is_empty() {
+        return Some(score);
+    }
+    let rank = broadcast_collection_shape(m, &bound.args)?.len();
+    Some(map_body(m, score, bound.inputs, bound.args, rank))
+}
+
+fn product_cell(m: &mut Module, id: NodeId) -> Option<BoundCall> {
+    let c = graph::expect_call(m, id, BuiltinId::Broadcast)?;
+    let (&head, args) = c.args.split_first()?;
+    crate::kernel::resolve_reified(m, head)?;
+    let args = args.to_vec();
+    let named: Vec<_> = c.named.iter().map(|n| (n.name, n.value)).collect();
+    bind_call(m, CallHead::User(head), &args, &named).ok()
+}
+
+pub(super) fn cell_measure(m: &mut Module, id: NodeId) -> Option<NodeId> {
+    Some(product_cell(m, id)?.measure)
+}
+
+/// Broadcasting a measure callable forms the independent product of the
+/// cell laws. Its mass is the product over the broadcast axes only.
+pub(super) fn product_mass(m: &mut Module, id: NodeId) -> Option<NodeId> {
+    let bound = product_cell(m, id)?;
+    let mass = closed_form_totalmass(m, bound.measure)?;
+    if bound.inputs.is_empty() {
+        return Some(mass);
+    }
+    let rank = broadcast_collection_shape(m, &bound.args)?.len();
+    let terms = map_body(m, mass, bound.inputs, bound.args, rank);
+    Some(graph::call(m, BuiltinId::Prod, &[terms]))
+}
+
 struct BoundCall {
     measure: NodeId,
     inputs: Vec<(Symbol, Ref)>,
@@ -694,35 +821,47 @@ fn bind_call(
     };
     let mut inputs = Vec::new();
     let mut args = Vec::new();
+    // Keep each scalar constructor parameter visible to density rewrites.
+    // Broadcast already repeats scalars over the collection's axes.
+    let mapped = ctor.is_some()
+        && positional
+            .iter()
+            .copied()
+            .chain(named.iter().map(|&(_, v)| v))
+            .any(|v| {
+                matches!(
+                    known_type(m, v),
+                    Some(Type::Array { .. } | Type::Table { .. })
+                )
+            });
     let mut bind = |m: &mut Module, value, index: Option<usize>| {
         let (resolved, _) = resolve_ref_chain(m, value);
-        match known_type(m, value).or_else(|| known_type(m, resolved)) {
+        let param = || ctor.zip(index).and_then(|(c, i)| scalar_parameter(c, i));
+        let cell = match known_type(m, value).or_else(|| known_type(m, resolved)) {
             Some(Type::Array { .. } | Type::Table { .. }) => {
-                cell_input(m, value, &mut inputs, &mut args)
+                return cell_input(m, value, &mut inputs, &mut args);
             }
+            Some(cell @ Type::Scalar(_)) if mapped && param().is_some() => cell,
             None | Some(Type::Any | Type::Deferred | Type::Var(_))
                 if !matches!(m.node(resolved), Node::Const(_))
                     && !matches!(m.type_of(resolved), Some(Type::Measure { .. })) =>
             {
                 // Callable specialization can reveal the operand's frame later.
                 // Ordinary broadcast repeats a scalar and zips a collection.
-                let cell = ctor
-                    .zip(index)
-                    .and_then(|(ctor, i)| scalar_parameter(ctor, i))
-                    .ok_or_else(|| {
-                        refuse(
-                            value,
-                            m,
-                            "density broadcast cannot determine whether an operand is a collection",
-                        )
-                    })?;
-                let (label, reference, point) = placeholder(m, cell);
-                inputs.push((label, reference));
-                args.push(value);
-                Ok(point)
+                param().ok_or_else(|| {
+                    refuse(
+                        value,
+                        m,
+                        "density broadcast cannot determine whether an operand is a collection",
+                    )
+                })?
             }
-            _ => Ok(value),
-        }
+            _ => return Ok(value),
+        };
+        let (label, reference, point) = placeholder(m, cell);
+        inputs.push((label, reference));
+        args.push(value);
+        Ok(point)
     };
     let mixed: Vec<_> = if !positional.is_empty() && !named.is_empty() {
         names

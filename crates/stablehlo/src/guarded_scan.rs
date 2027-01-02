@@ -20,27 +20,7 @@ impl Emitter<'_> {
             (true, false) => false,
             _ => return None,
         };
-        let mut pending = vec![predicate];
-        let mut seen = HashSet::new();
-        while let Some(node) = pending.pop() {
-            if !seen.insert(node) {
-                continue;
-            }
-            if let Node::Ref(r) = self.m.node(node) {
-                if *r == entries[1].1 {
-                    return None;
-                }
-                if *r == entries[0].1 || entries.get(2).is_some_and(|(_, p)| r == p) {
-                    continue;
-                }
-            }
-            let resolved = self.resolve_ref_one(node);
-            if resolved != node {
-                pending.push(resolved);
-            }
-            self.m.for_each_child(node, |child| pending.push(child));
-        }
-        Some((predicate, active))
+        (!self.scan_uses(predicate, entries, entries[1].1)).then_some((predicate, active))
     }
 
     /// Fixed-size segments keep reverse-mode tapes statically shaped. Each

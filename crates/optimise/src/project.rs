@@ -1,5 +1,7 @@
 //! Project typed expressions, retaining the original arena identity of every boundary.
 
+mod tabulate;
+
 use crate::engine::{self, Fact, FactArg, Term};
 use crate::fixed_counts::{self, Partition};
 use crate::selectors::{self, Selectors};
@@ -52,6 +54,11 @@ fn trigger(m: &Module, profile: Profile) -> bool {
         let Node::Call(c) = m.node(NodeId::from_usize(i)) else {
             return false;
         };
+        if matches!(profile, Profile::StableHlo { .. })
+            && crate::lowered::has_stable_log(m, NodeId::from_usize(i))
+        {
+            return true;
+        }
         match builtin(m, c) {
             Some(
                 "identity"
@@ -84,7 +91,7 @@ fn trigger(m: &Module, profile: Profile) -> bool {
             ) => true,
             Some(
                 "tile" | "addaxes" | "splitblocks" | "joinblocks" | "trace" | "diag" | "diagmat"
-                | "logsumexp" | "fill" | "pow",
+                | "logsumexp" | "fill" | "pow" | "scatter" | "scatter0",
             )
             | None => matches!(profile, Profile::StableHlo { .. }),
             Some("draw") => rewrites_source_laws(profile),
@@ -376,22 +383,58 @@ struct Project<'a> {
     types: TypeFacts,
     facts: Vec<Fact>,
     selectors: Selectors,
+    tables: tabulate::Tables,
+    logs: HashMap<NodeId, Option<crate::lowered::StableLog>>,
     concats: Vec<(usize, concat::Witness, Vec<usize>)>,
     poisson: Vec<(usize, usize, Partition)>,
     fixed_poisson: bool,
     fixed_counts: bool,
+    portable_links: bool,
+    count_tails: HashMap<NodeId, Vec<i64>>,
     glm_operands: HashSet<NodeId>,
     glm_shaped: HashSet<usize>,
-    /// StableHLO projects only the calls of a law with a link parameter by
-    /// their lowered heads, which its link rules read.
+    /// Calls that the StableHLO link and count rules read by their lowered heads.
     linked: HashSet<NodeId>,
 }
 
 impl<'a> Project<'a> {
-    fn new(m: &'a Module, profile: Profile, stage: Stage, sufficient_statistics: bool) -> Self {
+    fn new(
+        m: &'a Module,
+        profile: Profile,
+        stage: Stage,
+        sufficient_statistics: bool,
+        stable_logs: bool,
+    ) -> Self {
+        let cpu = matches!(
+            profile,
+            Profile::StableHlo {
+                target: Target::Cpu,
+                ..
+            }
+        );
+        let cuts = Cuts::new(m, profile);
+        let mut glm_operands = HashSet::new();
+        let mut logs = HashMap::new();
+        // Calls follow their operands in the arena. Only open an opaque
+        // wrapper if one of its children contains a stable log candidate.
+        for id in (0..m.node_count()).map(NodeId::from_usize) {
+            if glm_node(m, id, profile) {
+                glm_operands.extend(m.node(id).children());
+            }
+            if stable_logs && let Node::Call(c) = m.node(id) {
+                let stable = crate::lowered::stable_log(m, id, |x| cuts.resolve(m, x));
+                if stable.is_some()
+                    || (!logs.is_empty() && c.args.iter().any(|a| logs.contains_key(a)))
+                {
+                    logs.insert(id, stable);
+                }
+            }
+        }
         Self {
             m,
-            cuts: Cuts::new(m, profile),
+            tables: tabulate::Tables::new(m, &cuts, profile),
+            logs,
+            cuts,
             profile,
             stage,
             terms: vec![],
@@ -404,28 +447,20 @@ impl<'a> Project<'a> {
             selectors: Selectors::default(),
             concats: vec![],
             poisson: vec![],
+            // GPU gradients are faster with the native negative binomial law.
             fixed_counts: sufficient_statistics
-                && profile == Profile::Portable
-                && stage == Stage::Lowered,
+                && stage == Stage::Lowered
+                && (profile == Profile::Portable || cpu),
+            count_tails: HashMap::new(),
             glm_shaped: HashSet::new(),
             linked: if matches!(profile, Profile::StableHlo { .. }) && stage == Stage::Lowered {
                 crate::lowered::linked_nodes(m)
             } else {
                 HashSet::new()
             },
-            glm_operands: (0..m.node_count())
-                .map(NodeId::from_usize)
-                .filter(|&id| glm_node(m, id, profile))
-                .flat_map(|id| m.node(id).children())
-                .collect(),
-            fixed_poisson: sufficient_statistics
-                && matches!(
-                    profile,
-                    Profile::StableHlo {
-                        target: Target::Cpu,
-                        ..
-                    }
-                ),
+            glm_operands,
+            fixed_poisson: sufficient_statistics && cpu,
+            portable_links: false,
         }
     }
 
@@ -543,6 +578,8 @@ impl<'a> Project<'a> {
             return None;
         }
         let m = self.m;
+        // Keep the log-rate product visible through its support mask.
+        let rates = !self.linked.is_empty() && m.symbol("Poisson").is_some();
         // Keep shared cotangents visible through both arms of a mapped
         // select, even when the select itself has no link to rewrite.
         if let [op, _, _, _] = *c.args
@@ -550,7 +587,14 @@ impl<'a> Project<'a> {
             && builtin(m, c) == Some("broadcast")
             && matches!(m.node(op), Node::Const(s) if m.resolve(*s) == "ifelse")
         {
-            return Some("broadcast".to_owned());
+            return Some(
+                if rates {
+                    "broadcast.ifelse"
+                } else {
+                    "broadcast"
+                }
+                .into(),
+            );
         }
         if !(1..=3).contains(&c.args.len()) {
             return None;
@@ -558,6 +602,7 @@ impl<'a> Project<'a> {
         if let Some(name) = builtin(m, c) {
             match name {
                 "divide" if self.hlo() => {}
+                "exp" if rates => {}
                 "tile" | "splitblocks" if self.hlo() => {
                     let [_, size] = *c.args else {
                         return None;
@@ -613,11 +658,12 @@ impl<'a> Project<'a> {
                 "broadcast"
                     if let Some(&op) = c.args.first()
                         && let Node::Const(op) = m.node(op)
-                        && (matches!(m.resolve(*op), "abs" | "mul" | "pow")
+                        && (matches!(m.resolve(*op), "abs" | "add" | "mul" | "pow")
+                            || (rates && matches!(m.resolve(*op), "exp" | "ge" | "sub"))
                             || (rewrites_source_laws(self.profile)
                                 && matches!(
                                     m.resolve(*op),
-                                    "add" | "Normal" | "Bernoulli" | "Poisson" | "invlogit" | "exp"
+                                    "Normal" | "Bernoulli" | "Poisson" | "invlogit" | "exp"
                                 ))) =>
                 {
                     return Some(format!("broadcast.{}", m.resolve(*op)));
@@ -626,7 +672,7 @@ impl<'a> Project<'a> {
                 "broadcast"
                     if c.args.first().is_some_and(|&a| {
                         matches!(m.node(a), Node::Const(op)
-                    if matches!(m.resolve(*op),"add"|"sub"|"div"|"neg") || (self.hlo() && m.resolve(*op) == "divide"))
+                    if matches!(m.resolve(*op),"sub"|"div"|"neg") || (self.hlo() && m.resolve(*op) == "divide"))
                     }) => {}
                 "identity" | "normalize" | "truncate" | "interval" | "cat" | "densityof"
                 | "logdensityof" | "totalmass" | "lengthof" | "transpose" | "adjoint"
@@ -682,7 +728,7 @@ impl<'a> Project<'a> {
         false
     }
 
-    fn count_fact(&self, cells: usize) -> Option<Fact> {
+    fn count_fact(&mut self, cells: usize) -> Option<Fact> {
         let Term::Call(law, args) = &self.terms[cells] else {
             return None;
         };
@@ -693,7 +739,51 @@ impl<'a> Project<'a> {
         let Term::Call(record, fields) = &self.terms[params] else {
             return None;
         };
+        let mut tail = |head, shape, x| {
+            let observed = self.origins[y];
+            let (rows, tails) = fixed_counts::tails::counts(
+                self.m,
+                observed,
+                self.origins[shape],
+                self.origins[x],
+                |n| self.cuts.resolve(self.m, n),
+            )?;
+            self.count_tails.insert(observed, tails);
+            Some(fact(
+                "fixed-tails",
+                cells,
+                [
+                    FactArg::Str(head),
+                    FactArg::Expr(params),
+                    FactArg::Expr(shape),
+                    FactArg::Expr(x),
+                    FactArg::Expr(y),
+                    FactArg::Int(rows as i64),
+                ],
+            ))
+        };
         let (n, p) = match (family, record.as_str(), fields.as_slice()) {
+            (
+                "NegativeBinomial",
+                "broadcast.record.kalpha.kbeta" | "broadcast.record.falpha.fbeta",
+                &[r, x],
+            )
+            | (
+                "NegativeBinomial",
+                "broadcast.record.kbeta.kalpha" | "broadcast.record.fbeta.falpha",
+                &[x, r],
+            ) => return tail("tails.NegativeBinomial", r, x),
+            (
+                "NegativeBinomial2",
+                "broadcast.record.kmu.kpsi" | "broadcast.record.fmu.fpsi",
+                &[x, r],
+            )
+            | (
+                "NegativeBinomial2",
+                "broadcast.record.kpsi.kmu" | "broadcast.record.fpsi.fmu",
+                &[r, x],
+            ) => return tail("tails.NegativeBinomial2", r, x),
+            _ if self.hlo() => return None,
             ("Binomial", "broadcast.record.kn.kp" | "broadcast.record.fn.fp", &[n, p])
             | ("Binomial", "broadcast.record.kp.kn" | "broadcast.record.fp.fn", &[p, n]) => {
                 (Some(self.origins[n]), p)
@@ -773,6 +863,52 @@ impl<'a> Project<'a> {
         }
     }
 
+    // The projected parameter record can instead be local to a scalar map.
+    fn binomial_counts(&self, args: &[usize]) -> bool {
+        let (n, y) = match *args {
+            [_, n, _, y] => (n, y),
+            [params, y] => {
+                let Term::Call(_, fields) = &self.terms[params] else {
+                    return false;
+                };
+                let [n, _] = fields[..] else { return false };
+                (n, y)
+            }
+            _ => return false,
+        };
+        fixed_counts::binomial_counts(self.m, self.origins[n], self.origins[y], |id| {
+            self.cuts.resolve(self.m, id)
+        }) == Some(true)
+    }
+
+    // Expose a named inverse logit in the probability field without
+    // changing the binding itself or looking through supplied inputs.
+    fn resolve_probability(&self, head: &str, operands: &mut [NodeId]) {
+        let p = match (head.strip_prefix("broadcast.").unwrap_or(head), operands) {
+            ("log" | "record.fp" | "record.kp", [p]) | ("mapped.Bernoulli", [_, p, _]) => p,
+            ("sub", [one, p])
+                if matches!(
+                    self.m.node(*one),
+                    Node::Lit(Scalar::Int(1) | Scalar::Real(1.0))
+                ) =>
+            {
+                p
+            }
+            ("record.fn.fp" | "record.kn.kp", [_, p]) | ("mapped.Binomial", [_, _, p, _]) => p,
+            _ => return,
+        };
+        if let Some(rhs) = self.cuts.resolve(self.m, *p)
+            && rhs != *p
+            && let Node::Call(call) = self.m.node(rhs)
+            && let Some((op, _)) = crate::lowered::head(self.m, call)
+            && (matches!(op.as_str(), "invlogit" | "broadcast.invlogit")
+                || (matches!(head, "log" | "broadcast.log")
+                    && matches!(op.as_str(), "sub" | "broadcast.sub")))
+        {
+            *p = rhs;
+        }
+    }
+
     fn project_node(&mut self, id: NodeId, depth: usize) -> Option<usize> {
         if let Some(&i) = self.by_node.get(&id) {
             return Some(i);
@@ -805,7 +941,10 @@ impl<'a> Project<'a> {
                 return Some(i);
             }
         }
-        let allowed = !boundary && (!stochastic || stan_matrix || glm);
+        // A measure guard also reports a failed predicate to the caller.
+        // Rewriting it as an ordinary ifelse can discard that check.
+        let allowed = !boundary && !m.is_measure_guard(id) && (!stochastic || stan_matrix || glm);
+        let mut lookup = false;
         let term = match m.node(id) {
             Node::Lit(Scalar::Bool(b)) if allowed => Term::Boolean(*b),
             Node::Lit(Scalar::Real(x)) if allowed => Term::Real(x.to_bits() as i64),
@@ -826,16 +965,53 @@ impl<'a> Project<'a> {
             }
             Node::Call(c)
                 if allowed
-                    && self.lowered_head(id)
-                    && let Some((head, operands)) = crate::lowered::head(m, c) =>
+                    && self.hlo()
+                    && let Some(head @ ("scatter" | "scatter0")) = builtin(m, c)
+                    && c.named.is_empty()
+                    && c.inputs.is_none()
+                    && let [value, n, k] = *c.args
+                    && matches!(m.type_of(value), Some(Type::Scalar(ScalarType::Real)))
+                    && matches!(m.node(n), Node::Lit(Scalar::Int(_)))
+                    && matches!(m.node(k), Node::Lit(Scalar::Int(_))) =>
             {
+                // The sum rule needs the scalar and its type, not the graph
+                // that produced it. Pullbacks can contain thousands of updates.
+                let v = *self
+                    .indices
+                    .entry(Term::Leaf(value.index()))
+                    .or_insert_with(|| {
+                        let i = self.terms.len();
+                        self.terms.push(Term::Leaf(value.index()));
+                        self.origins.push(value);
+                        self.facts.push(fact("real-value", i, []));
+                        i
+                    });
+                Term::Call(
+                    head.to_owned(),
+                    vec![v, self.project(n, depth + 1)?, self.project(k, depth + 1)?],
+                )
+            }
+            Node::Call(c)
+                if allowed
+                    && self.lowered_head(id)
+                    && let Some((head, mut operands)) = crate::lowered::head(m, c) =>
+            {
+                if self.portable_links {
+                    self.resolve_probability(&head, &mut operands);
+                }
                 let args = operands
                     .iter()
                     .map(|&a| self.project(a, depth + 1))
                     .collect::<Option<_>>()?;
                 Term::Call(head, args)
             }
-            Node::Call(c) if allowed && let Some(head) = self.call_name(c) => {
+            Node::Call(c)
+                if allowed
+                    && let Some(head) = self
+                        .table_map(c, depth)
+                        .inspect(|_| lookup = true)
+                        .or_else(|| self.call_name(c)) =>
+            {
                 let named_operation = usize::from(head.starts_with("broadcast."));
                 let args = c.args[named_operation..]
                     .iter()
@@ -843,13 +1019,38 @@ impl<'a> Project<'a> {
                     .collect::<Option<_>>()?;
                 Term::Call(head, args)
             }
+            // Preserve an opaque outer call verbatim, but allow a stable
+            // inner log to reach differentiation through it.
+            Node::Call(c)
+                if allowed
+                    && self.logs.contains_key(&id)
+                    && c.inputs.is_none()
+                    && c.named.is_empty()
+                    && matches!(c.head, CallHead::Builtin(_))
+                    && (1..=4).contains(&c.args.len()) =>
+            {
+                let args = c
+                    .args
+                    .iter()
+                    .map(|&a| self.project(a, depth + 1))
+                    .collect::<Option<_>>()?;
+                Term::Call(format!("enclosing.{}", id.index()), args)
+            }
             _ => Term::Leaf(id.index()),
         };
         // Distinct physical numeric operations may accumulate adjoints in different orders.
         // Keep a separate occurrence opaque, even when its operands are identical.
-        // Zero tests and literal differences have no value adjoints.
-        // Share a lowered link and its parameter record so neither is hidden from the link rules.
-        let share = matches!(&term, Term::Call(head, _) if head == "iszero" || head == "broadcast.iszero" || (self.lowered_head(id) && crate::lowered::link_parameter_head(head)))
+        // Zero tests and literal differences have no value adjoints. After
+        // source AD the emitter interns exponentials by operand across roots.
+        // Keep repeated links, records and scores visible to the portable
+        // logit rewrites. Pre-AD projections have links disabled.
+        let share = matches!(&term, Term::Call(head, _) if head == "iszero" || head == "broadcast.iszero")
+            || matches!(&term, Term::Call(head, _) if self.hlo() && matches!(head.as_str(), "exp" | "broadcast.exp"))
+            || matches!(&term, Term::Call(head, _) if self.lowered_head(id) && crate::lowered::link_parameter_head(head))
+            || matches!(&term, Term::Call(head, _) if self.portable_links
+                && matches!(head.strip_prefix("broadcast.").unwrap_or(head),
+                    "invlogit" | "record.fp" | "record.kp" | "density.Bernoulli" | "mapped.Bernoulli"
+                    | "record.fn.fp" | "record.kn.kp" | "density.Binomial" | "mapped.Binomial"))
             || matches!(&term, Term::Call(head, args) if self.hlo() && head == "sub"
                 && args.iter().all(|&id| matches!(self.terms[id], Term::Integer(_) | Term::Real(_))));
         let term = if matches!(term, Term::Call(_, _)) && !share && self.indices.contains_key(&term)
@@ -875,7 +1076,21 @@ impl<'a> Project<'a> {
         if self.reads_data_boundary(id) {
             self.facts.push(fact("data-boundary", i, []));
         }
+        if allowed && let Some(&Some((op, mapped, x, y))) = self.logs.get(&id) {
+            use FactArg::{Bool, Expr, Str};
+            let x = self.project(x, depth + 1)?;
+            let candidate = if let Some(y) = y {
+                let y = self.project(y, depth + 1)?;
+                fact("log-exp-sum", i, [Bool(mapped), Expr(x), Expr(y)])
+            } else {
+                fact("log-offset", i, [Str(op), Bool(mapped), Expr(x)])
+            };
+            self.facts.push(candidate);
+        }
         let term = &self.terms[i];
+        if lookup && matches!(term, Term::Call(..)) {
+            self.tables.maps.push(i);
+        }
         let input = self.cuts.abi_input(m, id);
         let stored_integer = input
             || matches!(term, Term::Integer(_))
@@ -915,6 +1130,22 @@ impl<'a> Project<'a> {
         if allowed {
             if let Term::Call(head, args) = term {
                 match (head.as_str(), args.as_slice()) {
+                    (
+                        "density.Binomial"
+                        | "broadcast.density.Binomial"
+                        | "broadcast.mapped.Binomial",
+                        _,
+                    ) if !self.hlo() && self.binomial_counts(args) => {
+                        self.facts.push(fact("discrete-counts", i, []));
+                    }
+                    (
+                        "density.Poisson"
+                        | "broadcast.density.Poisson"
+                        | "broadcast.mapped.Poisson",
+                        &[.., y],
+                    ) if fixed_counts::integer_counts(m, self.origins[y]) => {
+                        self.facts.push(fact("discrete-counts", i, []));
+                    }
                     ("interval", [low, high]) => {
                         for &bound in [low, high] {
                             if let Some(key) = interval_bound(&self.terms, bound) {
@@ -942,11 +1173,10 @@ impl<'a> Project<'a> {
                 self.facts.push(summary);
             }
             if self.fixed_poisson
-                && let Term::Call(head, children) = term
+                && let Term::Call(head, children) = &self.terms[i]
                 && head == "sum"
                 && let [cells] = children.as_slice()
-                && let Some(partition) = Partition::prove(m, id, |n| self.cuts.resolve(m, n))
-                && self.cuts.abi_input(m, partition.source)
+                && let Some(partition) = Partition::prove(m, id, &self.cuts)
             {
                 let cells = *cells;
                 let source = self.project(partition.source, depth + 1)?;
@@ -1078,6 +1308,19 @@ impl<'a> Project<'a> {
                         continue;
                     }
                     match head.as_str() {
+                        head if head.starts_with("enclosing.") => {
+                            let source = self.origins[*extraction.sources.get(&i)?];
+                            flatppl_core::graph::rebuild_with_children(m, source, &args)
+                        }
+                        head if let Some(family) = head.strip_prefix("tails.") => {
+                            let args: [NodeId; 4] = args.try_into().ok()?;
+                            fixed_counts::tails::score(
+                                m,
+                                family,
+                                args,
+                                self.count_tails.get(&args[3])?,
+                            )
+                        }
                         "special-functions.log_ndtr" => {
                             let module = flatppl_core::graph::special_functions_alias(m);
                             let fun = flatppl_core::graph::member_ref(
@@ -1115,7 +1358,10 @@ impl<'a> Project<'a> {
                                 inputs: None,
                             }))
                         }
-                        head if let Some(op) = head.strip_prefix("broadcast.") => {
+                        head if let Some(op) = head
+                            .strip_prefix("broadcast.")
+                            .or_else(|| head.strip_prefix("table.")) =>
+                        {
                             let op = m.intern(op);
                             let op = m.alloc(Node::Const(op));
                             let mut operands = vec![op];
@@ -1135,7 +1381,10 @@ impl<'a> Project<'a> {
         for i in spans {
             let id = created[&i];
             if let Some(&source) = extraction.sources.get(&i)
-                && let Some(span) = self.m.span_of(self.origins[source])
+                && let Some(span) = self
+                    .origins
+                    .get(source)
+                    .and_then(|&node| self.m.span_of(node))
             {
                 m.set_span(id, span);
             }
@@ -1180,8 +1429,11 @@ fn prepare<'a>(
     profile: Profile,
     stage: Stage,
     sufficient_statistics: bool,
+    portable_links: bool,
+    logs: bool,
 ) -> Option<Prepared<'a>> {
-    let mut project = Project::new(m, profile, stage, sufficient_statistics);
+    let mut project = Project::new(m, profile, stage, sufficient_statistics, logs);
+    project.portable_links = portable_links;
     let mut selected: HashSet<_> = names.into_iter().flatten().copied().collect();
     if names.is_some() && !project.hlo() {
         let mut work: Vec<_> = selected.iter().copied().collect();
@@ -1237,7 +1489,15 @@ pub(super) fn roundtrip(m: &Module, names: Option<&[Symbol]>) -> Option<(Module,
         outputs,
         roots,
         ..
-    } = prepare(m, names, Profile::Portable, Stage::Lowered, false)?;
+    } = prepare(
+        m,
+        names,
+        Profile::Portable,
+        Stage::Lowered,
+        false,
+        false,
+        false,
+    )?;
     let mut out = m.clone();
     let mut created: HashMap<usize, NodeId> = HashMap::new();
     let mut rebuilt = 0;
@@ -1302,14 +1562,35 @@ pub(super) fn optimise(
         bindings,
         outputs,
         roots,
-    } = prepare(m, names, profile, stage, sufficient_statistics)?;
+    } = prepare(
+        m,
+        names,
+        profile,
+        stage,
+        sufficient_statistics,
+        lowered && !rules.disables_ruleset("links"),
+        (lowered || matches!(profile, Profile::StableHlo { .. }))
+            && rules.enables_ruleset("stable-logs"),
+    )?;
     if lowered
         && rules.disables_ruleset("links")
-        && !project.facts.iter().any(|f| f.name == "fixed-trials")
+        && !project.facts.iter().any(|f| {
+            matches!(
+                f.name,
+                "fixed-trials" | "fixed-tails" | "log-offset" | "log-exp-sum"
+            )
+        })
     {
         return None;
     }
     let transposed_cells = project.transposed_cells();
+    let softplus = |fact: &Fact| {
+        matches!(
+            (fact.name, fact.args.as_slice()),
+            ("log-offset", [FactArg::Expr(_), FactArg::Str("exp"), ..])
+        )
+    };
+    let shared_exp = project.hlo() && project.facts.iter().any(softplus);
     let affine_transports = gaussian::partial_transports(&project.facts);
     let vector_selectors = match profile {
         Profile::StableHlo { dtype, .. }
@@ -1322,7 +1603,8 @@ pub(super) fn optimise(
         }
         _ => None,
     };
-    if !transposed_cells.is_empty()
+    if shared_exp
+        || !transposed_cells.is_empty()
         || vector_selectors.is_some()
         || !project.poisson.is_empty()
         || !project.concats.is_empty()
@@ -1346,6 +1628,20 @@ pub(super) fn optimise(
             readers,
         )?;
         let (uses, other) = counts.split_at(project.origins.len());
+        // After AD a second consumer can still need exp(x). Replacing
+        // only its logarithm would introduce a second exponential.
+        if shared_exp {
+            project.facts.retain(|fact| {
+                if softplus(fact)
+                    && let FactArg::Expr(i) = fact.args[0]
+                    && let Term::Call(_, args) = &project.terms[i]
+                    && let Some(inner) = args.last()
+                {
+                    return uses[*inner] == 1;
+                }
+                true
+            });
+        }
         let (cat_uses, poisson_uses) = other.split_at(project.concats.len());
         for (site, point) in affine_transports {
             if uses[point] == 1 && project.cuts.abi_input(m, project.origins[point]) {
@@ -1398,6 +1694,7 @@ pub(super) fn optimise(
             }
         }
     }
+    project.tabulate(rules);
     let winners = engine::optimise(
         &mut project.terms,
         &roots,

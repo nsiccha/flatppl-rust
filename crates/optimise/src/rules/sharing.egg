@@ -10,6 +10,15 @@
 (ruleset selector-facts)
 (ruleset sharing)
 
+; The host aligns checked selectors. Extraction requires a finite,
+; closed witness for the selected table and each of its operands.
+(relation table-range (Expr i64 i64))
+(relation baked-lookup (Expr Expr))
+(relation lookup-lanes (Expr i64))
+(rule ((baked-lookup score gather))
+      ((union score gather))
+  :ruleset sharing :name "sharing.map-before-lookup")
+
 (rule ((= gather (B head x selector))
        (real-vector x n)
        (fixed-selector head selector k lo hi id unique identity)

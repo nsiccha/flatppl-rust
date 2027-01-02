@@ -14,7 +14,7 @@ fn emit_mode(source: &str, sample: bool) -> Result<String, String> {
         Some(&roots),
         &flatppl_stablehlo::LOWERING_OPTIONS,
     )
-    .expect("determinize");
+    .map_err(|error| format!("{error:?}"))?;
     flatppl_stablehlo::emit(
         &lowered,
         if sample {
@@ -65,6 +65,111 @@ fn runtime_scale_reports_status_9() {
     // the density's guard for an infinite variate (§03 "Note on infinities").
     assert_eq!(ir.matches("stablehlo.compare").count(), 2, "{ir}");
     assert_eq!(ir.matches("stablehlo.compare EQ,").count(), 1, "{ir}");
+}
+
+#[test]
+fn ordered_mass_checks_the_parameters_of_the_integrated_law() {
+    for law in ["Normal(0.0, t)", "Exponential(t)"] {
+        let ir = emit(&format!(
+            "t = elementof(reals)\ninputs = t\noutputs = totalmass(truncate(iid({law}, 3), ordered(3)))"
+        ));
+        assert!(checked(&ir), "{law}: {ir}");
+    }
+}
+
+#[test]
+fn normalization_checks_for_positive_finite_mass() {
+    for law in [
+        "truncate(Dirac(1.0), interval(1.5, 2.0))",
+        "truncate(Dirac(x), interval(1.5, 2.0))",
+        "superpose(weighted(x, Normal(0.0, 1.0)), weighted(x, Normal(1.0, 1.0)))",
+        "ksuperpose(Normal, [x, x], [0.0, 1.0], 1.0)",
+    ] {
+        let ir = emit(&density("", &format!("normalize({law})"), "reals"));
+        assert!(checked(&ir), "{law}: {ir}");
+    }
+    let ir = emit(&density(
+        "",
+        "normalize(truncate(Categorical([0.0, 0.0, 1.0]), interval(1, 2)))",
+        "posintegers",
+    ));
+    assert!(checked(&ir), "{ir}");
+}
+
+#[test]
+fn total_mass_checks_weights_even_without_normalization() {
+    // At w = -0.5 the sum would still be positive. At w = 0 the law is valid.
+    for law in [
+        "weighted(w, Normal(0.0, 1.0))",
+        "superpose(weighted(w, Normal(0.0, 1.0)), weighted(1.0, Normal(1.0, 1.0)))",
+        "superpose(Normal(0.0, 1.0), weighted(w, Normal(1.0, 1.0)))",
+    ] {
+        let ir = emit(&format!(
+            "w = elementof(reals)\ninputs = w\noutputs = totalmass({law})"
+        ));
+        assert!(checked(&ir), "{law}: {ir}");
+        assert!(ir.contains("stablehlo.compare GE, %arg0,"), "{law}: {ir}");
+    }
+}
+
+#[test]
+fn a_positive_total_cannot_hide_a_negative_mixture_weight() {
+    // At w = -0.5 the total is still 0.5. Check w itself, allowing zero.
+    for (a, b) in [("w", "1.0"), ("1.0", "w")] {
+        let law = format!(
+            "normalize(superpose(weighted({a}, Normal(0.0, 1.0)), weighted({b}, Normal(1.0, 1.0))))"
+        );
+        let ir = emit(&density("w = elementof(reals)", &law, "reals"));
+        assert!(checked(&ir), "{law}: {ir}");
+        assert!(ir.contains("stablehlo.compare GE, %arg0,"), "{law}: {ir}");
+    }
+}
+
+#[test]
+fn unit_mass_of_a_normalized_law_requires_a_nonempty_cut() {
+    let ir = emit(
+        "x = elementof(reals)\ninputs = x\noutputs = totalmass(normalize(truncate(Dirac(x), interval(1.5, 2.0))))",
+    );
+    assert!(checked(&ir), "{ir}");
+}
+
+#[test]
+fn disjoint_supports_cannot_normalize() {
+    for law in [
+        "truncate(Uniform(interval(0.0, 1.0)), interval(2.0, 3.0))",
+        "truncate(Exponential(2.0), interval(-1.0, 0.0))",
+        "truncate(Normal(0.0, 1.0), interval(1.0, 1.0))",
+    ] {
+        let query = density("", &format!("normalize({law})"), "reals");
+        let refusal = emit_mode(&query, false).unwrap_err();
+        assert!(refusal.contains("nonzero total mass"), "{law}: {refusal}");
+    }
+}
+
+#[test]
+fn positive_constant_masses_need_no_runtime_check() {
+    for law in [
+        "weighted(2.0, Normal(0.0, 1.0))",
+        "truncate(Uniform(interval(0.0, 1.0)), interval(0.0, 0.5))",
+        "superpose(weighted(2.0, Normal(0.0, 1.0)), weighted(3.0, Normal(1.0, 1.0)))",
+        "ksuperpose(Normal, [2.0, 3.0], [0.0, 1.0], 1.0)",
+    ] {
+        let ir = emit(&density("", &format!("normalize({law})"), "reals"));
+        assert!(!ir.contains("flatppl.runtime_status"), "{law}: {ir}");
+    }
+}
+
+#[test]
+fn zero_mass_and_authored_nan_are_not_parameter_errors() {
+    for expr in [
+        "totalmass(truncate(Dirac(x), interval(1.5, 2.0)))",
+        "ifelse(isfinite(x), x, 0.0 / 0.0)",
+    ] {
+        let ir = emit(&format!(
+            "x = elementof(reals)\ninputs = x\noutputs = {expr}"
+        ));
+        assert!(!checked(&ir), "{expr}: {ir}");
+    }
 }
 
 #[test]
@@ -192,6 +297,21 @@ fn a_vector_parameter_is_checked_per_element() {
         "{ir}"
     );
     assert!(!ir.contains("applies stablehlo.or"), "{ir}");
+}
+
+#[test]
+fn promoted_probabilities_replace_the_softmax_including_singleton_batches() {
+    for (p, score) in [
+        ("softmax(q)", "logdensityof(Categorical(p), 2)"),
+        ("[softmax(q)]", "logdensityof(Categorical0.(p), [1])"),
+        ("softmax(q)", "logdensityof(Multinomial(1, p), [0, 1, 0])"),
+    ] {
+        let ir = emit(&format!(
+            "q = [0.0, -120.0, -2.0]\np = {p}\ninputs = (q, p)\noutputs = {score}\n"
+        ));
+        assert!(checked(&ir), "{ir}");
+        assert!(!ir.contains("stablehlo.exponential"), "{ir}");
+    }
 }
 
 #[test]

@@ -87,6 +87,8 @@ mod ode;
 mod packed_gathers;
 #[path = "packing.rs"]
 mod packing;
+#[path = "parallel_sums.rs"]
+mod parallel_sums;
 #[path = "param_domains.rs"]
 mod param_domains;
 #[path = "pointwise.rs"]
@@ -194,6 +196,59 @@ impl BoundTuple {
     }
 }
 
+/// A fresh frame only shadows the values it writes. The rest of the
+/// enclosing graph stays available without copying its entire SSA cache.
+#[derive(Clone, Default)]
+struct NodeMemo {
+    values: HashMap<NodeId, Value>,
+    frames: Vec<HashMap<NodeId, Option<Value>>>,
+}
+
+impl NodeMemo {
+    fn get(&self, id: &NodeId) -> Option<&Value> {
+        self.values.get(id)
+    }
+
+    fn contains_key(&self, id: &NodeId) -> bool {
+        self.values.contains_key(id)
+    }
+
+    fn enter(&mut self) {
+        self.frames.push(HashMap::new());
+    }
+
+    fn insert(&mut self, id: NodeId, value: Value) -> Option<Value> {
+        let old = self.values.insert(id, value);
+        if let Some(frame) = self.frames.last_mut() {
+            frame.entry(id).or_insert_with(|| old.clone());
+        }
+        old
+    }
+
+    fn remove(&mut self, id: &NodeId) {
+        if let Some(old) = self.values.remove(id)
+            && let Some(frame) = self.frames.last_mut()
+        {
+            frame.entry(*id).or_insert(Some(old));
+        }
+    }
+
+    fn leave(&mut self, keep: impl Fn(NodeId) -> bool) {
+        for (id, old) in self.frames.pop().expect("active memo frame") {
+            if let Some(previous) = old {
+                self.values.insert(id, previous);
+            } else if keep(id) {
+                // A retained value is still local to the enclosing frame.
+                if let Some(parent) = self.frames.last_mut() {
+                    parent.entry(id).or_insert(None);
+                }
+            } else {
+                self.values.remove(&id);
+            }
+        }
+    }
+}
+
 /// Emits textual StableHLO into an internal buffer while assigning fresh SSA
 /// names and tracking which FlatPDL [`NodeId`]s have already been lowered.
 #[derive(Clone)]
@@ -206,7 +261,7 @@ pub struct Emitter<'m> {
     dtype: Dtype,
     restrict_enzyme_compatible: bool,
     /// See [`crate::EmitOptions::source_derivative`].
-    source_derivative: bool,
+    pub(crate) source_derivative: bool,
     check_parameters: bool,
     pub(crate) sufficient_statistics: bool,
     /// A tentative fixed-design reduction can materialize small integer histories.
@@ -223,7 +278,7 @@ pub struct Emitter<'m> {
     pub(crate) ode_coupled_needed: bool,
     rules: crate::RulePolicy,
     /// The program is replayed over host batch axes after lowering.
-    host_batch: bool,
+    pub(crate) host_batch: bool,
     runtime_batch_rank: usize,
     runtime_status: Option<Value>,
     runtime_unmapped_check: bool,
@@ -241,7 +296,10 @@ pub struct Emitter<'m> {
     /// point for a caller-bound leaf (a function/kernel argument's `NodeId`
     /// pre-bound to its `%argN` `Value` via [`Emitter::bind`]) before the body
     /// graph that references it is walked.
-    memo: HashMap<NodeId, Value>,
+    memo: NodeMemo,
+    /// A caller-supplied value can replace the source expression. Memoized
+    /// computations retain their definition, even if a sibling used them first.
+    bound: HashSet<NodeId>,
     /// Concrete callback annotations are scoped to the current application.
     scoped_types: HashMap<NodeId, Type>,
     scoped_inputs: HashMap<NodeId, Type>,
@@ -301,6 +359,8 @@ pub struct Emitter<'m> {
     scan_terminals: HashMap<NodeId, sequences::Components>,
     /// The scalar item and its inclusive bounds during a scan callback.
     scan_index: Option<(String, i64, i64)>,
+    /// A step with sparse updates can consume short rows by component.
+    step_point_updates: bool,
     /// The fan-out batch shape, set by [`crate::registry::lower_sample`] around
     /// a batched `builtin_sample(rng, ctor, input, n)` (spec §07 size dims).
     /// When `Some`, [`Emitter::rng`] OVERRIDES the per-element `out_ty` the
@@ -346,7 +406,8 @@ impl<'m> Emitter<'m> {
             pooling_yields: false,
             integrating: false,
             next: 0,
-            memo: HashMap::new(),
+            memo: NodeMemo::default(),
+            bound: HashSet::new(),
             scoped_types: HashMap::new(),
             scoped_inputs: HashMap::new(),
             inference_module: None,
@@ -373,6 +434,7 @@ impl<'m> Emitter<'m> {
             scan_demand: None,
             scan_terminals: HashMap::new(),
             scan_index: None,
+            step_point_updates: false,
             batch_shape: None,
             columns: HashMap::new(),
             tuple_inputs: HashMap::new(),
@@ -421,7 +483,10 @@ impl<'m> Emitter<'m> {
 
     /// Drop the lowered values of `nodes`, so the next lowering recomputes them.
     pub(crate) fn forget_nodes(&mut self, nodes: &HashSet<NodeId>) {
-        self.memo.retain(|node, _| !nodes.contains(node));
+        // Record each removal so an enclosing region gets its values back.
+        for node in nodes {
+            self.memo.remove(node);
+        }
         self.columns.retain(|(node, _), _| !nodes.contains(node));
     }
 
@@ -672,9 +737,25 @@ impl<'m> Emitter<'m> {
         b: &Value,
         combine: impl Fn((i64, i64), (i64, i64)) -> Option<(i64, i64)>,
     ) {
+        // Even an unknown integer acquires one bound from min or max.
+        // A later sum or difference may wrap at the target width.
+        let full = match self.dtype {
+            Dtype::F32 => (i64::from(i32::MIN), i64::from(i32::MAX)),
+            Dtype::F64 => (i64::MIN, i64::MAX),
+        };
+        // On CPU the guard on a batched gather shares the index tensor
+        // across readers. Removing it can duplicate the whole index map.
+        let infer_partial = self.target != crate::Target::Cpu || out.ty == MlirTy::Scalar;
+        let bounds = |v| {
+            self.known_range(v)
+                .or_else(|| infer_partial.then_some(full))
+        };
         if out.elem == ElemKind::Int
-            && let (Some(ra), Some(rb)) = (self.known_range(a), self.known_range(b))
-            && let Some(range) = combine(ra, rb)
+            && let (Some(a), Some(b)) = (bounds(a), bounds(b))
+            && let Some(range) = combine(a, b)
+            && range != full
+            && self.int_fits(range.0)
+            && self.int_fits(range.1)
         {
             self.set_range(out, range);
         }
@@ -792,14 +873,57 @@ impl<'m> Emitter<'m> {
         if let Some(value) = self.fold_unary(op, a) {
             return value;
         }
-        let ty_text = a.ty.render(self.dtype, a.elem);
-        let ssa = self.pure_like(format!("{op} {} : {ty_text}", a.ssa), a);
+        // Unary maps commute with a change of logical axes. Evaluate the map
+        // on the source so that other views can share its physical result.
+        if self.source_derivative
+            && self.target == crate::Target::Cpu
+            && let Some(Pointwise::Reshape(input)) = self.pointwise.get(&a.ssa).map(|p| &p.op)
+            && input.ty == a.ty
+        {
+            let input = input.clone();
+            let out = self.unary(op, &input);
+            return self.axes_view(&out, self.axes_of(a));
+        }
+        let ssa = if self.target == crate::Target::Cpu
+            && matches!(self.dtype, Dtype::F64)
+            && matches!(
+                op,
+                "stablehlo.exponential" | "stablehlo.sine" | "stablehlo.log" | "stablehlo.logistic"
+            )
+            && let Some(value) = self.repeated_unary(op, a)
+        {
+            value.ssa
+        } else if self.source_derivative
+            && op == "stablehlo.logistic"
+            // GPU f32 recomputes the sigmoid more cheaply than storing its tail.
+            && (self.target == crate::Target::Cpu || matches!(self.dtype, Dtype::F64))
+            && let Some(value) = self.shared_logistic(a)
+        {
+            value.ssa
+        } else {
+            self.pure_like(self.unary_rhs(op, a), a)
+        };
+        // A downstream density can still recover its log rate or logit.
         self.remember_pointwise(&ssa, a, Pointwise::Unary(op.to_owned(), a.clone()));
         Value {
             ssa,
             ty: a.ty.clone(),
             elem: a.elem,
         }
+    }
+
+    fn unary_rhs(&self, op: &str, a: &Value) -> String {
+        format!("{op} {} : {}", a.ssa, a.ty.render(self.dtype, a.elem))
+    }
+
+    fn cached_unary(&self, op: &str, a: &Value) -> Option<Value> {
+        let key = (self.unary_rhs(op, a), self.axes.get(&a.ssa).cloned());
+        let ssa = self.pure_ops.get(&key)?.clone();
+        Some(Value {
+            ssa,
+            ty: a.ty.clone(),
+            elem: a.elem,
+        })
     }
 
     /// Emit one elementwise binary op at `a`'s shape, with NO broadcasting —
@@ -811,6 +935,44 @@ impl<'m> Emitter<'m> {
     fn emit_binary(&mut self, op: &str, a: &Value, b: &Value) -> Value {
         if let Some(value) = self.fold_binary(op, a, b) {
             return value;
+        }
+        // As for unary maps, the primal and its pullback may see the
+        // same columns through different logical axes. Both operands
+        // already have their final physical shape after broadcast_pair.
+        if self.source_derivative
+            && self.target == crate::Target::Cpu
+            && let Some(Pointwise::Reshape(x)) = self.pointwise.get(&a.ssa).map(|p| &p.op)
+            && let Some(Pointwise::Reshape(y)) = self.pointwise.get(&b.ssa).map(|p| &p.op)
+            && x.ty == a.ty
+            && y.ty == b.ty
+            && self.axes_of(x) == self.axes_of(y)
+        {
+            let (x, y) = (x.clone(), y.clone());
+            let out = self.emit_binary(op, &x, &y);
+            return self.axes_view(&out, self.axes_of(a));
+        }
+        // A loop step often reads these components again before storing the
+        // vector. Keeping them scalar avoids one GPU kernel per intermediate
+        // vector. Slicing a computed tensor can instead duplicate its producer.
+        if let Some(width) = self.step_width(a)
+            && matches!(
+                op,
+                "stablehlo.add" | "stablehlo.subtract" | "stablehlo.multiply" | "stablehlo.divide"
+            )
+            && self.batch_rank(a) == 0
+            && self.batch_rank(b) == 0
+            && ((self.component_step_operand(a) && self.simple_step_operand(b))
+                || (self.component_step_operand(b) && self.simple_step_operand(a)))
+        {
+            let rows = (0..width)
+                .map(|i| {
+                    let a = self.step_component(a, i);
+                    let b = self.step_component(b, i);
+                    self.emit_binary(op, &a, &b)
+                })
+                .collect::<Vec<_>>();
+            let v = self.vector(&rows);
+            return self.axes_view(&v, self.axes_of(a));
         }
         // Scalar dots through slice/reshape chains crash Enzyme's adjoint.
         // Only products of two dynamic tensors need the dot lowering to
@@ -893,7 +1055,16 @@ impl<'m> Emitter<'m> {
             let (re, im) = crate::complex::binary_parts(self, op, left, right);
             return self.join_complex(&re, &im);
         }
-        let target = if elem_rank(a.elem) >= elem_rank(b.elem) {
+        // §03 embeds booleans as 0 and 1 in arithmetic. Even a pair
+        // of predicates needs integer width for the sum or difference.
+        let target = if a.elem == ElemKind::Bool
+            && b.elem == ElemKind::Bool
+            && matches!(
+                op,
+                "stablehlo.add" | "stablehlo.subtract" | "stablehlo.multiply"
+            ) {
+            ElemKind::Int
+        } else if elem_rank(a.elem) >= elem_rank(b.elem) {
             a.elem
         } else {
             b.elem
@@ -956,6 +1127,9 @@ impl<'m> Emitter<'m> {
     }
 
     pub fn div(&mut self, a: &Value, b: &Value) -> Value {
+        if let Some(value) = self.unshifted_softmax(a, b) {
+            return value;
+        }
         self.binary_real("stablehlo.divide", a, b)
     }
     pub fn pow(&mut self, a: &Value, b: &Value) -> Value {
@@ -1027,6 +1201,10 @@ impl<'m> Emitter<'m> {
     }
 
     pub fn neg(&mut self, a: &Value) -> Value {
+        if a.elem == ElemKind::Bool {
+            let integer = self.convert(a, ElemKind::Int);
+            return self.unary("stablehlo.negate", &integer);
+        }
         self.unary("stablehlo.negate", a)
     }
     pub fn log(&mut self, a: &Value) -> Value {
@@ -1039,6 +1217,10 @@ impl<'m> Emitter<'m> {
         self.unary_real("stablehlo.sqrt", a)
     }
     pub fn abs(&mut self, a: &Value) -> Value {
+        // Both absolute value and squaring preserve 0 and 1.
+        if a.elem == ElemKind::Bool {
+            return self.convert(a, ElemKind::Real);
+        }
         if a.elem == ElemKind::Complex {
             let (re, im) = crate::complex::split(self, a);
             return crate::complex::magnitude(self, &re, &im);
@@ -1117,6 +1299,10 @@ impl<'m> Emitter<'m> {
     /// polymorphic through [`Emitter::mul`], so an integer operand keeps an
     /// integer square.
     pub fn abs2(&mut self, a: &Value) -> Value {
+        // Both absolute value and squaring preserve 0 and 1.
+        if a.elem == ElemKind::Bool {
+            return self.convert(a, ElemKind::Real);
+        }
         if a.elem == ElemKind::Complex {
             let (re, im) = crate::complex::split(self, a);
             return crate::complex::squared_magnitude(self, &re, &im);
@@ -1322,25 +1508,32 @@ impl<'m> Emitter<'m> {
         self.select(&near, &near_v, &far_v)
     }
 
-    /// `softplus(x) = ln(1 + eˣ)` (spec §07). Positive `x` reads
-    /// `x + log1p(e⁻ˣ)`, the rest `log1p(eˣ)`, so no lane exponentiates a large
-    /// positive number. Each branch reads `x` held at an interior point of its
-    /// range (1 and −1), not at the cut 0, so the derivative at 0 is ½.
+    /// softplus(x) = max(x, 0) + log1p(exp(−|x|)).
+    /// Opposite logits share the tail and its choice of side at zero.
+    /// Select the complete branches so AD cannot break a separate max tie.
     pub(crate) fn softplus(&mut self, a: &Value) -> Value {
         let a = self.convert(a, ElemKind::Real);
-        let zero = self.constant_like(0.0, &a);
-        let positive = self.compare("GT", &a, &zero);
-        let high_hold = self.constant_like(1.0, &a);
-        let low_hold = self.constant_like(-1.0, &a);
-        let high = self.select(&positive, &a, &high_hold);
-        let low = self.select(&positive, &low_hold, &a);
-        let decay = self.neg(&high);
-        let decay = self.exp(&decay);
-        let high_v = self.log1p(&decay);
-        let high_v = self.add(&high, &high_v);
-        let growth = self.exp(&low);
-        let low_v = self.log1p(&growth);
-        self.select(&positive, &high_v, &low_v)
+        let (x, reversed) = match self.pointwise.get(&a.ssa).map(|p| &p.op) {
+            Some(Pointwise::Unary(op, x)) if op == "stablehlo.negate" => (x.clone(), true),
+            _ => (a.clone(), false),
+        };
+        let zero = self.constant_like(0.0, &x);
+        let nonnegative = self.compare("GE", &x, &zero);
+        let exponent = if self.restrict_enzyme_compatible {
+            let negative = self.neg(&x);
+            self.select(&nonnegative, &negative, &x)
+        } else {
+            let magnitude = self.abs(&x);
+            self.neg(&magnitude)
+        };
+        let decay = self.exp(&exponent);
+        let tail = self.log1p(&decay);
+        let shifted = self.add(&a, &tail);
+        if reversed {
+            self.select(&nonnegative, &tail, &shifted)
+        } else {
+            self.select(&nonnegative, &shifted, &tail)
+        }
     }
 
     /// `logaddexp(a, b) = ln(eᵃ + eᵇ)` (spec §07): the larger argument plus
@@ -2121,6 +2314,13 @@ impl<'m> Emitter<'m> {
         {
             return value;
         }
+        if operand.elem == ElemKind::Int
+            && operand_dims.len() == 1
+            && let Some(value) =
+                self.fold_gather_cells(operand, &idx0, idx.ty.clone(), self.axes_of(operand))
+        {
+            return value;
+        }
 
         let idx2d = self.reshape(&idx0, MlirTy::Ranked(vec![n, Some(1)]));
         let mut result_dims = operand_dims.to_vec();
@@ -2328,14 +2528,65 @@ impl<'m> Emitter<'m> {
     /// tensor<1x3xf32>) -> tensor<2x3xf32>`).
     pub fn vector(&mut self, elems: &[Value]) -> Value {
         let value = self.vector_rows(elems);
-        // Rows are kept for unrolled scan histories only.
-        if self.unrolling > 0
+        if (self.unrolling > 0 || self.step_width(&value).is_some())
             && self.batch_rank(&value) == 0
             && elems.iter().all(|v| self.batch_rank(v) == 0)
         {
             self.remember_rows(&value, elems.to_vec());
         }
         value
+    }
+
+    const STEP_WIDTHS: std::ops::RangeInclusive<u64> = 2..=4;
+
+    fn step_width(&self, v: &Value) -> Option<u64> {
+        if self.region_depth == 0
+            || self.target != crate::Target::Gpu
+            || self.restrict_enzyme_compatible
+        {
+            return None;
+        }
+        match shape(&v.ty) {
+            [Some(n)] if v.elem == ElemKind::Real && Self::STEP_WIDTHS.contains(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn step_update_width(&self, v: &Value) -> Option<u64> {
+        self.step_width(v).filter(|_| self.step_point_updates)
+    }
+
+    fn component_step_operand(&self, v: &Value) -> bool {
+        self.known_rows.contains_key(&v.ssa)
+            || (self.step_point_updates
+                && matches!(
+                    self.pointwise.get(&v.ssa).map(|p| &p.op),
+                    Some(Pointwise::DynamicGather(..))
+                ))
+    }
+
+    fn simple_step_operand(&self, v: &Value) -> bool {
+        if self.component_step_operand(v) {
+            return true;
+        }
+        match self.pointwise.get(&v.ssa).map(|p| &p.op) {
+            None | Some(Pointwise::Broadcast(..)) => true,
+            Some(Pointwise::Select(c, _, _)) => self.step_point_updates && c.ty == MlirTy::Scalar,
+            _ => false,
+        }
+    }
+
+    fn step_component(&mut self, v: &Value, i: u64) -> Value {
+        if let Some(row) = self.known_row(v, i) {
+            return row;
+        }
+        if let Some(Pointwise::Broadcast(scalar, _)) = self.pointwise.get(&v.ssa).map(|p| &p.op)
+            && scalar.ty == MlirTy::Scalar
+        {
+            return scalar.clone();
+        }
+        let row = self.slice(v, &[i], &[i + 1], &[1]);
+        self.reshape(&row, MlirTy::Scalar)
     }
 
     /// Remember the leading-axis rows of an unbatched tensor.
@@ -2414,7 +2665,7 @@ impl<'m> Emitter<'m> {
             return value;
         }
         if let Some((source, indices)) = self.static_selections(elems, false)
-            && let Some(value) = self.gather_input_selection(&source, &indices, axes.clone())
+            && let Some(value) = self.assemble_selection(&source, &indices, axes.clone())
         {
             return value;
         }
@@ -2584,7 +2835,7 @@ impl<'m> Emitter<'m> {
             elem: a.elem,
         };
         self.copy_range(a, &out);
-        // Reverse has no view recipe, so remember its fixed values here.
+        self.remember_pointwise(&out.ssa, &out, Pointwise::Reverse(a.clone(), dims.to_vec()));
         if let Some(values) = self.fixed_reversed(a, dims) {
             self.remember_constant(&out.ssa, values);
         }
@@ -2599,7 +2850,7 @@ impl<'m> Emitter<'m> {
 
     /// `%N = stablehlo.pad %a, %zero, low = [...], high = [...], interior = [...]`
     /// — `a` placed `low[k]` cells from the start of axis `k` in a zero tensor
-    /// `low[k] + n_k + high[k]` long. `a` must be static and unbatched.
+    /// `low[k] + n_k + high[k]` long. The padding covers physical axes.
     pub fn pad_zeros(&mut self, a: &Value, low: &[u64], high: &[u64]) -> Value {
         if let Some(value) = self.map_complex_shape(a, |e, v| e.pad_zeros(v, low, high)) {
             return value;
@@ -2634,11 +2885,17 @@ impl<'m> Emitter<'m> {
             MlirTy::Scalar.render(self.dtype, a.elem),
             out.render(self.dtype, a.elem),
         ));
-        Value {
+        let value = Value {
             ssa,
             ty: out,
             elem: a.elem,
-        }
+        };
+        self.remember_pointwise(
+            &value.ssa,
+            &value,
+            Pointwise::PadZeros(a.clone(), low.to_vec(), high.to_vec()),
+        );
+        value
     }
 
     // ---- CHLO special functions ------------------------------------------
@@ -2732,6 +2989,38 @@ impl<'m> Emitter<'m> {
     // parses), so there is no op helper for it here.
 
     // ---- reductions -------------------------------------------------------
+
+    // A broadcast guard can prevent CPU vectorization of an entire score.
+    // Sum each arm in the original order and check the predicate once.
+    // A uniform fallback adds no second traversal of the input data.
+    fn guarded_sum(&mut self, a: &Value) -> Option<Value> {
+        if a.elem != ElemKind::Real
+            || self.batch_rank(a) != 0
+            || !matches!(batching::shape(&a.ty), [Some(1..)])
+        {
+            return None;
+        }
+        let mut current = a;
+        while let Some(Pointwise::Reshape(v)) = self.pointwise.get(&current.ssa).map(|p| &p.op) {
+            if v.ty != a.ty || v.ssa == current.ssa {
+                return None;
+            }
+            current = v;
+        }
+        let Pointwise::Select(c, x, y) = &self.pointwise.get(&current.ssa)?.op else {
+            return self.masked_sum(a);
+        };
+        let predicate = self.scalar_source(c);
+        if predicate.ty != MlirTy::Scalar || self.scalar_source(y).ty != MlirTy::Scalar {
+            return None;
+        }
+        let (x, y) = (x.clone(), y.clone());
+        let terms = self.axes_view(&x, self.axes_of(a));
+        let fallback = self.axes_view(&y, self.axes_of(a));
+        let sum = self.reduce_sum(&terms);
+        let other = self.reduce_sum(&fallback);
+        Some(self.select(&predicate, &sum, &other))
+    }
 
     /// Full reduction (all axes) to a scalar via repeated `stablehlo.add`.
     pub fn reduce_sum(&mut self, a: &Value) -> Value {
@@ -2854,36 +3143,95 @@ impl<'m> Emitter<'m> {
         {
             return parts;
         }
-        let zero = self.scatter_zero(updates.elem);
         let mut output_shape = shape(&updates.ty).to_vec();
         output_shape[0] = Some(rows);
-        let update_window_dims = if output_shape.len() > 1 {
-            let dims: Vec<_> = (1..output_shape.len()).map(|dim| dim.to_string()).collect();
-            format!("update_window_dims = [{}], ", dims.join(", "))
-        } else {
-            String::new()
-        };
-        let ty = MlirTy::Ranked(output_shape);
-        let initial = self.broadcast_in_dim(&zero, &[], ty.clone());
-        let mut dims = shape(&indices.ty).to_vec();
-        dims.push(Some(1));
-        let indices = self.reshape(indices, MlirTy::Ranked(dims));
-        let scalar_ty = MlirTy::Scalar.render(self.dtype, updates.elem);
-        let result_ty = ty.render(self.dtype, updates.elem);
-        let left = self.fresh();
-        let right = self.fresh();
-        let sum = self.fresh();
-        let ssa = self.pure(format!(
-            "\"stablehlo.scatter\"({}, {}, {}) <{{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<{update_window_dims}inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>, unique_indices = false}}> ({{\n^bb0({left}: {scalar_ty}, {right}: {scalar_ty}):\n  {sum} = stablehlo.add {left}, {right} : {scalar_ty}\n  stablehlo.return {sum} : {scalar_ty}\n}}) : ({result_ty}, {}, {}) -> {result_ty}",
-            initial.ssa, indices.ssa, updates.ssa,
-            indices.ty.render(self.dtype, ElemKind::Int),
-            updates.ty.render(self.dtype, updates.elem),
-        ));
-        Value {
-            ssa,
-            ty,
-            elem: updates.elem,
+        let window: Vec<_> = (1..output_shape.len()).collect();
+        self.scatter_add(
+            MlirTy::Ranked(output_shape),
+            &[0],
+            std::slice::from_ref(indices),
+            &window,
+            updates,
+            0,
+        )
+    }
+
+    /// Repeating a vector of positions is a broadcast. Its transpose
+    /// sums the repeated updates before scattering to those positions.
+    pub(crate) fn repeated_scatter(
+        &mut self,
+        id: NodeId,
+        n: u64,
+        base: i64,
+        index: &Value,
+        fixed: Option<&[i64]>,
+        values: &Value,
+    ) -> Result<Option<Value>, EmitError> {
+        fn layout(
+            rows: u64,
+            base: i64,
+            ids: impl ExactSizeIterator<Item = i64> + Clone,
+        ) -> Option<([u64; 2], usize)> {
+            let count = ids.len() as u64;
+            if rows == 0 || count <= rows || !count.is_multiple_of(rows) {
+                return None;
+            }
+            let repeats = count / rows;
+            if ids
+                .clone()
+                .enumerate()
+                .all(|(i, v)| v == base + (i as u64 % rows) as i64)
+            {
+                Some(([repeats, rows], 0))
+            } else if ids
+                .enumerate()
+                .all(|(i, v)| v == base + (i as u64 / repeats) as i64)
+            {
+                Some(([rows, repeats], 1))
+            } else {
+                None
+            }
         }
+
+        if self.batch_rank(values) != 0
+            || self.batch_rank(index) != 0
+            || index.ty != values.ty
+            || self.constants.contains_key(&values.ssa)
+        {
+            return Ok(None);
+        }
+        let (source, plan) = match self.pointwise.get(&index.ssa).map(|p| &p.op) {
+            // The same whole-axis selection can repeat a *computed* index
+            // vector. Every element participates, so check it only once.
+            Some(Pointwise::Gather(source, 0, ids))
+                if let [Some(rows)] = *shape(&source.ty)
+                    && self.batch_rank(source) == 0 =>
+            {
+                (Some(source), layout(rows, 0, ids.iter().map(|&i| i as i64)))
+            }
+            _ if let Some(ids) = fixed => (None, layout(n, base, ids.iter().copied())),
+            _ => return Ok(None),
+        };
+        let Some(([m, k], axis)) = plan else {
+            return Ok(None);
+        };
+        // A short row reduction can add a GPU kernel and a materialized
+        // update buffer. Scatter directly below one block of updates.
+        if self.target == crate::Target::Gpu && axis == 1 && m * k < 1024 {
+            return Ok(None);
+        }
+        let source = source.cloned();
+        let matrix = self.reshape(values, MlirTy::Ranked(vec![Some(m), Some(k)]));
+        let updates = self.reduce_axis("stablehlo.add", "0.000000e+00", &matrix, axis);
+        let Some(source) = source else {
+            return Ok(Some(updates));
+        };
+        let mut positions = self.checked_index(id, &source, n, base)?;
+        if base != 0 {
+            let first = self.int_value_const(base);
+            positions = self.sub(&positions, &first);
+        }
+        Ok(Some(self.scatter_add_rows(n, &positions, &updates)))
     }
 
     /// Add `updates` into a zero array of shape `dims`. Operand axis
@@ -2927,8 +3275,27 @@ impl<'m> Emitter<'m> {
         }) {
             return parts;
         }
-        let zero = self.scatter_zero(updates.elem);
         let ty = MlirTy::Ranked(dims.iter().map(|&d| Some(d)).collect());
+        self.scatter_add(
+            ty,
+            selected,
+            columns,
+            window,
+            updates,
+            self.batch_rank(updates),
+        )
+    }
+
+    fn scatter_add(
+        &mut self,
+        ty: MlirTy,
+        selected: &[usize],
+        columns: &[Value],
+        window: &[usize],
+        updates: &Value,
+        batch: usize,
+    ) -> Value {
+        let zero = self.scatter_zero(updates.elem);
         let initial = self.broadcast_in_dim(&zero, &[], ty.clone());
         let mut point: Vec<_> = shape(&updates.ty)
             .iter()
@@ -2975,7 +3342,7 @@ impl<'m> Emitter<'m> {
         } else {
             format!("update_window_dims = [{}], ", list(window))
         };
-        let batching = match self.batch_rank(updates) {
+        let batching = match batch {
             0 => String::new(),
             n => {
                 let axes = list(&(0..n).collect::<Vec<_>>());
@@ -2984,25 +3351,46 @@ impl<'m> Emitter<'m> {
                 )
             }
         };
-        let selected = list(selected);
+        let axes = list(selected);
         let scalar_ty = MlirTy::Scalar.render(self.dtype, updates.elem);
         let result_ty = ty.render(self.dtype, updates.elem);
         let left = self.fresh();
         let right = self.fresh();
         let sum = self.fresh();
+        // live_region drops unused pure operations by line. Keep the
+        // combiner on the same line as the scatter that owns it.
         let ssa = self.pure(format!(
-            "\"stablehlo.scatter\"({}, {}, {}) <{{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<{window_dims}inserted_window_dims = [{selected}], {batching}scatter_dims_to_operand_dims = [{selected}], index_vector_dim = {index_dim}>, unique_indices = false}}> ({{\n^bb0({left}: {scalar_ty}, {right}: {scalar_ty}):\n  {sum} = stablehlo.add {left}, {right} : {scalar_ty}\n  stablehlo.return {sum} : {scalar_ty}\n}}) : ({result_ty}, {}, {}) -> {result_ty}",
+            "\"stablehlo.scatter\"({}, {}, {}) \
+             <{{indices_are_sorted = false, \
+             scatter_dimension_numbers = #stablehlo.scatter<{window_dims}inserted_window_dims = [{axes}], \
+             {batching}scatter_dims_to_operand_dims = [{axes}], index_vector_dim = {index_dim}>, unique_indices = false}}> ({{ \
+             ^bb0({left}: {scalar_ty}, {right}: {scalar_ty}): \
+             {sum} = stablehlo.add {left}, {right} : {scalar_ty} \
+             stablehlo.return {sum} : {scalar_ty} \
+             }}) : ({result_ty}, {}, {}) -> {result_ty}",
             initial.ssa,
             indices.ssa,
             updates.ssa,
             indices.ty.render(self.dtype, ElemKind::Int),
             updates.ty.render(self.dtype, updates.elem),
         ));
-        Value {
+        let result = Value {
             ssa,
             ty,
             elem: updates.elem,
-        }
+        };
+        self.remember_pointwise(
+            &result.ssa,
+            &result,
+            Pointwise::ScatterAdd {
+                updates: updates.clone(),
+                columns: columns.to_vec(),
+                selected: selected.to_vec(),
+                window: window.to_vec(),
+                batch,
+            },
+        );
+        result
     }
 
     /// [`Emitter::reduce_sum_last_axis`] with `stablehlo.maximum`: the largest
@@ -3039,7 +3427,7 @@ impl<'m> Emitter<'m> {
     /// applies {combine_op} across dimensions = [axis] : (in_ty, init_ty) ->
     /// out_ty` — no region block needed (unlike the generic form).
     ///
-    /// Private: used by [`Emitter::reduce_full`] (repeatedly, to reach a
+    /// Used by [`Emitter::reduce_full`] (repeatedly, to reach a
     /// scalar) and by [`Emitter::diag`]'s row-sum. The public reduction API
     /// (`reduce_sum`/`reduce_max`) always fully reduces to a scalar; a
     /// partial per-axis reduction is not yet part of the typed op-helper API.
@@ -3071,13 +3459,18 @@ impl<'m> Emitter<'m> {
     /// `infer::ops::reduced_scalar` types `sum(bool_array)` as — so the emitted
     /// ABI return type and the inferred type stay the same type. Before this,
     /// `sum([true, true, false])` IREE-executed to `false`.
-    fn reduce_axis(
+    pub(super) fn reduce_axis(
         &mut self,
         combine_op: &str,
         identity_lit: &str,
         a: &Value,
         axis: usize,
     ) -> Value {
+        if combine_op == "stablehlo.add"
+            && let Some(sum) = self.guarded_sum(a)
+        {
+            return sum;
+        }
         let promoted = if a.elem == ElemKind::Bool {
             self.convert(a, ElemKind::Int)
         } else {
@@ -3444,18 +3837,7 @@ impl<'m> Emitter<'m> {
             let mut limits = dims.to_vec();
             limits[axis] -= s;
             let kept = self.slice(&x, &vec![0; dims.len()], &limits, &vec![1; dims.len()]);
-            let rhs = format!(
-                "stablehlo.concatenate {}, {}, dim = {axis} : ({}, {}) -> {}",
-                fill.ssa,
-                kept.ssa,
-                fill.ty.render(self.dtype, a.elem),
-                kept.ty.render(self.dtype, a.elem),
-                a.ty.render(self.dtype, a.elem)
-            );
-            let shifted = Value {
-                ssa: self.pure_like(rhs, a),
-                ..a.clone()
-            };
+            let shifted = self.concat_time(&fill, &kept, a);
             x = self.binary(combine_op, &x, &shifted);
             s *= 2;
         }
@@ -3488,7 +3870,6 @@ impl<'m> Emitter<'m> {
     // ---- matrix helpers -----------------------------------------------------
 
     /// Lower Cholesky factor with the input's matrix-cell and batch shapes.
-    /// Enzyme-restricted small matrices use arithmetic decomposition.
     pub fn cholesky(&mut self, a: &Value) -> Value {
         let a = if self.restrict_enzyme_compatible {
             // Retain the symmetric cotangent even when the native op reads one
@@ -3505,30 +3886,24 @@ impl<'m> Emitter<'m> {
         } else {
             a.clone()
         };
-        // Tiny CPU gradients favor arithmetic over native adjoint solve calls.
-        let limit = match self.target {
-            crate::Target::Cpu => 2,
-            crate::Target::Gpu => MATRIX_UNROLL_LIMIT,
-        };
-        if self.decompose_small_matrix(&a, limit) {
-            return self.cholesky_decomposed(&a);
-        }
-        self.native_cholesky(&a)
+        self.cholesky_factor(&a)
     }
 
-    /// Leading axes of `a` are batch dimensions of the native factorization.
-    pub(super) fn native_cholesky(&mut self, a: &Value) -> Value {
-        let ssa = self.fresh();
-        let ty_text = a.ty.render(self.dtype, a.elem);
-        self.push(&format!(
-            "{ssa} = stablehlo.cholesky {}, lower = true : {ty_text}",
-            a.ssa
-        ));
-        self.remember_axes(&ssa, self.axes_of(a));
-        let result = Value {
-            ssa,
-            ty: a.ty.clone(),
-            elem: ElemKind::Real,
+    /// Keep the factor identifiable for subsequent solves even when unrolled.
+    pub(super) fn cholesky_factor(&mut self, a: &Value) -> Value {
+        let result = if self.decompose_small_matrix(a) {
+            self.cholesky_decomposed(a)
+        } else {
+            let ty_text = a.ty.render(self.dtype, a.elem);
+            let ssa = self.pure_like(
+                format!("stablehlo.cholesky {}, lower = true : {ty_text}", a.ssa),
+                a,
+            );
+            Value {
+                ssa,
+                ty: a.ty.clone(),
+                elem: ElemKind::Real,
+            }
         };
         self.remember_pointwise(&result.ssa, &result, Pointwise::Cholesky(a.clone()));
         result
@@ -3600,6 +3975,27 @@ impl<'m> Emitter<'m> {
             );
         }
 
+        // A CPU column dot avoids copying the transpose. Keep row dots for
+        // skinny products (throughput) and long f32 sums (roundoff). A dot
+        // producer can choose its own layout. A fixed leading entry suggests
+        // a foldable design, where keeping the row form enables group reuse.
+        if self.target == crate::Target::Cpu
+            && let [Some(columns), Some(rows)] = *a_dims
+            && columns.min(rows) >= 8
+            && (matches!(self.dtype, Dtype::F64) || rows <= 128)
+            && let Some(Pointwise::Transpose(input, perm)) =
+                self.pointwise.get(&a.ssa).map(|p| &p.op)
+            && perm == &[1, 0]
+            && self.batch_rank(input) == 0
+            && !matches!(
+                self.pointwise.get(&input.ssa).map(|p| &p.op),
+                Some(Pointwise::Dot(..))
+            )
+            && self.fixed_scalar_at(input, 0).is_none()
+        {
+            let input = input.clone();
+            return self.dot_contract(&input, b, 0, 0, MlirTy::Ranked(vec![a_dims[0]]));
+        }
         self.dot_contract(a, b, 1, 0, MlirTy::Ranked(vec![a_dims[0]]))
     }
 
@@ -3913,15 +4309,10 @@ impl<'m> Emitter<'m> {
     }
 
     /// Solve `l @ y = b` for matrix cells `[n, n]` and `[n, k]`, preserving
-    /// the RHS shape. Enzyme-restricted small GPU matrices use unrolled
-    /// forward substitution. Tiny CPU matrices with two RHS columns use the
-    /// same arithmetic decomposition.
+    /// the RHS shape.
     pub fn tri_solve(&mut self, l: &Value, b: &Value) -> Value {
         let (l, b) = self.broadcast_batches(l, b);
-        if self.decompose_tri_solve(&l, *shape(&b.ty).last().unwrap()) {
-            return self.tri_solve_decomposed(&l, &b);
-        }
-        self.native_tri_solve(&l, &b, false, true)
+        self.tri_solve_matrix(&l, &b, false, true)
     }
 
     /// Solve `l @ y = b` for vector cells `[n]`. On CPU the native form solves
@@ -3930,51 +4321,47 @@ impl<'m> Emitter<'m> {
     /// which measured faster for A100 gradients.
     pub fn tri_solve_vector(&mut self, l: &Value, b: &Value, n: u64) -> Value {
         let vector = MlirTy::Ranked(vec![Some(n)]);
-        if self.target == crate::Target::Gpu || self.decompose_tri_solve(l, Some(1)) {
+        if self.target == crate::Target::Gpu {
             let column = self.reshape_cell(b, MlirTy::Ranked(vec![Some(n), Some(1)]));
             let y = self.tri_solve(l, &column);
             return self.reshape_cell(&y, vector);
         }
         let row = self.reshape_cell(b, MlirTy::Ranked(vec![Some(1), Some(n)]));
         let (l, row) = self.broadcast_batches(l, &row);
-        let y = self.native_tri_solve(&l, &row, true, true);
+        let y = self.tri_solve_matrix(&l, &row, true, true);
         self.reshape_cell(&y, vector)
-    }
-
-    fn decompose_tri_solve(&self, l: &Value, rhs_columns: Option<u64>) -> bool {
-        let limit = match self.target {
-            crate::Target::Cpu => 2,
-            crate::Target::Gpu => MATRIX_UNROLL_LIMIT,
-        };
-        // Native vector solves let mapped points fold into shared RHS columns.
-        self.decompose_small_matrix(l, limit)
-            && (self.target == crate::Target::Gpu || rhs_columns == Some(2))
     }
 
     /// `right_side` solves `x @ l^T = b`, the transpose of `l @ x^T = b^T`.
     /// `l` and `b` share their leading batch dimensions.
-    pub(super) fn native_tri_solve(
+    pub(super) fn tri_solve_matrix(
         &mut self,
         l: &Value,
         b: &Value,
         right_side: bool,
         lower: bool,
     ) -> Value {
+        // Avoid kernel launches on small GPU cells. CPU vector solves stay
+        // native so that mapped points can share the right-hand side.
+        if !right_side
+            && self.decompose_small_matrix(l)
+            && (self.target == crate::Target::Gpu || shape(&b.ty).last() == Some(&Some(2)))
+        {
+            return self.tri_solve_decomposed(l, b, lower);
+        }
         let (left_side, transpose) = if right_side {
             ("false", "TRANSPOSE")
         } else {
             ("true", "NO_TRANSPOSE")
         };
-        let ssa = self.fresh();
         let l_ty = l.ty.render(self.dtype, l.elem);
         let b_ty = b.ty.render(self.dtype, b.elem);
         let result_ty = b.ty.clone();
         let result_ty_text = result_ty.render(self.dtype, ElemKind::Real);
-        self.push(&format!(
-            "{ssa} = \"stablehlo.triangular_solve\"({}, {}) <{{left_side = {left_side}, lower = {lower}, unit_diagonal = false, transpose_a = #stablehlo<transpose {transpose}>}}> : ({l_ty}, {b_ty}) -> {result_ty_text}",
+        let ssa = self.pure_like(format!(
+            "\"stablehlo.triangular_solve\"({}, {}) <{{left_side = {left_side}, lower = {lower}, unit_diagonal = false, transpose_a = #stablehlo<transpose {transpose}>}}> : ({l_ty}, {b_ty}) -> {result_ty_text}",
             l.ssa, b.ssa
-        ));
-        self.remember_axes(&ssa, self.axes_of(b));
+        ), b);
         let result = Value {
             ssa,
             ty: result_ty,
@@ -5074,7 +5461,7 @@ impl<'m> Emitter<'m> {
         let body_status = self.runtime_status.take();
         let body_unmapped = std::mem::take(&mut self.runtime_unmapped_check);
         let mut do_body = std::mem::replace(&mut self.body, saved);
-        self.pure_ops = saved_pure_ops;
+        let body_ops = std::mem::replace(&mut self.pure_ops, saved_pure_ops);
         self.expanded = saved_expanded;
         self.runtime_status = incoming_status.clone();
         self.runtime_unmapped_check = incoming_unmapped;
@@ -5171,7 +5558,7 @@ impl<'m> Emitter<'m> {
         }
         text.push_str(&format!("  stablehlo.return {pred} : tensor<i1>\n"));
         text.push_str("} do {\n");
-        for line in do_body.lines() {
+        for line in Self::live_region(&do_body, body_ops.values(), next.iter()) {
             text.push_str("  ");
             text.push_str(line);
             text.push('\n');
@@ -5420,7 +5807,23 @@ impl<'m> Emitter<'m> {
     /// it expects the caller to have done this first, rather than guessing an
     /// argument's `Value` itself.
     pub fn bind(&mut self, id: NodeId, value: Value) {
+        self.bound.insert(id);
         self.memo.insert(id, value);
+    }
+
+    /// Follow aliases only as far as the first supplied value.
+    pub(crate) fn definition(&self, mut id: NodeId) -> Option<&'m Node> {
+        for _ in 0..=self.m.binding_count() {
+            if self.bound.contains(&id) {
+                return None;
+            }
+            let rhs = self.resolve_ref_one(id);
+            if rhs == id {
+                return Some(self.m.node(id));
+            }
+            id = rhs;
+        }
+        None
     }
 
     /// Read a node from the underlying module. A narrow accessor for
@@ -6395,8 +6798,21 @@ impl<'m> Emitter<'m> {
         ));
         let emitter = packed.as_ref().map_or(&self, |(emitter, _)| emitter);
         let body = segment_reductions::finish(emitter, args, &rets);
+        let shared = emitter.shared_cpu_maps(&body, &rets);
         for line in body.lines() {
             out.push_str("    ");
+            if !shared.is_empty()
+                && let Some((name, rhs)) = line.split_once(" = ")
+                && let Some(&value) = shared.get(name)
+            {
+                let mut temp = value.clone();
+                temp.ssa = format!("%map{}", &name[1..]);
+                if !args.iter().any(|(arg, ..)| arg == &temp.ssa) {
+                    let barrier = emitter.unary_rhs("stablehlo.optimization_barrier", &temp);
+                    out.push_str(&format!("{} = {rhs}\n    {name} = {barrier}\n", temp.ssa));
+                    continue;
+                }
+            }
             out.push_str(line);
             out.push('\n');
         }
@@ -6406,23 +6822,29 @@ impl<'m> Emitter<'m> {
     }
 
     fn live_lines<'a>(&self, body: &'a str, rets: &[&Value]) -> Vec<&'a str> {
-        // Folding replaces whole constant chains. Drop their dead definitions
-        // before sending dense tensor literals to the backend. Only one-line
-        // operations already classified pure are eligible; loops and RNG stay.
-        let pure: std::collections::HashSet<&str> =
-            self.pure_ops.values().map(String::as_str).collect();
-        let mut live: std::collections::HashSet<&str> =
-            rets.iter().map(|v| v.ssa.as_str()).collect();
+        Self::live_region(body, self.pure_ops.values(), rets.iter().map(|v| &v.ssa))
+    }
+
+    fn live_region<'a, 'b>(
+        body: &'a str,
+        pure: impl Iterator<Item = &'b String>,
+        results: impl Iterator<Item = &'b String>,
+    ) -> Vec<&'a str> {
+        // Only single-result pure operations in the current scope can be dropped.
+        // A use in a nested region must still keep the outer definition live.
+        let mut unused: std::collections::HashSet<&str> = pure.map(String::as_str).collect();
+        for result in results {
+            unused.remove(result.as_str());
+        }
         let mut lines = Vec::new();
         for line in body.lines().rev() {
             if let Some((ssa, _)) = line.trim().split_once(" = ")
-                && pure.contains(ssa)
-                && !live.contains(ssa)
+                && unused.contains(ssa)
             {
                 continue;
             }
             for (_, name) in packing::ssa_uses(line) {
-                live.insert(name);
+                unused.remove(name);
             }
             lines.push(line);
         }
@@ -6597,6 +7019,68 @@ const NDTRI_Q2: [f64; 8] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flatppl_core::Idx;
+
+    #[test]
+    fn a_shared_aggregate_value_stays_in_its_enclosing_region() {
+        let module = Module::new();
+        let mut e = Emitter::new(&module, Dtype::F32);
+        let [arg, shared] = [0, 1].map(NodeId::from_usize);
+        let outer = e.scalar(1.0);
+        let inner = e.scalar(2.0);
+        e.memo.insert(arg, outer.clone());
+        e.memo.enter();
+        e.forget_nodes(&HashSet::from([arg]));
+        assert!(!e.memo.contains_key(&arg));
+        e.memo.insert(arg, inner.clone());
+        e.memo.enter();
+        e.memo.insert(arg, outer.clone());
+        e.memo.insert(shared, inner.clone());
+        e.memo.leave(|id| id == shared);
+        assert_eq!(e.memo.get(&arg).unwrap().ssa, inner.ssa);
+        assert_eq!(e.memo.get(&shared).unwrap().ssa, inner.ssa);
+        e.memo.leave(|_| false);
+        assert_eq!(e.memo.get(&arg).unwrap().ssa, outer.ssa);
+        assert!(!e.memo.contains_key(&shared));
+    }
+
+    #[test]
+    fn loop_body_keeps_only_live_pure_results() {
+        let module = Module::new();
+        let mut e = Emitter::new(&module, Dtype::F32);
+        let start = e.scalar(0.0);
+        let limit = e.scalar(4.0);
+        let step = e.scalar(1.0);
+        let result = e.while_loop(
+            &[start],
+            &["tensor<f32>".into()],
+            |e, state| e.compare("LT", &state[0], &limit),
+            |e, state| {
+                let next = e.add(&state[0], &step);
+                let unused = e.mul(&next, &limit);
+                e.add(&unused, &next);
+                vec![next]
+            },
+        );
+        let ir = e.finish("main", &[], &[&result[0]]);
+        assert!(ir.contains("stablehlo.compare"), "{ir}");
+        assert_eq!(ir.matches("stablehlo.add").count(), 1, "{ir}");
+        assert!(!ir.contains("stablehlo.multiply"), "{ir}");
+    }
+
+    #[test]
+    fn unused_scatter_drops_its_combiner() {
+        let module = Module::new();
+        let mut e = Emitter::new(&module, Dtype::F32);
+        let index = e.int_value_const(1);
+        let x = e.scalar(2.0);
+        let indices = e.vector(&[index.clone(), index]);
+        let updates = e.vector(&[x.clone(), x.clone()]);
+        e.scatter_add_rows(3, &indices, &updates);
+        let ir = e.finish("main", &[], &[&x]);
+        assert!(!ir.contains("stablehlo.scatter"), "{ir}");
+        assert!(!ir.contains("^bb0"), "{ir}");
+    }
 
     #[test]
     fn reduce_all_carries_the_boolean_kind() {

@@ -1,5 +1,6 @@
 //! Project one Gaussian line per occupied selector, without a dummy matrix.
 mod crossed;
+mod sparse;
 
 use super::{Parameter, gather, partition};
 use crate::RealPrecision;
@@ -121,9 +122,15 @@ fn coefficient(m: &Module, r: &Reducer, id: NodeId, n: usize) -> Option<Paramete
 }
 
 pub(super) fn reduce(r: &mut Reducer, m: &mut Module, f: &Factor) -> Option<NodeId> {
+    if !r.preparing || m.resolve(f.constructor) != "Normal" {
+        return None;
+    }
+    fixed(r, m, f).or_else(|| sparse::reduce(r, m, f))
+}
+
+fn fixed(r: &mut Reducer, m: &mut Module, f: &Factor) -> Option<NodeId> {
     // Only the fixed host split knows which precision the constants use.
-    if !r.preparing || r.policy != ReductionPolicy::Portable || m.resolve(f.constructor) != "Normal"
-    {
+    if r.policy != ReductionPolicy::Portable {
         return None;
     }
     let field = |key| {

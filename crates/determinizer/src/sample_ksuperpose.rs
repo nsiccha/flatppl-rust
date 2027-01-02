@@ -239,6 +239,15 @@ fn draw_index(
     // which the Categorical sampler reports as a runtime status.
     let total = graph::call(m, BuiltinId::Sum, &[weights]);
     let probabilities = crate::density::tilt::elementwise(m, BuiltinId::Divide, &[weights, total]);
+    Ok(sample_index(m, probabilities, lanes, rng))
+}
+
+pub(super) fn sample_index(
+    m: &mut Module,
+    probabilities: NodeId,
+    lanes: Option<&[usize]>,
+    rng: NodeId,
+) -> (NodeId, NodeId) {
     let p = m.intern("p");
     let input = build_record(m, &[(p, probabilities)]);
     let categorical = m.intern("Categorical0");
@@ -252,11 +261,10 @@ fn draw_index(
         }
         serial += 1;
     };
-    let (index, rng) = match lanes {
+    match lanes {
         None => build_sample_term(m, categorical, input, rng, Some(name)),
         Some(lanes) => build_iid_sample_term(m, categorical, input, lanes, rng, Some(name)),
-    };
-    Ok((index, rng))
+    }
 }
 
 /// The component measure call at a zero-based flat `index`. A unit axis of an

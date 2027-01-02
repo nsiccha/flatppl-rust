@@ -339,10 +339,12 @@ pub(super) fn finish(
         let Some((ssa, rhs)) = line.split_once(" = ") else {
             return lines.join("\n");
         };
-        // Region and multi-result forms retain their original scoped lowering.
-        if !ssa
-            .strip_prefix('%')
-            .is_some_and(|name| !name.is_empty() && name.bytes().all(|c| c.is_ascii_digit()))
+        // A region can share a line with its parent, as in scatter. Keep
+        // regions and multi-result operations out of this straight-line pass.
+        if (rhs.starts_with('"') && rhs.contains("({"))
+            || !ssa
+                .strip_prefix('%')
+                .is_some_and(|name| !name.is_empty() && name.bytes().all(|c| c.is_ascii_digit()))
         {
             return lines.join("\n");
         }
@@ -353,11 +355,19 @@ pub(super) fn finish(
     }
     let mut groups: Vec<Vec<Segment>> = Vec::new();
     let mut by_source = HashMap::new();
+    // Segment packing changes line numbers but preserves live result names.
+    let mut reductions = HashMap::new();
     for line in &lines {
-        let (ssa, _) = line.split_once(" = ").unwrap();
+        let (ssa, rhs) = line.split_once(" = ").unwrap();
         let Some(producer) = out.pointwise.get(ssa) else {
             continue;
         };
+        if !out.restrict_enzyme_compatible
+            && rhs.starts_with("stablehlo.reduce(")
+            && let Some(reduction) = parallel_sums::candidate(out, producer)
+        {
+            reductions.insert(ssa, reduction);
+        }
         let Some(segment) = segment(out, producer, &definitions, &uses) else {
             continue;
         };
@@ -437,22 +447,28 @@ pub(super) fn finish(
             if lane == 0 {
                 replacement.insert_str(0, &shared);
             }
+            reductions.remove(segment.result.ssa.as_str());
             edits.insert(segment.line, replacement);
             removed.extend(segment.views.iter().copied());
         }
         next = scratch.next;
     }
     let mut body = String::new();
-    for (i, line) in lines.iter().enumerate() {
-        if let Some(replacement) = edits.get(&i) {
-            body.push_str(replacement);
-        } else if !removed.contains(&i) {
-            body.push_str(line);
-            body.push('\n');
+    let lines = if edits.is_empty() {
+        lines
+    } else {
+        for (i, line) in lines.iter().enumerate() {
+            if let Some(replacement) = edits.get(&i) {
+                body.push_str(replacement);
+            } else if !removed.contains(&i) {
+                body.push_str(line);
+                body.push('\n');
+            }
         }
-    }
-    // Removed selections can orphan their scalar slice/reshape children.
-    out.live_lines(&body, rets).join("\n")
+        // Removed selections can orphan their scalar slice/reshape children.
+        out.live_lines(&body, rets)
+    };
+    parallel_sums::combine(&lines, &reductions, out).unwrap_or_else(|| lines.join("\n"))
 }
 
 /// Separate reductions of one source let XLA:CPU copy the source's producer

@@ -45,11 +45,11 @@ pub(super) fn has_expansions(module: &Module) -> bool {
         {
             return true;
         }
-        if let Some((BuiltinId::Get | BuiltinId::Get0 | BuiltinId::Ifelse, args, _)) = crate::pointwise_call(module, id)
-            && args.iter().any(|&arg| matches!(crate::pointwise_call(module, resolve_ref(module,arg).0), Some((BuiltinId::Invlogit | BuiltinId::Exp, ..)))) {
+        if let Some((BuiltinId::Get | BuiltinId::Get0 | BuiltinId::Ifelse | BuiltinId::Log, args, _)) = crate::pointwise_call(module, id)
+            && args.iter().any(|&arg| matches!(crate::pointwise_call(module, resolve_ref(module,arg).0), Some((BuiltinId::Invlogit | BuiltinId::Exp, ..) | (BuiltinId::Softmax, _, true)))) {
             return true;
         }
-        if normal_row_operands(module, id).is_some() || retained_spline(module, id).is_some()
+        if crate::scaled_rows::candidate(module,id).is_some() || normal_row_operands(module, id).is_some() || retained_spline(module, id).is_some()
             || matches!(crate::pointwise_call(module, id), Some((BuiltinId::BuiltinLogdensityof,[tag,..],true)) if module.const_ref(*tag) == Some(ConstRef::Builtin(BuiltinId::Dist(DistId::MvNormal)))) {
             return true;
         }
@@ -149,6 +149,7 @@ impl Walker<'_> {
                             current
                         }
                     })
+                    .or_else(|| crate::scaled_rows::stack(self.module, current))
                     .or_else(|| selected_product(self.module, self.inputs, current))
                     .or_else(|| selected_link(self.module, self.inputs, current))
                     .or_else(|| expand_static_cells(self.module, self.inputs, current))
@@ -451,6 +452,33 @@ fn selected_link(module: &mut Module, inputs: &HashSet<BindingId>, node: NodeId)
         Some((f, x))
     };
     let (f, inner) = match (op, args) {
+        // Selecting whole rows commutes with their independent softmaxes.
+        // A selection within a row would change the normalising sum.
+        (BuiltinId::Get | BuiltinId::Get0, &[values, index])
+            if !mapped && tensor::nested_vector(module, values).is_some() =>
+        {
+            let rows = resolve_unpromoted(module, inputs, values)?;
+            let (BuiltinId::Softmax, &[logits], true) = crate::pointwise_call(module, rows)? else {
+                return None;
+            };
+            let expected = module.type_of(node)?.clone();
+            let gather = graph::call(module, op, &[logits, index]);
+            let result = if tensor::nested_vector(module, node).is_some() {
+                tensor::broadcast(module, BuiltinId::Softmax, &[gather])
+            } else {
+                graph::call(module, BuiltinId::Softmax, &[gather])
+            };
+            return annotate_equivalent(module, result, &expected);
+        }
+        // A downstream rule may read the primal again, e.g. as a softmax
+        // argument. Cancelling just the local derivative still overflows.
+        (BuiltinId::Log, &[value]) => {
+            let (BuiltinId::Exp, x) = link(value)? else {
+                return None;
+            };
+            return (tensor::real_shape(module, node)? == tensor::real_shape(module, x)?)
+                .then_some(x);
+        }
         (BuiltinId::Get | BuiltinId::Get0, [values, ..]) if !mapped => {
             let (f, x) = link(*values)?;
             let mut args = args.to_vec();
@@ -583,6 +611,8 @@ fn event_layout(ty: &Type) -> Option<(EventLayout, u32)> {
 struct Event {
     layout: EventLayout,
     cells: Vec<Cell>,
+    /// Original nested rows, if the columns are still a complete input.
+    rows: Option<NodeId>,
 }
 
 impl Event {
@@ -590,6 +620,7 @@ impl Event {
         Self {
             layout: EventLayout::Vector,
             cells,
+            rows: None,
         }
     }
 
@@ -683,7 +714,11 @@ impl Scope<'_> {
     fn array_operand(&mut self, value: NodeId, shape: &[Dim], elem: &Type) -> Option<Operand> {
         if let Some((layout, width)) = event_layout(elem) {
             let cells = self.nested_components(value, shape, layout, width)?;
-            return Some(Operand::Vector(Event { layout, cells }));
+            return Some(Operand::Vector(Event {
+                layout,
+                cells,
+                rows: (layout == EventLayout::Vector && shape.len() == 1).then_some(value),
+            }));
         }
         let [Dim::Static(rows)] = *shape else {
             return None;
@@ -887,6 +922,11 @@ impl Scope<'_> {
                 _ => return None,
             }
         };
+        // The lifted conditional checks all rows together. Keep the
+        // status on that value so we need no second scalar primal.
+        if self.module.is_measure_guard(node) {
+            self.module.mark_measure_guard(cell.value);
+        }
         self.lifted.insert(node, cell.clone());
         Some(cell)
     }
@@ -924,6 +964,14 @@ impl Scope<'_> {
     }
 
     fn call(&mut self, node: NodeId, call: Call) -> Option<Cell> {
+        // A retained standard function can depend on captured scalars
+        // alone, as in a log CDF shared by all observations. Check its
+        // operands and result before sharing the call across rows.
+        if let CallHead::User(head) = call.head
+            && graph::callee_member(self.module, head).is_some()
+        {
+            return self.invariant_cell(node);
+        }
         let CallHead::Builtin(op) = call.head else {
             return None;
         };
@@ -1055,6 +1103,7 @@ impl Scope<'_> {
             Event {
                 layout,
                 cells: event_components(self.module, node, layout, width),
+                rows: None,
             }
         } else {
             match self.module.node(node) {
@@ -1087,7 +1136,9 @@ impl Scope<'_> {
                             Event::vector(cells)
                         }
                         BuiltinId::Broadcast => self.vector_broadcast(&call.args)?,
-                        BuiltinId::Softmax => Event::vector(self.softmax(&call.args)?),
+                        BuiltinId::Softmax | BuiltinId::Logsoftmax => {
+                            Event::vector(self.softmax(&call.args, head == BuiltinId::Logsoftmax)?)
+                        }
                         BuiltinId::Mul => self.apply_matrix(&call.args)?,
                         BuiltinId::Cumsum => self.prefix_sum(&call.args)?,
                         BuiltinId::Add | BuiltinId::Sub => {
@@ -1199,7 +1250,7 @@ impl Scope<'_> {
         Some(Event::vector(cells))
     }
 
-    fn softmax(&mut self, args: &[NodeId]) -> Option<Vec<Cell>> {
+    fn softmax(&mut self, args: &[NodeId], log: bool) -> Option<Vec<Cell>> {
         let [input] = *args else {
             return None;
         };
@@ -1219,9 +1270,14 @@ impl Scope<'_> {
             self.shared.insert(highest.value);
         }
         let mut weights = Vec::with_capacity(logits.len());
+        let mut shifts = Vec::new();
         for term in logits {
             self.shared.insert(term.value);
             let shift = self.pointwise_call(BuiltinId::Sub, vec![term, highest.clone()])?;
+            if log {
+                self.shared.insert(shift.value);
+                shifts.push(shift.clone());
+            }
             let weight = self.pointwise_call(BuiltinId::Exp, vec![shift])?;
             self.shared.insert(weight.value);
             weights.push(weight);
@@ -1230,10 +1286,19 @@ impl Scope<'_> {
         let total = rest.iter().try_fold(first.clone(), |sum, term| {
             self.pointwise_call(BuiltinId::Add, vec![sum, term.clone()])
         })?;
-        self.shared.insert(total.value);
-        weights
+        let (values, op, scale) = if log {
+            (
+                shifts,
+                BuiltinId::Sub,
+                self.pointwise_call(BuiltinId::Log, vec![total])?,
+            )
+        } else {
+            (weights, BuiltinId::Divide, total)
+        };
+        self.shared.insert(scale.value);
+        values
             .into_iter()
-            .map(|term| self.pointwise_call(BuiltinId::Divide, vec![term, total.clone()]))
+            .map(|term| self.pointwise_call(op, vec![term, scale.clone()]))
             .collect()
     }
 
@@ -1267,8 +1332,12 @@ impl Scope<'_> {
                 .iter()
                 .map(|&(_, node)| self.operand(node))
                 .collect::<Option<_>>()?;
+            let shared = operand_shape(&operands).is_none_or(|(_, width)| width == 1);
             operands.push(self.operand(observation)?);
             let (layout, width) = operand_shape(&operands)?;
+            // Keep iid scores together for sufficient-statistic reductions.
+            // The derivative still needs the individual support checks.
+            self.retain_primal |= shared && width > 1;
             let cells = (0..width)
                 .map(|index| {
                     let observation = operands.last()?.item(index)?;
@@ -1280,7 +1349,11 @@ impl Scope<'_> {
                     self.score(tag, fields, observation)
                 })
                 .collect::<Option<_>>()?;
-            return Some(Event { layout, cells });
+            return Some(Event {
+                layout,
+                cells,
+                rows: None,
+            });
         }
         if !pointwise(name) {
             return None;
@@ -1303,10 +1376,18 @@ impl Scope<'_> {
                 self.pointwise_call(name, args)
             })
             .collect::<Option<_>>()?;
-        Some(Event { layout, cells })
+        Some(Event {
+            layout,
+            cells,
+            rows: None,
+        })
     }
 
-    fn apply_vector_callable(&mut self, function: NodeId, args: &[NodeId]) -> Option<Event> {
+    fn vector_callable(
+        &mut self,
+        function: NodeId,
+        args: &[NodeId],
+    ) -> Option<(NodeId, Vec<(Ref, Operand)>)> {
         self.check_nested_scope(function, 0)?;
         let callable = graph::expect_call(self.module, function, BuiltinId::Functionof)?;
         let Some(Inputs::Spec(entries)) = callable.inputs.as_ref() else {
@@ -1316,15 +1397,21 @@ impl Scope<'_> {
         let entries = entries.clone();
         let names: Vec<_> = entries.iter().map(|&(name, _)| name).collect();
         let args = bind_call_args(self.module, &names, args, &[], false)?;
-        let operands: Vec<_> = args
-            .into_iter()
-            .map(|arg| self.operand(arg))
+        let operands: Vec<_> = entries
+            .iter()
+            .zip(args)
+            .map(|((_, target), arg)| Some((*target, self.operand(arg)?)))
             .collect::<Option<_>>()?;
-        let (layout, width) = operand_shape(&operands)?;
+        Some((body, operands))
+    }
+
+    fn apply_vector_callable(&mut self, function: NodeId, args: &[NodeId]) -> Option<Event> {
+        let (body, operands) = self.vector_callable(function, args)?;
+        let (layout, width) = operand_shape(operands.iter().map(|(_, op)| op))?;
         let mut result = Vec::with_capacity(width);
         for index in 0..width {
             let mut nested = Scope::new(self.module, self.inputs);
-            for ((_, target), operand) in entries.iter().zip(&operands) {
+            for (target, operand) in &operands {
                 nested
                     .bound
                     .push((*target, Operand::Scalar(operand.item(index)?)));
@@ -1336,6 +1423,7 @@ impl Scope<'_> {
         Some(Event {
             layout,
             cells: result,
+            rows: None,
         })
     }
 
@@ -1488,13 +1576,77 @@ impl Scope<'_> {
         self.expression(value)
     }
 
+    // Lift a broadcast over vector components before stacking its result.
+    // Sample scalars vary down columns, fixed vectors across a row.
+    fn event_matrix(&mut self, node: NodeId, matrices: &mut HashMap<NodeId, Cell>) -> Option<Cell> {
+        let node = self.resolve_structure(node);
+        if let Some(cell) = matrices.get(&node) {
+            return Some(cell.clone());
+        }
+        if let Some((EventLayout::Vector, width)) = self.module.type_of(node).and_then(event_layout)
+            && !self.depends(node, 0)?
+        {
+            let zero = tensor::int(self.module, 0);
+            let one = tensor::int(self.module, 1);
+            return Some(Cell {
+                value: graph::call(self.module, BuiltinId::Addaxes, &[node, one, zero]),
+                shape: vec![Dim::Static(1), Dim::Static(width)],
+            });
+        }
+        let operand = self.operand(node)?;
+        if let Operand::Vector(event) = &operand
+            && event.rows.is_none()
+            && let Some((op, args, true)) = crate::pointwise_call(self.module, node)
+            && pointwise(op)
+        {
+            let args = args.to_vec();
+            let cells = args
+                .into_iter()
+                .map(|arg| self.event_matrix(arg, matrices))
+                .collect::<Option<_>>()?;
+            let cell = self.pointwise_call(op, cells)?;
+            matrices.insert(node, cell.clone());
+            return Some(cell);
+        }
+        self.matrix_operand(operand)
+    }
+
     fn logsumexp(&mut self, args: &[NodeId]) -> Option<Cell> {
         let [values] = *args else {
             return None;
         };
         let terms = self.vector(values)?.into_vector()?;
+        // Keep weighted sums intact so the derivative can cancel each
+        // log-weight pole before the row reduction is expanded.
+        let columns: Vec<_> = terms.iter().map(|term| term.value).collect();
+        if crate::weighted_sum::weighted_columns(self.module, self.inputs, &columns) {
+            let shape = joined_shape(&terms)?;
+            let value = if shape.is_empty() {
+                let vector = graph::call(self.module, BuiltinId::Vector, &columns);
+                graph::call(self.module, BuiltinId::Logsumexp, &[vector])
+            } else {
+                let rows = map_vector(self.module, &columns, Some(BuiltinId::Logsumexp));
+                if columns.len() == 2 {
+                    self.shared.insert(rows);
+                }
+                rows
+            };
+            return Some(Cell { value, shape });
+        }
+        // Use the same packing threshold as sum_callback.
+        if terms.len() >= 16
+            && let [Dim::Static(rows)] = *joined_shape(&terms)?.as_slice()
+        {
+            let cols = terms.len() as u32;
+            let matrix = match self.event_matrix(values, &mut HashMap::new()) {
+                Some(cell) if cell.shape == [Dim::Static(rows), Dim::Static(cols)] => cell.value,
+                _ => self.column_matrix(terms)?.0,
+            };
+            return Some(self.row_logsumexp(matrix, rows));
+        }
         let (first, rest) = terms.split_first()?;
         let mut result = first.clone();
+        let mut excess = None;
         for next in rest {
             let shape = join(&result.shape, &next.shape)?;
             let call = if shape.is_empty() {
@@ -1519,22 +1671,166 @@ impl Scope<'_> {
             let gap = call(m, BuiltinId::Sub, &[low, high]);
             let gap = call(m, BuiltinId::Ifelse, &[saturated, zero, gap]);
             let relative = call(m, BuiltinId::Exp, &[gap]);
-            let correction = call(m, BuiltinId::Log1p, &[relative]);
-            let value = call(m, BuiltinId::Add, &[high, correction]);
-            result = Cell { value, shape };
+            // Keep the relative mass apart from the peak. Adding log1p
+            // here can round away all previous terms at a large offset.
+            excess = Some(if let Some(prev) = excess {
+                self.shared.extend([prev, relative]);
+                let rescaled = call(m, BuiltinId::Mul, &[relative, prev]);
+                let carried = call(m, BuiltinId::Ifelse, &[left, prev, rescaled]);
+                call(m, BuiltinId::Add, &[relative, carried])
+            } else {
+                relative
+            });
+            result = Cell { value: high, shape };
+        }
+        if let Some(excess) = excess {
+            let call = if result.shape.is_empty() {
+                graph::call
+            } else {
+                tensor::broadcast
+            };
+            let correction = call(self.module, BuiltinId::Log1p, &[excess]);
+            result.value = call(self.module, BuiltinId::Add, &[result.value, correction]);
         }
         Some(result)
+    }
+
+    // A single shift for each row keeps all the relative weights available to
+    // AD. Put the independent observations on the inner axis for elementwise work.
+    fn row_logsumexp(&mut self, matrix: NodeId, rows: u32) -> Cell {
+        let m = &mut *self.module;
+        let rows_matrix = tensor::broadcast(m, BuiltinId::Real, &[matrix]);
+        let high = tensor::reduce_rows(m, BuiltinId::Maximum, rows_matrix);
+        let matrix = graph::call(m, BuiltinId::Transpose, &[rows_matrix]);
+        let zero = tensor::int(m, 0);
+        let one = tensor::int(m, 1);
+        let row = graph::call(m, BuiltinId::Addaxes, &[high, one, zero]);
+        // Mask only infinite winners. A NaN in the same row must propagate.
+        let maxima = tensor::broadcast(m, BuiltinId::Ge, &[matrix, row]);
+        let infinite = tensor::broadcast(m, BuiltinId::Isinf, &[row]);
+        let saturated = tensor::broadcast(m, BuiltinId::Land, &[infinite, maxima]);
+        let gap = tensor::broadcast(m, BuiltinId::Sub, &[matrix, row]);
+        let zero = crate::real(m, 0.0);
+        let gap = tensor::broadcast(m, BuiltinId::Ifelse, &[saturated, zero, gap]);
+        let weights = tensor::broadcast(m, BuiltinId::Exp, &[gap]);
+        // Pull out each exact unit weight before summing the small tails.
+        // Keep the exponentials differentiable even at tied maxima.
+        let flags = tensor::broadcast(m, BuiltinId::Real, &[maxima]);
+        let tails = tensor::broadcast(m, BuiltinId::Sub, &[weights, flags]);
+        let tails = graph::call(m, BuiltinId::Transpose, &[tails]);
+        let by_row = graph::call(m, BuiltinId::Transpose, &[flags]);
+        let tail = tensor::reduce_rows(m, BuiltinId::Sum, tails);
+        let count = tensor::reduce_rows(m, BuiltinId::Sum, by_row);
+        let one = crate::real(m, 1.0);
+        let extra = tensor::broadcast(m, BuiltinId::Sub, &[count, one]);
+        let extra = tensor::broadcast(m, BuiltinId::Add, &[tail, extra]);
+        let correction = tensor::broadcast(m, BuiltinId::Log1p, &[extra]);
+        let value = tensor::broadcast(m, BuiltinId::Add, &[high, correction]);
+        self.shared
+            .extend([rows_matrix, matrix, high, row, maxima, flags]);
+        Cell {
+            value,
+            shape: vec![Dim::Static(rows)],
+        }
     }
 
     fn sum(&mut self, args: &[NodeId]) -> Option<Cell> {
         let [values] = *args else {
             return None;
         };
+        if let Some(result) = self.sum_callback(values) {
+            return Some(result);
+        }
         let mut terms = self.vector(values)?.cells.into_iter();
         let first = terms.next()?;
         terms.try_fold(first, |a, b| {
             self.pointwise_call(BuiltinId::Add, vec![a, b])
         })
+    }
+
+    // Lift a nested sum as one matrix operation. Unrolling a callback
+    // duplicates its forward and reverse graphs for each event component.
+    fn sum_callback(&mut self, values: NodeId) -> Option<Cell> {
+        let call = graph::expect_call(
+            self.module,
+            self.resolve_structure(values),
+            BuiltinId::Broadcast,
+        )?;
+        if !call.named.is_empty() || call.inputs.is_some() {
+            return None;
+        }
+        let args = call.args.clone();
+        let (&head, args) = args.split_first()?;
+        let (body, operands) = self.vector_callable(self.resolve_structure(head), args)?;
+        let (EventLayout::Vector, width) =
+            operand_shape(operands.iter().map(|(_, operand)| operand))?
+        else {
+            return None;
+        };
+        // For short events, expanding the columns avoids the cost of a
+        // separate reduction in the derivative.
+        if width < 16 {
+            return None;
+        }
+        let mut nested = Scope::new(self.module, self.inputs);
+        for (reference, operand) in operands {
+            let matrix = nested.matrix_operand(operand)?;
+            nested.bound.push((reference, Operand::Scalar(matrix)));
+        }
+        let result = nested.expression(body)?;
+        let [rows, Dim::Static(cols)] = *result.shape.as_slice() else {
+            return None;
+        };
+        if cols as usize != width {
+            return None;
+        }
+        self.retain_primal |= nested.retain_primal;
+        self.shared.extend(nested.shared);
+        let value = tensor::reduce_rows(self.module, BuiltinId::Sum, result.value);
+        Some(Cell {
+            value,
+            shape: vec![rows],
+        })
+    }
+
+    fn matrix_operand(&mut self, operand: Operand) -> Option<Cell> {
+        if let Operand::Vector(event) = &operand
+            && event.cells.len() > 1
+        {
+            let rows = event.rows?;
+            let Type::Array { shape, .. } = self.module.type_of(rows)? else {
+                return None;
+            };
+            let [count] = **shape else {
+                return None;
+            };
+            let cols = u32::try_from(event.cells.len()).ok()?;
+            let value = graph::call(self.module, BuiltinId::Rowstack, &[rows]);
+            return Some(Cell {
+                value,
+                shape: vec![count, Dim::Static(cols)],
+            });
+        }
+        let mut cell = operand.item(0)?;
+        if cell.shape.is_empty() {
+            return Some(cell);
+        }
+        if cell.shape.len() != 1 {
+            return None;
+        }
+        let zero = tensor::int(self.module, 0);
+        let one = tensor::int(self.module, 1);
+        // Keep a logit or log-rate parameter visible to density derivatives.
+        let source = resolve_unpromoted(self.module, self.inputs, cell.value).unwrap_or(cell.value);
+        cell.value = match crate::pointwise_call(self.module, source) {
+            Some((link @ (BuiltinId::Exp | BuiltinId::Invlogit), &[arg], true)) => {
+                let promoted = graph::call(self.module, BuiltinId::Addaxes, &[arg, zero, one]);
+                tensor::broadcast(self.module, link, &[promoted])
+            }
+            _ => graph::call(self.module, BuiltinId::Addaxes, &[cell.value, zero, one]),
+        };
+        cell.shape.push(Dim::Static(1));
+        Some(cell)
     }
 
     fn inner_product(&mut self, args: &[NodeId]) -> Option<Cell> {
@@ -1614,12 +1910,20 @@ impl Scope<'_> {
             if self.module.resolve(field) != "p" {
                 return None;
             }
-            let probabilities = self.vector(probabilities)?.into_vector()?;
+            // Differentiate the selected log softmax directly. Forming a
+            // probability first can round a finite tail to zero.
+            let source = self.resolve_structure(probabilities);
+            let (values, log) =
+                if let Some(call) = graph::expect_call(self.module, source, BuiltinId::Softmax) {
+                    (self.softmax(&call.args.clone(), true)?, true)
+                } else {
+                    (self.vector(probabilities)?.into_vector()?, false)
+                };
             let observation = self.expression(observation)?;
-            // The selected log probability gives the derivative. Only the
-            // original density checks every component of the simplex.
-            self.retain_primal = true;
-            return self.categorical(observation, probabilities, base);
+            // A softmax constructs the simplex. Otherwise the original
+            // density must still check all entries, including unused ones.
+            self.retain_primal |= !log;
+            return self.categorical(observation, values, base, log);
         }
         if self.module.const_ref(tag) == Some(ConstRef::Builtin(BuiltinId::Dirac))
             && let Some(observation) = self.vector(observation)
@@ -1724,8 +2028,9 @@ impl Scope<'_> {
     fn categorical(
         &mut self,
         observation: Cell,
-        probabilities: Vec<Cell>,
+        values: Vec<Cell>,
         base: i64,
+        log: bool,
     ) -> Option<Cell> {
         flatppl_infer::annotate_rebuilt(self.module, observation.value);
         let ty = self.module.type_of(observation.value)?;
@@ -1736,7 +2041,7 @@ impl Scope<'_> {
         if ty != &Type::Scalar(ScalarType::Integer) {
             return None;
         }
-        let upper = base + i64::try_from(probabilities.len()).ok()?;
+        let upper = base + i64::try_from(values.len()).ok()?;
         let lower = Cell::scalar(tensor::int(self.module, base));
         let upper = Cell::scalar(tensor::int(self.module, upper));
         let ge = self.pointwise_call(BuiltinId::Ge, vec![observation.clone(), lower])?;
@@ -1744,13 +2049,17 @@ impl Scope<'_> {
         let valid = self.pointwise_call(BuiltinId::Land, vec![ge, lt])?;
         let one = self.module.alloc(Node::Lit(Scalar::Real(1.0)));
         let mut chosen = Cell::scalar(one);
-        for (index, probability) in probabilities.into_iter().enumerate() {
+        for (index, value) in values.into_iter().enumerate() {
             let index = Cell::scalar(tensor::int(self.module, base + index as i64));
             let matches =
                 self.pointwise_call(BuiltinId::Equal, vec![observation.clone(), index])?;
-            chosen = self.pointwise_call(BuiltinId::Ifelse, vec![matches, probability, chosen])?;
+            chosen = self.pointwise_call(BuiltinId::Ifelse, vec![matches, value, chosen])?;
         }
-        let score = self.pointwise_call(BuiltinId::Log, vec![chosen])?;
+        let score = if log {
+            chosen
+        } else {
+            self.pointwise_call(BuiltinId::Log, vec![chosen])?
+        };
         let outside = Cell::scalar(negative_infinity(self.module));
         self.pointwise_call(BuiltinId::Ifelse, vec![valid, score, outside])
     }
@@ -1916,7 +2225,9 @@ fn negative_infinity(module: &mut Module) -> NodeId {
     graph::call(module, BuiltinId::Neg, &[inf])
 }
 
-fn operand_shape(operands: &[Operand]) -> Option<(EventLayout, usize)> {
+fn operand_shape<'a>(
+    operands: impl IntoIterator<Item = &'a Operand>,
+) -> Option<(EventLayout, usize)> {
     let mut shape = None;
     for item in operands {
         let Operand::Vector(event) = item else {
@@ -2307,11 +2618,20 @@ pub(super) fn packed_rows(module: &Module, node: NodeId) -> Option<NodeId> {
 /// Pack one flat column per inner vector component. The callable's body only
 /// changes the array layering, which keeps the map visible in FlatPDL.
 pub(super) fn pack_vectors(module: &mut Module, columns: &[NodeId]) -> NodeId {
+    map_vector(module, columns, None)
+}
+
+pub(super) fn map_vector(
+    module: &mut Module,
+    columns: &[NodeId],
+    reduction: Option<BuiltinId>,
+) -> NodeId {
     let mut entries = Vec::with_capacity(columns.len());
     let body: Vec<_> = (0..columns.len())
         .map(|i| callback_input(module, &format!("component_{i}"), &mut entries))
         .collect();
     let body = graph::call(module, BuiltinId::Vector, &body);
+    let body = reduction.map_or(body, |op| graph::call(module, op, &[body]));
     let function = reify(module, body, entries);
     let args: Vec<_> = std::iter::once(function)
         .chain(columns.iter().copied())
@@ -2321,24 +2641,38 @@ pub(super) fn pack_vectors(module: &mut Module, columns: &[NodeId]) -> NodeId {
 
 pub(super) fn packed_vectors(module: &Module, node: NodeId) -> Option<&[NodeId]> {
     let (rows, cols) = tensor::nested_vector(module, node)?;
+    let args = mapped_vector(module, node, None)?;
+    (args.len() == cols as usize
+        && args
+            .iter()
+            .all(|&arg| tensor::real_shape(module, arg) == Some(&[Dim::Static(rows)])))
+    .then_some(args)
+}
+
+pub(super) fn mapped_vector(
+    module: &Module,
+    node: NodeId,
+    reduction: Option<BuiltinId>,
+) -> Option<&[NodeId]> {
     let call = graph::expect_call(module, node, BuiltinId::Broadcast)?;
     if !call.named.is_empty() {
         return None;
     }
     let (&head, args) = call.args.split_first()?;
-    if args.len() != cols as usize
-        || args
-            .iter()
-            .any(|&arg| tensor::real_shape(module, arg) != Some(&[Dim::Static(rows)]))
-    {
-        return None;
-    }
     let function = graph::expect_call(module, head, BuiltinId::Functionof)?;
     let Some(Inputs::Spec(entries)) = function.inputs.as_ref() else {
         return None;
     };
     let [body] = *function.args else {
         return None;
+    };
+    let body = if let Some(op) = reduction {
+        let [vector] = *graph::expect_call(module, body, op)?.args else {
+            return None;
+        };
+        vector
+    } else {
+        body
     };
     let vector = graph::expect_call(module, body, BuiltinId::Vector)?;
     (entries.len() == args.len()
@@ -2355,66 +2689,9 @@ pub(super) fn packed_vectors(module: &Module, node: NodeId) -> Option<&[NodeId]>
     .then_some(args)
 }
 
-pub(super) struct DensityOperands {
-    pub tag: NodeId,
-    pub fields: Vec<(Symbol, NodeId)>,
-    pub observation: NodeId,
-}
-
-/// Match a scalar density body which uses only its explicit input leaves.
-/// Fields and the observation are given as the actual outer broadcast operands.
-pub(super) fn density_operands(module: &Module, node: NodeId) -> Option<DensityOperands> {
+pub(super) fn density_operands(module: &Module, node: NodeId) -> Option<graph::DensityOperands> {
     let call = graph::expect_call(module, node, BuiltinId::Broadcast)?;
-    if !call.named.is_empty() {
-        return None;
-    }
-    let (&head, args) = call.args.split_first()?;
-    let function = graph::expect_call(module, head, BuiltinId::Functionof)?;
-    let Some(Inputs::Spec(entries)) = function.inputs.as_ref() else {
-        return None;
-    };
-    if args.len() != entries.len() {
-        return None;
-    }
-    let [body] = *function.args else {
-        return None;
-    };
-    let density = graph::expect_call(module, body, BuiltinId::BuiltinLogdensityof)?;
-    let [tag, params, observation] = *density.args else {
-        return None;
-    };
-    let record = graph::expect_call(module, params, BuiltinId::Record)?;
-    if !density.named.is_empty()
-        || !record.args.is_empty()
-        || record
-            .named
-            .iter()
-            .any(|field| field.kind != NamedKind::Field)
-    {
-        return None;
-    }
-    let operand = |target| {
-        let Node::Ref(reference) = module.node(target) else {
-            return None;
-        };
-        if reference.ns != RefNs::Local {
-            return None;
-        }
-        entries
-            .iter()
-            .zip(args)
-            .find_map(|((_, boundary), &arg)| (boundary == reference).then_some(arg))
-    };
-    let fields = record
-        .named
-        .iter()
-        .map(|field| Some((field.name, operand(field.value)?)))
-        .collect::<Option<_>>()?;
-    Some(DensityOperands {
-        tag,
-        fields,
-        observation: operand(observation)?,
-    })
+    graph::mapped_density(module, call)
 }
 
 fn matrix_map(op: BuiltinId) -> bool {

@@ -161,15 +161,6 @@ pub fn emit_query(
             _ => None,
         })
         .collect();
-    if let Some((optimised, rhs)) = optimise_query_with_rules(&module, options, rules) {
-        module = optimised;
-        output_node = rhs;
-    }
-    // Optimisation can rebuild portable annotations. Recover empty extents
-    // on the final graph so the host schema and the emitter agree.
-    if let Some(specialized) = flatppl_infer::specialize_empty_axes(&module) {
-        module = specialized;
-    }
     let roots = input_roots(&module, &names);
     let mut arguments = Vec::new();
     let mut inputs = Vec::new();
@@ -180,6 +171,39 @@ pub fn emit_query(
             name: name.clone(),
             value,
         });
+    }
+    // A lookup varies only along axes of its own indices. Use the flattened
+    // input positions, including any preceding record or tuple leaves.
+    let mut batched;
+    let extraction = if let Some(batch) = batch {
+        batched = rules.clone();
+        for field in &inputs {
+            if let Schema::Tensor { index, .. } = field.value
+                && arguments[index].elem == ElemKind::Int
+                && let Some(axes) = batch.input_axes.get(index)
+                && axes.iter().any(Option::is_some)
+            {
+                let shape = batch
+                    .shape
+                    .iter()
+                    .zip(axes)
+                    .map(|(&n, axis)| if axis.is_some() { n } else { 1 })
+                    .collect();
+                batched.set_input_batch(&field.name, shape);
+            }
+        }
+        &batched
+    } else {
+        rules
+    };
+    if let Some((optimised, rhs)) = optimise_query_with_rules(&module, options, extraction) {
+        module = optimised;
+        output_node = rhs;
+    }
+    // Optimisation can rebuild portable annotations. Recover empty extents
+    // on the final graph so the host schema and the emitter agree.
+    if let Some(specialized) = flatppl_infer::specialize_empty_axes(&module) {
+        module = specialized;
     }
     let output_type = inferred(&module, output_node)?;
     let mut results = Vec::new();
@@ -400,7 +424,8 @@ pub(crate) fn emit_prepared(
     rules: &RulePolicy,
     chart_density: bool,
 ) -> Result<Export, EmitError> {
-    let preparation = emit_query(prepared.preparation, None, options, None, rules, false, &[])?;
+    let once = rules.clone().with_evaluations(1);
+    let preparation = emit_query(prepared.preparation, None, options, None, &once, false, &[])?;
     let outputs = match &preparation.output {
         Schema::Tuple { items } => items.as_slice(),
         single => std::slice::from_ref(single),
@@ -489,8 +514,12 @@ fn bind_inputs(
     // Rebuild that structure from the declared schema once, retaining the
     // projection bindings above for callers that read individual leaves.
     for ((_, node), field) in declared.iter().zip(inputs) {
-        if matches!(field.value, Schema::Record { .. } | Schema::Table { .. }) {
-            let path = input_path(module, *node, roots, paths).expect("declared input path");
+        let path = input_path(module, *node, roots, paths).expect("declared input path");
+        if matches!(field.value, Schema::Tensor { .. }) {
+            // Per-cell density builders resolve references before reading the tensor.
+            let target = module.alias_target(path.0).expect("declared input binding");
+            emitter.bind(module.binding(target).rhs, values[&path].clone());
+        } else if matches!(field.value, Schema::Record { .. } | Schema::Table { .. }) {
             let Lowered::Record(fields) = input_value(&field.value, &path, values) else {
                 unreachable!("record and table schemas lower to records")
             };

@@ -1,12 +1,13 @@
 //! Score duplicate fixed events with the existing mapped density and its original captures.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hash};
 
 use flatppl_core::{
     BuiltinId, Call, ConstRef, Dim, Inputs, Module, Node, NodeId, ScalarType, Type,
 };
 
-use super::repeated::{Atom, atom, literal_atom};
+use super::repeated::Atom;
 use super::{
     Cells, Expr, GroupPartition, Reducer, call, map, materialize, op, resolve, resolve_record_field,
 };
@@ -21,16 +22,36 @@ fn extent(m: &Module, id: NodeId) -> Option<usize> {
     Some(n as usize)
 }
 
-/// The cells of a literal vector of scalars, written or packed.
-fn cell_atoms(m: &Module, r: &Reducer, id: NodeId) -> Option<Vec<Atom>> {
-    match Cells::of(m, id)? {
-        Cells::Nodes(nodes) => nodes.iter().map(|&v| atom(m, r, v, 0)).collect(),
-        Cells::Packed(cells) => cells.iter().map(|v| literal_atom(&v)).collect(),
+/// Logical matrix coordinates for either storage order. Packed values stay
+/// packed until the reducer actually reads a key or selects a column.
+pub(super) struct Matrix {
+    data: Cells,
+    rows: usize,
+    cols: usize,
+    row_stride: usize,
+    col_stride: usize,
+}
+
+impl Matrix {
+    fn rows(&self) -> impl ExactSizeIterator<Item = impl Iterator<Item = usize>> + Clone {
+        (0..self.rows)
+            .map(move |i| (0..self.cols).map(move |j| i * self.row_stride + j * self.col_stride))
+    }
+
+    pub(super) fn columns(&self) -> Option<Vec<Cells>> {
+        (0..self.cols)
+            .map(|j| {
+                let indices = (0..self.rows).map(|i| i * self.row_stride + j * self.col_stride);
+                Some(match &self.data {
+                    Cells::Nodes(nodes) => Cells::Nodes(indices.map(|i| nodes[i]).collect()),
+                    Cells::Packed(packed) => Cells::Packed(packed.select(indices)?),
+                })
+            })
+            .collect()
     }
 }
 
-/// The scalar leaves in logical matrix row order, including column-major input data.
-fn matrix_rows(m: &Module, r: &Reducer, matrix: NodeId) -> Option<Vec<Vec<Atom>>> {
+pub(super) fn fixed_matrix(m: &Module, r: &Reducer, matrix: NodeId) -> Option<Matrix> {
     let matrix = resolve_record_field(m, matrix, &r.boundary);
     let c = call(m, matrix, "array")?;
     let [flat, size, order] = *c.args else {
@@ -41,41 +62,53 @@ fn matrix_rows(m: &Module, r: &Reducer, matrix: NodeId) -> Option<Vec<Vec<Atom>>
         return None;
     };
     let (rows, cols) = (usize::try_from(*rows).ok()?, usize::try_from(*cols).ok()?);
-    let data = cell_atoms(m, r, resolve(m, flat, &r.boundary))?;
+    let data = Cells::of(m, resolve(m, flat, &r.boundary))?;
     if rows.checked_mul(cols)? != data.len() || cols == 0 {
         return None;
     }
-    match super::grouped::fixed_indices(m, order, r)?.as_slice() {
-        [1, 2] => Some(data.chunks_exact(cols).map(|row| row.to_vec()).collect()),
-        [2, 1] => Some(
-            (0..rows)
-                .map(|i| (0..cols).map(|j| data[j * rows + i]).collect())
-                .collect(),
-        ),
-        _ => None,
-    }
+    let (row_stride, col_stride) = match super::grouped::fixed_indices(m, order, r)?.as_slice() {
+        [1, 2] => (cols, 1),
+        [2, 1] => (1, rows),
+        _ => return None,
+    };
+    Some(Matrix {
+        data,
+        rows,
+        cols,
+        row_stride,
+        col_stride,
+    })
 }
 
-fn literal_key(m: &Module, r: &Reducer, id: NodeId) -> Option<Vec<Atom>> {
-    let vector = resolve(m, id, &r.boundary);
-    if Cells::of(m, vector).is_some() {
-        cell_atoms(m, r, vector)
-    } else {
-        Some(vec![atom(m, r, id, 0)?])
-    }
-}
-
-fn event_keys(m: &Module, r: &Reducer, id: NodeId, n: usize) -> Option<Vec<Vec<Atom>>> {
-    let id = resolve_record_field(m, id, &r.boundary);
-    match Cells::of(m, id) {
-        Some(Cells::Nodes(rows)) => return rows.iter().map(|&v| literal_key(m, r, v)).collect(),
-        Some(Cells::Packed(cells)) => {
-            return cells
-                .iter()
-                .map(|v| literal_atom(&v).map(|v| vec![v]))
-                .collect();
+fn event_groups(
+    m: &Module,
+    r: &Reducer,
+    id: NodeId,
+    n: usize,
+) -> Option<(Vec<usize>, Vec<usize>, GroupPartition)> {
+    let Type::Array { elem, .. } = m.type_of(id)? else {
+        return None;
+    };
+    let scalar = match &**elem {
+        Type::Scalar(_) => true,
+        Type::Array { shape, elem } if shape.len() == 1 && matches!(&**elem, Type::Scalar(_)) => {
+            false
         }
-        None => {}
+        _ => return None,
+    };
+    let id = resolve_record_field(m, id, &r.boundary);
+    if let Some(cells) = Cells::of(m, id) {
+        if scalar {
+            return group_keys((0..cells.len()).map(|i| cells.atom(m, r, i)), n);
+        }
+        let Cells::Nodes(rows) = cells else {
+            return None;
+        };
+        let keys = rows.iter().map(|&v| {
+            let row = Cells::of(m, resolve(m, v, &r.boundary))?;
+            row.atoms(m, r)
+        });
+        return group_keys(keys, n);
     }
     if let Some(map) = call(m, id, "broadcast") {
         // i -> A[i,:], mapped over the complete row indices in their original order.
@@ -101,7 +134,12 @@ fn event_keys(m: &Module, r: &Reducer, id: NodeId, n: usize) -> Option<Vec<Vec<A
         if extent(m, array)? != n || !r.fixed(m, array) {
             return None;
         }
-        return matrix_rows(m, r, matrix);
+        let matrix = fixed_matrix(m, r, matrix)?;
+        let keys = matrix.rows().map(|row| {
+            row.map(|i| matrix.data.atom(m, r, i))
+                .collect::<Option<Vec<_>>>()
+        });
+        return group_keys(keys, n);
     }
     // Integer row totals admit exact grouping even when different histories have the same total.
     let [sum, axes, indexed] = *call(m, id, "aggregate")?.args else {
@@ -123,16 +161,14 @@ fn event_keys(m: &Module, r: &Reducer, id: NodeId, n: usize) -> Option<Vec<Vec<A
     if kept != i || i == j || i.variance.is_some() || j.variance.is_some() {
         return None;
     }
-    matrix_rows(m, r, matrix)?
-        .into_iter()
-        .map(|row| {
-            let total = row.into_iter().try_fold(0i64, |sum, cell| match cell {
-                Atom::Integer(x) => sum.checked_add(x),
-                _ => None,
-            })?;
-            Some(vec![Atom::Integer(total)])
+    let matrix = fixed_matrix(m, r, matrix)?;
+    let keys = matrix.rows().map(|mut row| {
+        row.try_fold(0i64, |sum, id| match matrix.data.atom(m, r, id)? {
+            Atom::Integer(x) => sum.checked_add(x),
+            _ => None,
         })
-        .collect()
+    });
+    group_keys(keys, n)
 }
 
 /// The scalar callback must actually score a density. Ordinary maps and their outputs stay shared.
@@ -198,24 +234,66 @@ pub(super) fn reduce(r: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Node
     if n < 2 || !captures.iter().all(|&id| extent(m, id) == Some(1)) {
         return None;
     }
-    let Type::Array { elem, .. } = m.type_of(observed)? else {
-        return None;
-    };
-    match &**elem {
-        Type::Scalar(_) => {}
-        Type::Array { shape, elem } if shape.len() == 1 && matches!(&**elem, Type::Scalar(_)) => {}
-        _ => return None,
-    }
-    let keys = event_keys(m, r, observed, n)?;
+    let (reps, counts, partition) = event_groups(m, r, observed, n)?;
+    let subset = op(
+        "get",
+        [
+            Expr::Node(observed),
+            op(
+                "vector",
+                reps.into_iter().map(|i| Expr::Integer((i + 1) as i64)),
+            ),
+        ],
+    );
+    let compact = op(
+        "broadcast",
+        [Expr::Node(function), subset]
+            .into_iter()
+            .chain(captures.iter().copied().map(Expr::Node)),
+    );
+    let weights = op("vector", counts.into_iter().map(|n| Expr::Number(n as f64)));
+    let result = materialize(m, op("sum", [map("mul", [weights, compact])]));
+    r.count += 1;
+    r.rule = Some(("repeated fixed events", Some(partition)));
+    Some(result)
+}
+
+// Stop on the first excess key. A distinct prefix can still fit if later events repeat.
+fn group_keys<K: Eq + Hash>(
+    keys: impl ExactSizeIterator<Item = Option<K>> + Clone,
+    n: usize,
+) -> Option<(Vec<usize>, Vec<usize>, GroupPartition)> {
     if keys.len() != n {
         return None;
     }
     let mut counts = Vec::new();
     let mut reps = Vec::new();
     let mut groups = HashMap::new();
+    // Each occupied bit proves one distinct key. Collisions can only defer
+    // rejection to the exact table. Skip the rest for a repetitive prefix.
+    if n >= 1024 {
+        let bits = n.next_power_of_two();
+        let mut seen = vec![0u64; bits / 64];
+        let mut occupied = 0;
+        for (i, key) in keys.clone().enumerate() {
+            let at = groups.hasher().hash_one(key?) as usize & (bits - 1);
+            let word = &mut seen[at / 64];
+            let bit = 1u64 << (at % 64);
+            if *word & bit == 0 {
+                *word |= bit;
+                occupied += 1;
+                if occupied > n / 2 {
+                    return None;
+                }
+            }
+            if occupied * 2 <= i + 1 {
+                break;
+            }
+        }
+    }
     let mut last_group = 0;
-    for (i, key) in keys.into_iter().enumerate() {
-        let g = *groups.entry(key).or_insert_with(|| {
+    for (i, key) in keys.enumerate() {
+        let g = *groups.entry(key?).or_insert_with(|| {
             reps.push(i);
             counts.push(0usize);
             counts.len() - 1
@@ -238,25 +316,6 @@ pub(super) fn reduce(r: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Node
         counts.push(1);
         reps.push(n - 1);
     }
-    let subset = op(
-        "get",
-        [
-            Expr::Node(observed),
-            op(
-                "vector",
-                reps.into_iter().map(|i| Expr::Integer((i + 1) as i64)),
-            ),
-        ],
-    );
-    let compact = op(
-        "broadcast",
-        [Expr::Node(function), subset]
-            .into_iter()
-            .chain(captures.iter().copied().map(Expr::Node)),
-    );
-    let weights = op("vector", counts.into_iter().map(|n| Expr::Number(n as f64)));
-    let result = materialize(m, op("sum", [map("mul", [weights, compact])]));
-    r.count += 1;
-    r.rule = Some(("repeated fixed events", Some(partition)));
-    Some(result)
+
+    Some((reps, counts, partition))
 }

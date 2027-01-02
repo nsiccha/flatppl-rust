@@ -225,18 +225,15 @@ lp = logdensityof(proc, [0, 4])";
     );
 }
 
-// The same atom breaks the CDF normalizer of a truncation: `interval(1.0, 2.0)`
-// holds the atom, yet `F(2) − F(1)` is zero. Main lowered this with exit 0.
+// A closed interval includes an atom at its left endpoint. Subtracting
+// CDF values would lose it, so the mass uses membership of the point.
 #[test]
-fn a_truncated_dirac_normalizer_refuses() {
-    let src = "\
-t = normalize(truncate(Dirac(1.0), interval(1.0, 2.0)))
-lp = logdensityof(t, 1.0)";
-    let err = determinize(&parse_infer(src)).expect_err("a truncated Dirac must refuse");
-    assert!(
-        err.reason.contains("univariate continuous base"),
-        "refusal names the limit: {err:?}"
+fn a_truncated_dirac_normalizer_uses_membership() {
+    let (text, calls) = lowered(
+        "t = normalize(truncate(Dirac(1.0), interval(1.0, 2.0)))\nlp = logdensityof(t, 1.0)",
     );
+    assert!(text.contains("1.0 in interval(1.0, 2.0)"), "{text}");
+    assert_eq!(calls.get("builtin_touniform"), None);
 }
 
 // §07's own edge forms are ordinary vectors: `extlinspace(0.0, 2.0, 3)` has five

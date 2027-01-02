@@ -11,7 +11,11 @@ pub(super) fn cells(body: Expr, data: Expr) -> Expr {
 
 /// Pass invariant values in singleton cells, outside the mapped function's scope.
 pub(super) fn held_cells(body: Expr, data: Expr, held: impl IntoIterator<Item = Expr>) -> Expr {
-    Expr::Cells(Box::new(body), Box::new(data), held.into_iter().collect())
+    Expr::Cells(
+        Box::new(body),
+        Box::new(data),
+        held.into_iter().map(|x| vector([x])).collect(),
+    )
 }
 
 pub(super) fn get(value: Expr, index: usize) -> Expr {

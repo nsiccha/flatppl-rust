@@ -363,6 +363,16 @@ fn resolve_step_output(m: &Module, k_arg: NodeId) -> Option<Component> {
     for _ in 0..8 {
         let kernel = resolve_reified(m, step)?;
         let (body, _) = resolve_ref(m, kernel.body);
+        // A draw of a reified value has that law's domain. Its conditional
+        // density will be lowered after the preceding values are supplied.
+        if let Some(dist) = draw_argument(m, body)
+            && builtin_op(m, resolve_ref(m, dist).0) == Some(BuiltinId::Lawof)
+        {
+            return Some(Component {
+                field: None,
+                dist: resolve_ref(m, dist).0,
+            });
+        }
         match m.node(body) {
             Node::Call(call) => match call.head {
                 CallHead::User(callee) => step = callee,

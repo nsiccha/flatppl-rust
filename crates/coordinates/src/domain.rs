@@ -35,7 +35,7 @@ pub enum Domain {
     },
     /// A power of scalars flattens its per-axis powers into one shape; an
     /// array of arrays keeps one level per array (its type says which, see
-    /// [`crate::nest`]). `None` is a dynamic extent.
+    /// [`Domain::of_value`]). `None` is a dynamic extent.
     CartPow {
         of: Box<Domain>,
         shape: Vec<Option<u32>>,
@@ -87,6 +87,24 @@ impl Domain {
                     shape: shape.iter().map(|&dim| extent(dim)).collect(),
                 }
             }
+            // A positional product merges the record types. Keep each factor's
+            // fields together and recover their array shapes from the merged type.
+            (ValueSet::CartProd(parts), Type::Record(fields)) => Self::CartProd {
+                of: parts
+                    .iter()
+                    .map(|part| {
+                        let ValueSet::RecordSet(sets) = part else {
+                            return Self::of_value(module, part, ty);
+                        };
+                        let fields = fields
+                            .iter()
+                            .filter(|(name, _)| sets.iter().any(|(key, _)| key == name))
+                            .cloned()
+                            .collect();
+                        Self::of_value(module, part, &Type::Record(fields))
+                    })
+                    .collect(),
+            },
             (ValueSet::RecordSet(sets), Type::Record(fields)) => Self::Record {
                 fields: fields
                     .iter()

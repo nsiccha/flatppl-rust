@@ -78,6 +78,30 @@ fn ordered_continuous_iid_tilt_adds_the_permutation_normalizer() {
     }
 }
 
+// Restriction adds log(3!) after the support check and may report an
+// undefined mass at runtime. Tilt adds it inside the support check.
+// Both need the strict comparison of adjacent elements and the same factor.
+fn assert_ordered_triple(ir: &str, expected_constant: f32) {
+    assert!(
+        ir.lines().any(|line| {
+            line.contains("stablehlo.compare GT") && line.contains("tensor<2xf32>")
+        }),
+        "{ir}"
+    );
+    // The emitter prints computed scalar constants as little-endian bytes.
+    let mut constants = ir.lines().filter_map(|line| {
+        let (_, literal) = line.split_once("stablehlo.constant dense<\"0x")?;
+        let hex = literal.strip_suffix("\"> : tensor<f32>")?;
+        Some(f32::from_bits(
+            u32::from_str_radix(hex, 16).ok()?.swap_bytes(),
+        ))
+    });
+    assert!(
+        constants.any(|c| (c - expected_constant).abs() <= 4.0 * f32::EPSILON),
+        "expected normalizer {expected_constant} in {ir}"
+    );
+}
+
 /// `normalize(truncate(iid(D, n), ordered(n)))` and
 /// `tilt(iid(D, n), Lebesgue(ordered(n)))` are the same law, in density and in
 /// sampling.
@@ -95,7 +119,10 @@ fn normalized_ordered_iid_restriction_is_the_ordered_tilt() {
              inputs = (p, x)\noutputs = logdensityof(q, x)"
         );
         let tilted = source.replace("normalize(restricted)", "tilt(source_law, Lebesgue(cone))");
-        assert_eq!(emit(&source), emit(&tilted), "{law}");
+        let ir = emit(&source);
+        assert_ordered_triple(&ir, 6.0_f32.ln());
+        assert!(ir.contains("flatppl.runtime_status = 1"), "{law}: {ir}");
+        assert_ordered_triple(&emit(&tilted), 6.0_f32.ln());
     }
     for law in ["Normal(0, p)", "Exponential(p)"] {
         let source = format!(
@@ -133,8 +160,75 @@ fn normalized_ordered_restriction_is_a_posterior_prior() {
             .replace("normalize(truncate(", "tilt(")
             .replace("3), ordered(3))", "3), Lebesgue(ordered(3))");
         assert_ne!(source, tilted);
-        assert_eq!(emit(source), emit(&tilted));
+        let ir = emit(source);
+        let correction = 6.0_f32.ln();
+        assert_ordered_triple(&ir, correction);
+        // For a fixed standard Normal the tilt folds log(3!) into the
+        // normalizing constant of the three independent densities.
+        let constant = if source == fixed {
+            correction - 1.5 * std::f32::consts::TAU.ln()
+        } else {
+            correction
+        };
+        assert_ordered_triple(&emit(&tilted), constant);
+        if source == drawn {
+            assert!(ir.contains("flatppl.runtime_status = 2"), "{ir}");
+        }
     }
+}
+
+#[test]
+fn supplied_variate_samples_as_a_fixed_point() {
+    let source = "m ~ Normal(0.0,1.0)\nz ~ Normal(m,1.0)\nx ~ lawof(z)\nK=kernelof(x,z=z)\n\
+                  rng=elementof(rngstates)\nd,r=rand(K(0.5),rng)\ninputs=rng\noutputs=(d,r)";
+    let ir = emit_mode(source, flatppl_stablehlo::Mode::Sample);
+    assert!(!ir.contains("rng_bit_generator"));
+    assert!(ir.contains("dense<0.5>"), "{ir}");
+}
+
+#[test]
+fn ordered_draws_use_the_proven_scale_of_the_element_law() {
+    for (prelude, scale, inputs) in [
+        ("p = elementof(posreals)", "p + 1.0", "(rng, p)"),
+        ("p = elementof(interval(0.5, 2.0))", "p", "(rng, p)"),
+        ("p = elementof(interval(-2.0,-0.5))", "p", "(rng, p)"),
+        ("p = elementof(posreals)", "p^2", "(rng, p)"),
+        ("p = elementof(posreals)", "log1p(p)", "(rng, p)"),
+        ("p = elementof(reals)", "softmax([p, 0.0])[1]", "(rng, p)"),
+        ("a = [0.5, 1.0]", "sum(a)", "rng"),
+        ("p = elementof(reals)", "softplus(p)", "(rng, p)"),
+    ] {
+        let source = format!(
+            "{prelude}\nrng = elementof(rngstates)\n\
+            c, r = rand(tilt(iid(locscale(Normal(0.0,1.0), 0.0, {scale}),3), Lebesgue(ordered(3))), rng)\n\
+            inputs = {inputs}\noutputs = (c, r)"
+        );
+        let ir = emit_mode(&source, flatppl_stablehlo::Mode::Sample);
+        assert_eq!(ir.matches("\"stablehlo.sort\"").count(), 1);
+    }
+    for scale in ["exp(log(a))", "exp(-1.0/a)", "softplus(log(a))"] {
+        let source = format!(
+            "a = elementof(nonnegreals)\nrng = elementof(rngstates)\n\
+            d = iid(locscale(Normal(0.0,1.0),0.0,{scale}),3)\n\
+            c, r = rand(normalize(truncate(d, ordered(3))), rng)\n\
+            inputs = (rng,a)\noutputs = (c,r)"
+        );
+        let ir = emit_mode(&source, flatppl_stablehlo::Mode::Sample);
+        assert!(
+            ir.contains("stablehlo.sort") && ir.contains("stablehlo.select"),
+            "{ir}"
+        );
+    }
+    let source = "th ~ Exponential(1.0)\n\
+        c ~ tilt(iid(locscale(Normal(0.0, 1.0), 0.0, th + 0.1), 3), Lebesgue(ordered(3)))\n\
+        rng = elementof(rngstates)\nd, r = rand(lawof(record(th = th, c = c)), rng)\n\
+        inputs = rng\noutputs = (d.th, d.c, r)";
+    assert_eq!(
+        emit_mode(source, flatppl_stablehlo::Mode::Sample)
+            .matches("\"stablehlo.sort\"")
+            .count(),
+        1
+    );
 }
 
 /// The conditional Gaussian density is -1.6912035042980555 at
@@ -289,6 +383,24 @@ fn closed_ordered_sampling_uses_one_sort_and_one_rng_draw() {
         error.construct, "FreeBareName",
         "the internal sort must not pass ordinary FlatPDL conformance"
     );
+}
+
+#[test]
+fn ordered_samples_check_the_element_law_before_returning_the_sorted_vector() {
+    for law in ["Normal(0.0, a)", "Exponential(a)", "Beta(a, 1.0)"] {
+        let source = format!(
+            "a = elementof(reals)\nrng = elementof(rngstates)\n\
+             c, r = rand(tilt(iid({law},3),Lebesgue(ordered(3))),rng)\n\
+             inputs = (rng,a)\noutputs = (c,r)"
+        );
+        let ir = emit_mode(&source, flatppl_stablehlo::Mode::Sample);
+        assert!(ir.contains("dense<0x7FC00000>"), "{law}");
+        assert!(
+            ir.lines()
+                .any(|line| line.contains("stablehlo.select") && line.contains("tensor<3xf32>")),
+            "{law}"
+        );
+    }
 }
 
 /// A captured scale is drawn once before its vector, including when the vector

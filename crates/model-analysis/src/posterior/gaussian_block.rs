@@ -179,6 +179,82 @@ fn independent(m: &Module, value: NodeId, targets: &[Option<Symbol>]) -> bool {
         && measure_stochastic_ancestors(m, value, &[]).is_empty()
 }
 
+/// Slope and intercept of a scalar observation mean in one latent.
+pub fn scalar_affine(m: &mut Module, value: NodeId, latent: Symbol) -> Option<[NodeId; 2]> {
+    affine(m, value, &[Some(latent)], 0)?.try_into().ok()
+}
+
+/// Mean and scale of an affine combination of scalar Gaussian draws,
+/// optionally with independent observation noise. Eliminate children before
+/// parents so every use of a shared draw contributes to one coefficient.
+pub fn affine_normal(m: &mut Module, value: NodeId, noise: Option<NodeId>) -> Option<[NodeId; 2]> {
+    fn collect(m: &mut Module, value: NodeId, draws: &mut Vec<Prior>) -> Option<()> {
+        for parent in measure_stochastic_ancestors(m, value, &[]) {
+            let field = parent.name?;
+            if draws.iter().any(|d| d.field == field) {
+                continue;
+            }
+            let [mean, scale] = normal(m, parent.prior)?;
+            collect(m, mean, draws)?;
+            draws.push(Prior { field, mean, scale });
+        }
+        Some(())
+    }
+
+    let mut draws = Vec::new();
+    collect(m, value, &mut draws)?;
+    let mut targets: Vec<_> = draws.iter().map(|d| Some(d.field)).collect();
+    let mut coefficients = affine(m, value, &targets, 0)?;
+    let mut mean = coefficients.pop()?;
+    // A kernel that can collapse to a point needs its atom in the
+    // reference, even at nonzero scales. Require one fixed nonzero
+    // coefficient or independent observation noise for a Lebesgue law.
+    if noise.is_none() {
+        let boundary = m
+            .bindings()
+            .filter_map(|(_, b)| m.is_conditioned_input(b.name).then_some(b.name))
+            .collect();
+        if !coefficients.iter().any(|&a| {
+            crate::fixed_values::proven_finite_bounds(m, a, &boundary)
+                .is_some_and(|(lo, hi)| lo > 0. || hi < 0.)
+        }) {
+            return None;
+        }
+    }
+    let mut variances = Vec::new();
+    let mut checks = Vec::new();
+    for scale in noise.into_iter().chain(draws.iter().map(|d| d.scale)) {
+        if !scalar(m, scale) || !independent(m, scale, &targets) {
+            return None;
+        }
+        checks.push(positive(m, scale));
+    }
+    if let Some(scale) = noise {
+        variances.push(op(m, "mul", &[scale, scale]));
+    }
+    for draw in draws.into_iter().rev() {
+        targets.pop();
+        let weight = coefficients.pop()?;
+        let scale = op(m, "mul", &[weight, draw.scale]);
+        variances.push(op(m, "mul", &[scale, scale]));
+        let mut row = affine(m, draw.mean, &targets, 0)?;
+        let offset = op(m, "mul", &[weight, row.pop()?]);
+        mean = op(m, "add", &[mean, offset]);
+        for (total, slope) in coefficients.iter_mut().zip(row) {
+            let contribution = op(m, "mul", &[weight, slope]);
+            *total = op(m, "add", &[*total, contribution]);
+        }
+    }
+    if variances.is_empty() {
+        return None;
+    }
+    let variance = fold_add(m, &variances);
+    let scale = op(m, "sqrt", &[variance]);
+    checks.push(positive(m, scale));
+    let valid = conjunction(m, &checks);
+    Some([mean, safe_real(m, valid, scale, f64::NAN)])
+}
+
 /// Coefficients followed by the offset. Stop at reified targets and promoted
 /// inputs before following aliases. Refuse nonlinear uses of the coefficients.
 fn affine(

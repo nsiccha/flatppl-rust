@@ -75,26 +75,29 @@ pub(crate) fn lower_multi_axis(
     let mut selectors = lower_selectors(e, id, selector_nodes, &cell_dims, base)?;
     selectors.resize_with(cell_dims.len(), || TensorSelector::All);
     // Mapped point selectors choose one scalar per batch. Flatten the shared
-    // tensor before gathering so successive axes do not replicate entire rows.
+    // tensor only if the flat index fits the target integer width. Otherwise
+    // gather one axis at a time using the original coordinates.
     if e.batch_rank(&operand) == 0
         && inner_dims.is_empty()
         && selectors.iter().all(|selector| {
             matches!(selector,
             TensorSelector::DynamicScalar(index) if e.batch_rank(index) > 0)
         })
+        && let Some(size) = cell_dims
+            .iter()
+            .try_fold(1u64, |n, &dim| n.checked_mul(dim?))
+        && match e.dtype() {
+            crate::Dtype::F32 => i32::try_from(size).is_ok(),
+            crate::Dtype::F64 => i64::try_from(size).is_ok(),
+        }
     {
         let mut linear = e.int_value_const(0);
         let origin = e.int_value_const(base);
-        let mut size = 1u64;
         for (selector, &dim) in selectors.iter().zip(&cell_dims) {
             let TensorSelector::DynamicScalar(index) = selector else {
                 unreachable!()
             };
             let dim = dim.expect("dynamic scalar selectors require static axes");
-            size = size
-                .checked_mul(dim)
-                .filter(|&n| n <= i64::MAX as u64)
-                .ok_or_else(|| EmitError::at(id, "get/get0: tensor shape is too large"))?;
             let extent = e.int_value_const(dim as i64);
             linear = e.mul(&linear, &extent);
             let zero = e.sub(index, &origin);

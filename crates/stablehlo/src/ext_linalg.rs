@@ -159,7 +159,7 @@ impl Emitter<'_> {
         Some(self.emit_factor_solve(id, member.member(), args, broadcast))
     }
 
-    fn fixed_solve_flag(&mut self, id: NodeId, arg: NodeId) -> Result<Value, EmitError> {
+    fn fixed_solve_flag(&mut self, id: NodeId, arg: NodeId) -> Result<bool, EmitError> {
         let flag = self.lower_node(arg)?;
         if self.cell_ty(&flag) != MlirTy::Scalar || self.batch_rank(&flag) != 0 {
             return Err(EmitError::at(
@@ -168,7 +168,7 @@ impl Emitter<'_> {
             ));
         }
         match self.fixed_scalar_at(&flag, 0) {
-            Some(Scalar::Bool(value)) => Ok(self.bool_value_const(value)),
+            Some(Scalar::Bool(value)) => Ok(value),
             _ => Err(EmitError::at(
                 id,
                 "triangular solve flags require fixed boolean arguments",
@@ -221,8 +221,6 @@ impl Emitter<'_> {
         } else {
             None
         };
-        let one = self.bool_value_const(true);
-        let no = self.bool_value_const(false);
         let result = if member == "lu_solve" {
             let p = (values[0].clone(), values[1].clone());
             let l = (values[2].clone(), values[3].clone());
@@ -247,8 +245,8 @@ impl Emitter<'_> {
             } else {
                 self.factor_matmul(&p, &b)
             };
-            let y = self.matrix_factor_solve(id, &l, &pb, &one, &one)?;
-            let x = self.matrix_factor_solve(id, &u, &y, &no, &no)?;
+            let y = self.matrix_factor_solve(id, &l, &pb, true, true)?;
+            let x = self.matrix_factor_solve(id, &u, &y, false, false)?;
             let nan = self.scalar(f64::NAN);
             (
                 self.select(&valid, &x.0, &nan),
@@ -268,9 +266,9 @@ impl Emitter<'_> {
                 let valid = self.and(&positive, &real);
                 let valid = self.reduce_all(&valid);
                 self.record_runtime_error(&valid, 12);
-                let y = self.matrix_factor_solve(id, &a, &b, &one, &no)?;
+                let y = self.matrix_factor_solve(id, &a, &b, true, false)?;
                 let adjoint = self.factor_adjoint(&a);
-                let x = self.matrix_factor_solve(id, &adjoint, &y, &no, &no)?;
+                let x = self.matrix_factor_solve(id, &adjoint, &y, false, false)?;
                 let nan = self.scalar(f64::NAN);
                 (
                     self.select(&valid, &x.0, &nan),
@@ -285,7 +283,7 @@ impl Emitter<'_> {
                 };
                 let lower = self.fixed_solve_flag(id, lower)?;
                 let unit = self.fixed_solve_flag(id, unit)?;
-                self.matrix_factor_solve(id, &a, &b, &lower, &unit)?
+                self.matrix_factor_solve(id, &a, &b, lower, unit)?
             }
         };
         Ok(if let Some(parent) = parent {

@@ -9,7 +9,7 @@
 
 use flatppl_core::graph::build_call;
 use flatppl_core::{
-    BuiltinId, Call, CallHead, Idx, Module, NamedArg, NamedKind, Node, NodeId, RefNs,
+    BuiltinId, Call, CallHead, Idx, Module, NamedArg, NamedKind, Node, NodeId, RefNs, Scalar,
 };
 
 use crate::RulePolicy;
@@ -27,6 +27,7 @@ const RULESETS: &[(&str, &[&str])] = &[(
         "Poisson",
         "ContinuedPoisson",
         "Categorical",
+        "Categorical0",
     ],
 )];
 
@@ -34,7 +35,7 @@ const RULESETS: &[(&str, &[&str])] = &[(
 fn guard_op(op: &str, arity: usize) -> bool {
     matches!(
         (op, arity),
-        ("log" | "iszero", 1) | ("le" | "land" | "lor", 2) | ("ifelse", 3)
+        ("log" | "iszero", 1) | ("le" | "land" | "lor" | "sub", 2) | ("ifelse", 3)
     )
 }
 
@@ -71,6 +72,34 @@ fn record_head(m: &Module, c: &Call, prefix: &str) -> Option<(String, Vec<NodeId
     Some((head, c.named.iter().map(|field| field.value).collect()))
 }
 
+// On multiple axes a scalar density builds its record inside the map. Only
+// project the direct parameter and observation order. Retain the function
+// operand so extraction can always reproduce the original call.
+fn mapped_family<'a>(m: &'a Module, c: &Call) -> Option<&'a str> {
+    let cells = flatppl_core::graph::mapped_density(m, c)?;
+    let family = constant(m, cells.tag)?;
+    let names: &[&str] = match family {
+        "Bernoulli" => &["p"],
+        "Binomial" => &["n", "p"],
+        "Poisson" | "ContinuedPoisson" => &["rate"],
+        _ => return None,
+    };
+    if !cells
+        .fields
+        .iter()
+        .map(|(field, _)| m.resolve(*field))
+        .eq(names.iter().copied())
+    {
+        return None;
+    }
+    let operands = cells
+        .fields
+        .iter()
+        .map(|(_, arg)| *arg)
+        .chain([cells.observation]);
+    operands.eq(c.args[1..].iter().copied()).then_some(family)
+}
+
 /// The lowered head of a call and its operands, in rebuild order.
 pub(super) fn head(m: &Module, c: &Call) -> Option<(String, Vec<NodeId>)> {
     if c.inputs.is_some() {
@@ -88,6 +117,10 @@ pub(super) fn head(m: &Module, c: &Call) -> Option<(String, Vec<NodeId>)> {
             format!("density.{}", constant(m, family)?),
             vec![params, observed],
         )),
+        ("broadcast", [op, ..]) if matches!(m.node(*op), Node::Call(_)) => {
+            let family = mapped_family(m, c)?;
+            Some((format!("broadcast.mapped.{family}"), c.args.to_vec()))
+        }
         ("broadcast", [op, rest @ ..]) => match (constant(m, *op)?, rest) {
             ("record", []) => record_head(m, c, "broadcast.record"),
             ("builtin_logdensityof", &[family, params, observed]) if c.named.is_empty() => Some((
@@ -142,6 +175,12 @@ fn constant_node(m: &mut Module, name: &str) -> NodeId {
 
 /// The call a lowered head came from, or `None` for any other head.
 pub(super) fn rebuild(m: &mut Module, head: &str, args: &[NodeId]) -> Option<NodeId> {
+    if let ("log-choose", &[n, k]) = (head, args) {
+        return Some(crate::fixed_counts::log_choose(m, n, k));
+    }
+    if head.starts_with("broadcast.mapped.") {
+        return Some(build_call(m, "broadcast", args));
+    }
     if let Some(names) = head.strip_prefix("broadcast.record.") {
         let op = constant_node(m, "record");
         return Some(record_call(m, names, args, Some(op)));
@@ -172,6 +211,9 @@ pub(super) fn linked_law(terms: &[crate::engine::Term], term: &crate::engine::Te
     let Term::Call(head, children) = term else {
         return false;
     };
+    if head.starts_with("broadcast.mapped.") {
+        return matches!(children.as_slice(), [.., p, _] if link_term(terms, *p).is_some());
+    }
     let [params, _] = children.as_slice() else {
         return false;
     };
@@ -220,6 +262,12 @@ fn link_term(terms: &[crate::engine::Term], mut id: usize) -> Option<&'static st
                 id = v;
             }
             ("get" | "get0", &[x, _]) => id = x,
+            ("sub", &[one, p])
+                if matches!(terms[one], Term::Integer(1))
+                    || matches!(terms[one], Term::Real(bits) if bits == 1.0f64.to_bits() as i64) =>
+            {
+                id = p;
+            }
             _ => return None,
         }
     }
@@ -243,14 +291,19 @@ pub(super) fn reduced_log_rate_term(
             head.strip_prefix("broadcast.").unwrap_or(head),
             link_term(terms, x),
         ),
-        ("log", Some("exp" | "softmax")) | ("iszero", Some("exp"))
+        ("log", Some("exp" | "softmax" | "invlogit")) | ("iszero", Some("exp"))
     )
 }
 
 /// A head the link rules replace by a stable form in the same class: a law of
-/// a link family, or `iszero` of an `exp` that underflows.
+/// a link family, a log probability, or `iszero` of an `exp` that underflows.
 pub(super) fn unstable_head(head: &str) -> bool {
-    link_law_head(head) || matches!(head, "iszero" | "broadcast.iszero")
+    link_law_head(head)
+        || head.starts_with("broadcast.mapped.")
+        || matches!(
+            head,
+            "iszero" | "broadcast.iszero" | "log" | "broadcast.log"
+        )
 }
 
 /// The head of a link or of a parameter record: what a link rule matches below
@@ -294,6 +347,11 @@ fn link_path(m: &Module, mut id: NodeId) -> Option<(Vec<NodeId>, &'static str)> 
                     ("ifelse", &[_, k, v]) if matches!(m.node(k), Node::Lit(_)) => id = v,
                     // A gather of a link's cells: the link rules move the link outside.
                     ("get" | "get0", &[x, _]) => id = x,
+                    ("sub", &[one, p])
+                        if matches!(m.node(one), Node::Lit(Scalar::Int(1) | Scalar::Real(1.0))) =>
+                    {
+                        id = p
+                    }
                     _ => return None,
                 }
             }
@@ -343,7 +401,7 @@ fn reduced_log_rate_path(m: &Module, id: NodeId) -> Option<Vec<NodeId>> {
         return None;
     };
     let (path, link) = link_path(m, x)?;
-    (link == "exp" || (op == "log" && link == "softmax"))
+    (link == "exp" || (op == "log" && matches!(link, "softmax" | "invlogit")))
         .then(|| std::iter::once(id).chain(path).collect())
 }
 
@@ -351,9 +409,9 @@ fn has_link_field(m: &Module, id: NodeId) -> bool {
     !link_fields(m, id).is_empty()
 }
 
-/// Every law of a link family with a link parameter, with its record, its
-/// guards and its link calls, and every reduced log rate with its guards and
-/// its `exp`: the calls StableHLO projects by their lowered heads.
+/// Calls that StableHLO projects by their lowered heads. Keep negative binomial
+/// cells, link laws with their records and guards, and reduced log rates
+/// with their guards and exponentials.
 pub(super) fn linked_nodes(m: &Module) -> std::collections::HashSet<NodeId> {
     let mut linked = std::collections::HashSet::new();
     for i in 0..m.node_count() {
@@ -366,6 +424,16 @@ pub(super) fn linked_nodes(m: &Module) -> std::collections::HashSet<NodeId> {
             continue;
         };
         let params = match (builtin(m, c), c.args.as_ref()) {
+            (Some("broadcast"), [op, family, params, _])
+                if constant(m, *op) == Some("builtin_logdensityof")
+                    && matches!(
+                        constant(m, *family),
+                        Some("NegativeBinomial" | "NegativeBinomial2")
+                    ) =>
+            {
+                linked.extend([law, *params]);
+                continue;
+            }
             (Some("builtin_logdensityof"), [family, params, _])
                 if constant(m, *family).is_some_and(link_family) =>
             {
@@ -433,7 +501,7 @@ fn count_sum(m: &Module, call: &Call) -> bool {
         if builtin(m, call) == Some("broadcast")
         && matches!(call.args.as_ref(), [op, law, _, _]
             if constant(m, *op) == Some("builtin_logdensityof")
-            && matches!(constant(m, *law), Some("Binomial" | "Bernoulli" | "Geometric"))))
+            && matches!(constant(m, *law), Some("Binomial" | "Bernoulli" | "Geometric" | "NegativeBinomial" | "NegativeBinomial2"))))
 }
 
 pub(super) fn has_counts(m: &Module) -> bool {
@@ -451,8 +519,12 @@ pub(super) fn trigger(m: &Module, rules: &RulePolicy, sufficient_statistics: boo
         .filter(|(ruleset, _)| rules.enables_ruleset(ruleset))
         .flat_map(|(_, families)| families.iter().copied())
         .collect();
-    (counts || !families.is_empty())
+    let logs = rules.enables_ruleset("stable-logs");
+    (counts || logs || !families.is_empty())
         && (0..m.node_count()).any(|i| {
+            if logs && has_stable_log(m, NodeId::from_usize(i)) {
+                return true;
+            }
             if !families.is_empty() && reduced_log_rate(m, NodeId::from_usize(i)) {
                 return true;
             }
@@ -461,6 +533,10 @@ pub(super) fn trigger(m: &Module, rules: &RulePolicy, sufficient_statistics: boo
             };
             match (builtin(m, c), c.args.as_ref()) {
                 (Some("sum"), _) if counts => count_sum(m, c),
+                (Some("broadcast"), [op, .., param, _]) if matches!(m.node(*op), Node::Call(_)) => {
+                    link_path(m, *param).is_some()
+                        && mapped_family(m, c).is_some_and(|f| families.contains(&f))
+                }
                 (Some("builtin_logdensityof"), [family, params, _]) => {
                     constant(m, *family).is_some_and(|f| families.contains(&f))
                         && has_link_field(m, *params)
@@ -473,4 +549,88 @@ pub(super) fn trigger(m: &Module, rules: &RulePolicy, sufficient_statistics: boo
                 _ => false,
             }
         })
+}
+
+pub(super) fn has_stable_log(m: &Module, id: NodeId) -> bool {
+    stable_log(m, id, |x| Some(flatppl_core::graph::resolve_ref(m, x).0)).is_some()
+}
+
+pub(super) type StableLog = (&'static str, bool, NodeId, Option<NodeId>);
+
+/// A log whose inner exponential would overflow or whose increment
+/// would round away. Only cross plain calls with the same lane semantics.
+pub(super) fn stable_log(
+    m: &Module,
+    id: NodeId,
+    resolve: impl Fn(NodeId) -> Option<NodeId>,
+) -> Option<StableLog> {
+    let call = |node| {
+        let Node::Call(c) = m.node(node) else {
+            return None;
+        };
+        if c.inputs.is_some() || !c.named.is_empty() || m.is_measure_guard(node) {
+            return None;
+        }
+        match (builtin(m, c)?, c.args.as_ref()) {
+            ("broadcast", [op, args @ ..]) => Some((constant(m, *op)?, args, true)),
+            (op, args) => Some((op, args, false)),
+        }
+    };
+    let (outer @ ("log" | "log1p"), &[inner], mapped) = call(id)? else {
+        return None;
+    };
+    let (op, args, inner_map) = call(resolve(inner)?)?;
+    let scalar = |x| matches!(m.type_of(x), Some(flatppl_core::Type::Scalar(_)));
+    if (mapped != inner_map && !scalar(inner) && op != "neg")
+        || !m.type_of(id)?.has_real_components()
+    {
+        return None;
+    }
+    let exp = |node| match call(resolve(node)?)? {
+        ("exp", &[x], map) if map == mapped || scalar(x) => Some(x),
+        _ => None,
+    };
+    let one = |node| {
+        resolve(node)
+            .is_some_and(|x| matches!(m.node(x), Node::Lit(Scalar::Int(1) | Scalar::Real(1.0))))
+    };
+    match (outer, op, args) {
+        ("log1p", "exp", &[x]) => {
+            // A stable link already evaluates its tail at -abs(x) or
+            // -k * abs(x). A second softplus would add another sign gate.
+            let absolute = |id| matches!(resolve(id).and_then(call), Some(("abs", _, _)));
+            let negative = |id| {
+                resolve(id)
+                    .and_then(|id| super::gaussian::literal(m, id))
+                    .is_some_and(|x| x < 0.)
+            };
+            let tail = match resolve(x).and_then(call) {
+                Some(("neg", &[a], _)) => absolute(a),
+                Some(("mul", &[a, b], _)) => {
+                    (negative(a) && absolute(b)) || (negative(b) && absolute(a))
+                }
+                _ => false,
+            };
+            (!tail).then_some(("exp", mapped, x, None))
+        }
+        ("log1p", "neg", &[x]) => Some(("minus-exp", mapped, exp(x)?, None)),
+        ("log", "sub", &[a, b]) if one(a) => Some(("minus-exp", mapped, exp(b)?, None)),
+        ("log", "add", &[a, b]) => {
+            let x = if one(a) {
+                b
+            } else if one(b) {
+                a
+            } else {
+                return Some(("exp-sum", mapped, exp(a)?, Some(exp(b)?)));
+            };
+            if let Some(u) = exp(x) {
+                return Some(("exp", mapped, u, None));
+            }
+            // Integer addition may overflow before conversion to real.
+            m.type_of(x)?
+                .has_real_components()
+                .then_some(("add", mapped, x, None))
+        }
+        _ => None,
+    }
 }

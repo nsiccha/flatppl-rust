@@ -21,3 +21,12 @@
 (rule ((= score (U "sum" cells)) (fixed-trials cells p law outcome 0 no 0) (> no 0))
       ((union score (B "mul" (Real no) (B "density.Bernoulli" (U "record.fp" p) (Integer 0)))))
       :ruleset fixed-counts :name "fixed-counts.failures")
+
+; One live shape, one mean or rate per observation. The zero-count law
+; still checks every parameter. Only the coefficient uses the count tails.
+(relation fixed-tails (Expr String Expr Expr Expr Expr i64))
+(rule ((= score (U "sum" cells))
+       (fixed-tails cells head params shape x y rows)
+       (real-vector cells rows))
+      ((union score (Q head params shape x y)))
+      :ruleset fixed-counts :name "fixed-counts.negative-binomial")

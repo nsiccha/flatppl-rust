@@ -23,6 +23,8 @@ mod circular;
 mod hep;
 mod regression;
 mod regression_broadcast;
+mod relative;
+pub(crate) use relative::relative_score;
 mod restricted;
 
 /// `fn(emitter, params, variate) -> log f(variate; params)` — a
@@ -652,16 +654,7 @@ impl Params {
 /// own shape rather than being silently read as the first element.
 fn unbatch_field_id(e: &Emitter, p: &Params, name: &str) -> Result<NodeId, EmitError> {
     let field = e.resolve_ref_one(p.field_id(e, name)?);
-    match e.node(field) {
-        Node::Call(c)
-            if matches!(c.head, CallHead::Builtin(s) if e.resolve(s) == "vector")
-                && c.args.len() == 1
-                && c.named.is_empty() =>
-        {
-            Ok(c.args[0])
-        }
-        _ => Ok(field),
-    }
+    Ok(e.sole_element(field))
 }
 
 /// Check the parameters of `ctor` in `p` against their declared value sets
@@ -1394,6 +1387,7 @@ fn lower_sample_inner(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Va
 ///   are the discrete Tier-3 cases; Poisson and the NegativeBinomial mixtures
 ///   are the Tier-4 cases just admitted.)
 const FANOUT_SAFE: &[&str] = &[
+    "Dirac",
     "BernoulliLogitGLM",
     "BinomialLogitGLM",
     "CategoricalLogitGLM",
@@ -2209,6 +2203,37 @@ fn uniform_bounds(e: &Emitter, support: NodeId) -> Option<(f64, f64)> {
     }
 }
 
+fn dynamic_interval(
+    e: &mut Emitter,
+    support: NodeId,
+    op: &str,
+) -> Result<(Value, Value), EmitError> {
+    let refuse = || {
+        EmitError::at(
+            support,
+            format!("Uniform {op} needs a measurable interval/box support"),
+        )
+    };
+    if !matches!(
+        e.valueset_of(support),
+        None | Some(ValueSet::Anything | ValueSet::Unknown | ValueSet::Deferred)
+    ) {
+        return Err(refuse());
+    }
+    let Node::Call(c) = e.node(e.resolve_ref_one(support)) else {
+        return Err(refuse());
+    };
+    if !matches!(c.head, CallHead::Builtin(s) if e.resolve(s) == "interval") || c.args.len() != 2 {
+        return Err(refuse());
+    }
+    let (lo, hi) = (c.args[0], c.args[1]);
+    let lo = e.lower_node(lo)?;
+    let hi = e.lower_node(hi)?;
+    let lo = e.convert(&lo, ElemKind::Real);
+    let hi = e.convert(&hi, ElemKind::Real);
+    Ok((lo, hi))
+}
+
 /// §08 Uniform, verbatim: `log f = -log(lambda(S))` inside `S`, `S` the
 /// `support` parameter, and §08's shared rule "outside the support the density
 /// is zero" — so `-inf` off `S`. `support`'s raw kernel-input [`NodeId`] — not
@@ -2228,34 +2253,10 @@ fn uniform_bounds(e: &Emitter, support: NodeId) -> Option<(f64, f64)> {
 /// the bare constant made the caller's `sum` count one term instead of `n`.
 fn uniform_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
     let support = unbatch_field_id(e, p, "support")?;
-    let refuse = || {
-        EmitError::at(
-            support,
-            "Uniform logpdf needs a measurable interval/box support",
-        )
-    };
     let (lo_c, hi_c, dens) = if let Some((lo, hi)) = uniform_bounds(e, support) {
         (e.scalar(lo), e.scalar(hi), e.scalar(-(hi - lo).ln()))
     } else {
-        if !matches!(
-            e.valueset_of(support),
-            None | Some(ValueSet::Anything | ValueSet::Unknown | ValueSet::Deferred)
-        ) {
-            return Err(refuse());
-        }
-        let Node::Call(c) = e.node(e.resolve_ref_one(support)) else {
-            return Err(refuse());
-        };
-        if !matches!(c.head, CallHead::Builtin(s) if e.resolve(s) == "interval")
-            || c.args.len() != 2
-        {
-            return Err(refuse());
-        }
-        let (lo, hi) = (c.args[0], c.args[1]);
-        let lo = e.lower_node(lo)?;
-        let hi = e.lower_node(hi)?;
-        let lo = e.convert(&lo, ElemKind::Real);
-        let hi = e.convert(&hi, ElemKind::Real);
+        let (lo, hi) = dynamic_interval(e, support, "logpdf")?;
         let width = e.sub(&hi, &lo);
         let log_width = e.log(&width);
         let density = e.neg(&log_width);
@@ -2284,17 +2285,20 @@ fn uniform_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitE
 /// directly rather than through [`unbatch_field_id`].
 fn uniform_sample(e: &mut Emitter, p: &Params) -> Result<Value, EmitError> {
     let support = p.field_id(e, "support")?;
-    let (lo, hi) = uniform_bounds(e, support).ok_or_else(|| {
-        EmitError::at(
-            support,
-            "Uniform sample needs a measurable interval/box support",
-        )
-    })?;
-
     let u = e.rng("UNIFORM", &MlirTy::Scalar);
-
-    let a = e.scalar(lo);
-    let width = e.scalar(hi - lo);
+    let (a, width) = if let Some((lo, hi)) = uniform_bounds(e, support) {
+        (e.scalar(lo), e.scalar(hi - lo))
+    } else {
+        let (lo, hi) = dynamic_interval(e, support, "sample")?;
+        let width = e.sub(&hi, &lo);
+        let zero = e.scalar(0.0);
+        let inf = e.inf_like(&width);
+        let positive = e.compare("GT", &width, &zero);
+        let finite = e.compare("LT", &width, &inf);
+        let valid = e.and(&positive, &finite);
+        e.record_parameter_validity(&valid);
+        (lo, width)
+    };
     let width_u = e.mul(&width, &u);
     Ok(e.add(&a, &width_u))
 }
@@ -2566,6 +2570,16 @@ fn binary_logit_terms(e: &mut Emitter, z: &Value) -> (Value, Value) {
     (e.log1p(&minus_small), log_odds)
 }
 
+/// A select would expand shared logits to the observation shape before
+/// the nonlinear terms. Keep it when any lane might be outside support.
+fn supported_logit(e: &mut Emitter, logit: &Value, supported: &Value) -> Value {
+    if e.always_true(supported) {
+        return logit.clone();
+    }
+    let zero = e.scalar(0.0);
+    e.select(supported, logit, &zero)
+}
+
 /// The Bernoulli log mass at logit `logit` of a supported observation.
 pub(crate) fn bernoulli_logit_score(
     e: &mut Emitter,
@@ -2573,13 +2587,22 @@ pub(crate) fn bernoulli_logit_score(
     success: &Value,
     supported: &Value,
 ) -> Value {
-    let zero = e.scalar(0.0);
-    let z = e.select(supported, logit, &zero);
+    let z = supported_logit(e, logit, supported);
     let (common, log_odds) = binary_logit_terms(e, &z);
-    let nonnegative = e.compare("GE", &z, &zero);
-    let likely = e.compare("EQ", success, &nonnegative);
-    let offset = e.select(&likely, &zero, &log_odds);
+    let offset = bernoulli_offset(e, &z, success, &log_odds);
     e.add(&offset, &common)
+}
+
+pub(crate) fn bernoulli_offset(
+    e: &mut Emitter,
+    z: &Value,
+    success: &Value,
+    log_odds: &Value,
+) -> Value {
+    let zero = e.scalar(0.0);
+    let nonnegative = e.compare("GE", z, &zero);
+    let likely = e.compare("EQ", success, &nonnegative);
+    e.select(&likely, &zero, log_odds)
 }
 
 /// A Bernoulli or Binomial success parameter: a probability, or its logit.
@@ -2638,10 +2661,10 @@ fn poisson_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitE
     let Some(whole) = whole_count(e, v) else {
         return continued_poisson_logpdf(e, p, v);
     };
-    let zero = e.scalar(0.0);
-    let safe = e.select(&whole, v, &zero);
-    let score = continued_poisson_logpdf(e, p, &safe)?;
-    Ok(outside_count_support(e, &whole, &score))
+    // Let the same support mask protect the score and its derivative.
+    let outside = e.scalar(-1.0);
+    let safe = e.select(&whole, v, &outside);
+    continued_poisson_logpdf(e, p, &safe)
 }
 
 /// Whether a real-typed count `k` is a whole number, or `None` for an integer
@@ -2709,9 +2732,9 @@ pub(crate) fn binomial_logit_score(
     e.add(&linear, &common)
 }
 
-/// Guard each unused logarithm before differentiation. For one probability
+/// Guard each unused logarithm before differentiation. For probabilities
 /// shared by many cells, guard the two endpoints once and mask the cells
-/// that need the singular term. This keeps both logs scalar.
+/// that need the singular term. Keep both logs at the parameter shape.
 pub(crate) fn binomial_probability_score(
     e: &mut Emitter,
     p: &Value,
@@ -2722,7 +2745,8 @@ pub(crate) fn binomial_probability_score(
 ) -> Value {
     let shared = failures.ty != MlirTy::Scalar
         && (p.ty == MlirTy::Scalar
-            || matches!(&p.ty, MlirTy::Ranked(dims) if dims.iter().all(|d| *d == Some(1))));
+            || matches!(&p.ty, MlirTy::Ranked(dims) if dims.iter().all(|d| *d == Some(1)))
+            || e.repeats_over(p, failures) && support.is_none_or(|s| e.always_true(s)));
     let zero = e.scalar(0.0);
     let one = e.scalar(1.0);
     let (p, skip_success, skip_failure) = if shared {
@@ -2778,7 +2802,13 @@ pub(crate) fn binomial_probability_score(
 fn binomial_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
     let n = p.get(e, "n")?;
     let prob = p.get(e, "p")?;
-    binomial_mass(e, n, Success::Probability(prob), v)
+    let parameter = binomial_probability(e, prob);
+    binomial_mass(e, n, &parameter, v)
+}
+
+fn binomial_probability(e: &mut Emitter, prob: Value) -> Success {
+    e.invlogit_operand(&prob)
+        .map_or(Success::Probability(prob), Success::Logit)
 }
 
 /// `Binomial(n, invlogit(eta))`: the less likely outcome keeps its log odds.
@@ -2787,13 +2817,140 @@ fn binomial_logit_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value
     check_parameters(e, "Binomial", p)?;
     let n = p.get(e, "n")?;
     let eta = p.get(e, "eta")?;
-    binomial_mass(e, n, Success::Logit(eta), v)
+    binomial_mass(e, n, &Success::Logit(eta), v)
+}
+
+/// §08: log C(n,k) is finite on the integer support. Drop it only from
+/// the two sides of an explicit difference. Each side still checks its
+/// parameters and scores impossible observations as -inf before subtraction.
+fn relative_binomial(
+    e: &mut Emitter,
+    (left, p): (&Params, &str),
+    (right, q): (&Params, &str),
+) -> Result<Option<Value>, EmitError> {
+    // Let fixed-design grouping see the predictor before it is memoized.
+    let n = left.get(e, "n")?;
+    let k = e.lower_node(left.variate_id()?)?;
+    let m = right.get(e, "n")?;
+    let j = e.lower_node(right.variate_id()?)?;
+    if n != m || k != j || n.elem != ElemKind::Int || k.elem != ElemKind::Int {
+        return Ok(None);
+    }
+    // Keep compile-time coefficients and pooled fixed-data summaries.
+    if e.fixed_scalar_at(&k, 0).is_some() && e.fixed_scalar_at(&n, 0).is_some() {
+        return Ok(None);
+    }
+    let mut parameter = |params: &Params, name| -> Result<_, EmitError> {
+        check_parameters(e, "Binomial", params)?;
+        let value = params.get(e, name)?;
+        Ok(if name == "p" {
+            binomial_probability(e, value)
+        } else {
+            Success::Logit(value)
+        })
+    };
+    let left = parameter(left, p)?;
+    let right = parameter(right, q)?;
+    let zero = e.scalar(0.0);
+    let (supported, successes) = count_support(e, &k, Some(&n));
+    let failures = e.sub(&n, &successes);
+    let lhs = binomial_score(e, &left, &supported, &successes, &failures, &zero);
+    let rhs = binomial_score(e, &right, &supported, &successes, &failures, &zero);
+    if lhs.ty != rhs.ty || e.axes_of(&lhs) != e.axes_of(&rhs) {
+        return Ok(None);
+    }
+    // Subtract before reduction so a small difference isn't lost between two large totals.
+    let direct = e.sub(&lhs, &rhs);
+    let (near, success, failure, pair) = close_binomial_terms(e, &left, &right);
+    let pairs = e.min(&successes, &failures);
+    let common = e.mul(&pairs, &pair);
+    let extra = e.sub(&successes, &failures);
+    let positive = e.compare("GT", &extra, &zero);
+    let term = e.select(&positive, &success, &failure);
+    let count = e.abs(&extra);
+    let rest = e.mul(&count, &term);
+    let score = e.add(&common, &rest);
+    let use_ratio = e.and(&near, &supported);
+    Ok(Some(e.select(&use_ratio, &score, &direct)))
+}
+
+// For t=(p-q)/(q(1-q)), the two probability ratios are 1+t(1-q)
+// and 1-tq. Their product is 1+t(1-p-q): pair opposite outcomes
+// before weighting so a balanced count retains the quadratic term.
+fn close_binomial_terms(
+    e: &mut Emitter,
+    left: &Success,
+    right: &Success,
+) -> (Value, Value, Value, Value) {
+    let one = e.scalar(1.0);
+    let half = e.scalar(0.5);
+    let zero = e.scalar(0.0);
+    let (near, t, q, tail, balance) = match (left, right) {
+        (Success::Probability(p), Success::Probability(q)) => {
+            let tail = e.sub(&one, q);
+            let limit = e.min(q, &tail);
+            let limit = e.mul(&half, &limit);
+            let d = e.sub(p, q);
+            let gap = e.abs(&d);
+            let near = e.compare("LT", &gap, &limit);
+            let d = e.select(&near, &d, &zero);
+            let q = e.select(&near, q, &half);
+            let tail = e.sub(&one, &q);
+            let variance = e.mul(&q, &tail);
+            let t = e.div(&d, &variance);
+            let centered = e.sub(&tail, &q);
+            let balance = e.sub(&centered, &d);
+            (near, t, q, tail, balance)
+        }
+        _ => {
+            // In a mixed pair, logit(p)=2 atanh(2p-1) around the centre.
+            let mut logit = |parameter: &Success| match parameter {
+                Success::Logit(z) => e.convert(z, ElemKind::Real),
+                Success::Probability(p) => {
+                    let offset = e.sub(p, &half);
+                    let centered = e.add(&offset, &offset);
+                    let magnitude = e.abs(&centered);
+                    let central = e.compare("LT", &magnitude, &half);
+                    let safe = e.select(&central, &centered, &zero);
+                    let half_logit = e.atanh(&safe);
+                    let z = e.add(&half_logit, &half_logit);
+                    let outside = e.inf_like(&z);
+                    e.select(&central, &z, &outside)
+                }
+            };
+            let x = logit(left);
+            let y = logit(right);
+            // Write the shift in odds as expm1(x-y) without rounding either tail.
+            let d = e.sub(&x, &y);
+            let gap = e.abs(&d);
+            let near = e.compare("LT", &gap, &half);
+            let d = e.select(&near, &d, &zero);
+            let shift = e.expm1(&d);
+            let q = e.invlogit(&y);
+            let opposite = e.neg(&y);
+            let tail = e.invlogit(&opposite);
+            let change = e.mul(&q, &shift);
+            let denominator = e.add(&one, &change);
+            let t = e.div(&shift, &denominator);
+            let variance = e.mul(&q, &tail);
+            let d = e.mul(&variance, &t);
+            let centered = e.mul(&opposite, &half);
+            let centered = e.tanh(&centered);
+            let balance = e.sub(&centered, &d);
+            (near, t, q, tail, balance)
+        }
+    };
+    let first = e.mul(&t, &tail);
+    let second = e.mul(&t, &q);
+    let second = e.neg(&second);
+    let pair = e.mul(&t, &balance);
+    (near, e.log1p(&first), e.log1p(&second), e.log1p(&pair))
 }
 
 fn binomial_mass(
     e: &mut Emitter,
     n: Value,
-    success_parameter: Success,
+    success_parameter: &Success,
     v: &Value,
 ) -> Result<Value, EmitError> {
     let fixed_log_choose = e.fold_log_choose(&n, v);
@@ -2817,25 +2974,35 @@ fn binomial_mass(
         e.select(&endpoint, &zero, &coefficient)
     });
 
-    let success_parameter = match success_parameter {
-        Success::Probability(prob) => match e.invlogit_operand(&prob) {
-            Some(logit) => Success::Logit(logit),
-            None => Success::Probability(prob),
-        },
-        logit => logit,
-    };
-    let prob = match success_parameter {
+    Ok(binomial_score(
+        e,
+        success_parameter,
+        &supported,
+        &v,
+        &n_minus_k,
+        &log_choose_nk,
+    ))
+}
+
+fn binomial_score(
+    e: &mut Emitter,
+    parameter: &Success,
+    supported: &Value,
+    k: &Value,
+    failures: &Value,
+    coefficient: &Value,
+) -> Value {
+    let score = match parameter {
         Success::Logit(logit) => {
-            let safe = e.select(&supported, &logit, &zero);
-            let term = binomial_logit_score(e, &safe, &v, &n_minus_k);
-            let score = e.add(&log_choose_nk, &term);
-            return Ok(outside_count_support(e, &supported, &score));
+            let safe = supported_logit(e, logit, supported);
+            let term = binomial_logit_score(e, &safe, k, failures);
+            e.add(coefficient, &term)
         }
-        Success::Probability(prob) => prob,
+        Success::Probability(p) => {
+            binomial_probability_score(e, p, k, failures, coefficient, Some(supported))
+        }
     };
-    let score =
-        binomial_probability_score(e, &prob, &v, &n_minus_k, &log_choose_nk, Some(&supported));
-    Ok(outside_count_support(e, &supported, &score))
+    outside_count_support(e, supported, &score)
 }
 
 /// §09 `RelativisticBreitWigner(mean, width)` on `x > 0`:
@@ -2933,43 +3100,84 @@ fn bifurcated_normal_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Va
 /// unrolling — reach StableHLO at all; without it every HistFactory model
 /// carrying a `staterror` refused as "not rank-agnostic".
 fn continued_poisson_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
-    let rate = p.get(e, "rate")?;
+    poisson_score(e, p, v, false)
+}
 
+// Use the saddle-point form sooner when the calculation folds at compile time.
+// Near the mode, x log(rate) - rate - log(x!) loses precision in f32.
+// Relative scores must use the same cutoff on both sides of the subtraction.
+fn poisson_cutoff(e: &mut Emitter, x: &Value, rate: &Value, relative: bool) -> Value {
+    let fold =
+        !relative && matches!(e.dtype(), Dtype::F32) && e.is_literal(rate) && e.is_literal(x);
+    e.scalar(if fold { 16.0 } else { 64.0 })
+}
+
+fn poisson_score(
+    e: &mut Emitter,
+    p: &Params,
+    v: &Value,
+    relative: bool,
+) -> Result<Value, EmitError> {
     let zero = e.scalar(0.0);
     let in_support = e.compare("GE", v, &zero);
-    // A rate written as exp(eta) in a form the link rules do not reach, such as
-    // a broadcast callback, still scores from its log.
+    // A mapped body or opaque container need not have reached link extraction.
+    // Score the log rate directly before exp can round it to zero.
+    let mut field = p.field_id(e, "rate")?;
+    // iid wraps each shared parameter once per observation axis.
+    if let MlirTy::Ranked(axes) = &v.ty {
+        for _ in axes {
+            let Some(Node::Call(c)) = e.definition(field) else {
+                break;
+            };
+            let (CallHead::Builtin(BuiltinId::Vector), &[cell]) = (c.head, &*c.args) else {
+                break;
+            };
+            field = cell;
+        }
+    }
+    if let Some(eta) = link_argument(e, field, BuiltinId::Exp) {
+        let eta = e.lower_node(eta)?;
+        return poisson_log_score(e, &eta, v, &in_support, relative);
+    }
+    let rate = p.get(e, "rate")?;
     if let Some(eta) = e.log_operand(&rate) {
-        return poisson_log_score(e, &eta, v, &in_support);
+        return poisson_log_score(e, &eta, v, &in_support, relative);
     }
     let safe = e.scalar(1.0);
+    let integer_ratio = relative && v.elem == ElemKind::Int;
     mask_support(e, v, &in_support, &safe, |e, v| {
         let zero_rate = e.compare("EQ", &rate, &zero);
         let safe_rate = e.select(&zero_rate, &safe, &rate);
         let neg_rate = e.neg(&rate);
 
-        // Small counts retain the direct formula without saddle-point overhead.
-        let cutoff = e.scalar(64.0);
-        let large = e.compare("GE", v, &cutoff);
-        // Guard unused branches before arithmetic: select alone cannot prevent
-        // an overflowing lgamma or singular reciprocal from poisoning AD.
-        let small_x = e.select(&large, &safe, v);
-        let small_rate = e.select(&large, &safe, &safe_rate);
-        let large_x = e.select(&large, v, &cutoff);
-        let log_x = e.log(&large_x);
-        // Logarithms of the rate alone stay hoistable out of a batch over the
-        // variate. Large lanes select safe_rate, so it stands for large_rate.
-        let log_rate = e.log(&safe_rate);
-        let log_x_over_rate = log_ratio(e, &large_x, &log_x, &safe_rate, &log_rate);
-        let x_log_rate = e.mul(&small_x, &log_rate);
-        let x_plus_one = e.add(&small_x, &safe);
-        let lgamma_x1 = e.lgamma(&x_plus_one);
-        let small = e.sub(&x_log_rate, &small_rate);
-        let small = e.sub(&small, &lgamma_x1);
+        let regular = if integer_ratio {
+            let log_rate = e.log(&safe_rate);
+            // k log(rate) cannot overflow for an integer k and finite rate.
+            // Nearby rates are paired in relative::close_poisson.
+            let product = e.mul(v, &log_rate);
+            e.sub(&product, &safe_rate)
+        } else {
+            // Small counts retain the direct formula without saddle-point overhead.
+            let cutoff = poisson_cutoff(e, v, &rate, relative);
+            let large = e.compare("GE", v, &cutoff);
+            // Guard unused branches before arithmetic: select alone cannot prevent
+            // an overflowing lgamma or singular reciprocal from poisoning AD.
+            let small_x = e.select(&large, &safe, v);
+            let small_rate = e.select(&large, &safe, &safe_rate);
+            let large_x = e.select(&large, v, &cutoff);
+            let log_x = e.log(&large_x);
+            // Logarithms of the rate alone stay hoistable out of a batch over the
+            // variate. Large lanes select safe_rate, so it stands for large_rate.
+            let log_rate = e.log(&safe_rate);
+            let log_x_over_rate = log_ratio(e, &large_x, &log_x, &safe_rate, &log_rate);
+            let x_log_rate = e.mul(&small_x, &log_rate);
+            let small = poisson_small_logpdf(e, &small_x, &x_log_rate, &small_rate, relative);
 
-        let large_rate = e.select(&large, &safe_rate, &cutoff);
-        let stable = poisson_large_logpdf(e, &large_x, &large_rate, &log_x, &log_x_over_rate);
-        let regular = e.select(&large, &stable, &small);
+            let large_rate = e.select(&large, &safe_rate, &cutoff);
+            let stable =
+                poisson_large_logpdf(e, &large_x, &large_rate, &log_x, &log_x_over_rate, relative);
+            e.select(&large, &stable, &small)
+        };
         let zero_variate = e.compare("EQ", v, &zero);
         let inf = e.inf(MlirTy::Scalar);
         let neg_inf = e.neg(&inf);
@@ -2993,20 +3201,21 @@ fn continued_poisson_log_logpdf(
     let eta = p.get(e, "eta")?;
     let zero = e.scalar(0.0);
     let in_support = e.compare("GE", v, &zero);
-    poisson_log_score(e, &eta, v, &in_support)
+    poisson_log_score(e, &eta, v, &in_support, false)
 }
 
 /// `Poisson(exp(eta))`: [`continued_poisson_log_logpdf`] on the integers, as
 /// [`poisson_logpdf`] is on [`continued_poisson_logpdf`].
 fn poisson_log_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
     let eta = p.get(e, "eta")?;
-    let zero = e.scalar(0.0);
+    // Match the source product's integer support test before widening.
+    let zero = e.int_value_const(0);
     let in_support = e.compare("GE", v, &zero);
     let in_support = match whole_count(e, v) {
         Some(whole) => e.and(&in_support, &whole),
         None => in_support,
     };
-    poisson_log_score(e, &eta, v, &in_support)
+    poisson_log_score(e, &eta, v, &in_support, false)
 }
 
 /// The Poisson log mass at log rate `eta`, `x*eta - exp(eta) - lgamma(x + 1)`,
@@ -3022,42 +3231,72 @@ fn poisson_log_score(
     eta: &Value,
     v: &Value,
     in_support: &Value,
+    relative: bool,
 ) -> Result<Value, EmitError> {
     let zero = e.scalar(0.0);
     let safe = e.scalar(1.0);
+    let integer_ratio = relative && v.elem == ElemKind::Int;
     mask_support(e, v, in_support, &safe, |e, v| {
         let inf = e.inf(MlirTy::Scalar);
         let neg_inf = e.neg(&inf);
         let zero_rate = e.compare("EQ", eta, &neg_inf);
-        let outside = e.not(in_support);
-        let rate_eta = e.select(&outside, &zero, eta);
+        let rate_eta = e.select(in_support, eta, &zero);
         let rate = e.exp(&rate_eta);
         let neg_rate = e.neg(&rate);
         let overflow = e.compare("EQ", &rate, &inf);
-        let cutoff = e.scalar(64.0);
-        let large = e.compare("GE", v, &cutoff);
         let overflow_or_zero = e.or(&overflow, &zero_rate);
         let finite_eta = e.select(&overflow_or_zero, &zero, eta);
-        let small_x = e.select(&large, &safe, v);
-        let x_eta = e.mul(&small_x, &finite_eta);
-        let x_plus_one = e.add(&small_x, &safe);
-        let lgamma_x1 = e.lgamma(&x_plus_one);
-        let small = e.sub(&x_eta, &rate);
-        let small = e.sub(&small, &lgamma_x1);
-        let large_x = e.select(&large, v, &cutoff);
-        let log_x = e.log(&large_x);
-        let log_cutoff = e.log(&cutoff);
-        let large_eta = e.select(&large, &finite_eta, &log_cutoff);
-        let large_rate = e.exp(&large_eta);
-        let log_x_over_rate = e.sub(&log_x, &large_eta);
-        let stable = poisson_large_logpdf(e, &large_x, &large_rate, &log_x, &log_x_over_rate);
-        let regular = e.select(&large, &stable, &small);
+        let regular = if integer_ratio {
+            let product = e.mul(v, &finite_eta);
+            e.sub(&product, &rate)
+        } else {
+            let cutoff = poisson_cutoff(e, v, eta, relative);
+            let large = e.compare("GE", v, &cutoff);
+            let small_x = e.select(&large, &safe, v);
+            let x_eta = e.mul(&small_x, &finite_eta);
+            let small = poisson_small_logpdf(e, &small_x, &x_eta, &rate, relative);
+            let large_x = e.select(&large, v, &cutoff);
+            let log_x = e.log(&large_x);
+            let log_cutoff = e.log(&cutoff);
+            let large_eta = e.select(&large, &finite_eta, &log_cutoff);
+            let large_rate = if e.target() == crate::Target::Cpu {
+                // Reuse exp(eta) on the active lanes. The guarded log rate is
+                // zero at either boundary and log(cutoff) for small counts.
+                let finite_rate = e.select(&overflow_or_zero, &safe, &rate);
+                e.select(&large, &finite_rate, &cutoff)
+            } else {
+                // Separate exponentials let XLA fuse each GPU branch independently.
+                e.exp(&large_eta)
+            };
+            let log_x_over_rate = e.sub(&log_x, &large_eta);
+            let stable =
+                poisson_large_logpdf(e, &large_x, &large_rate, &log_x, &log_x_over_rate, relative);
+            e.select(&large, &stable, &small)
+        };
         let zero_variate = e.compare("EQ", v, &zero);
         // At x=0 the log-density is -rate, including its boundary derivative.
         let boundary = e.select(&zero_variate, &neg_rate, &neg_inf);
         let score = e.select(&zero_rate, &boundary, &regular);
         Ok(e.select(&overflow, &neg_rate, &score))
     })
+}
+
+/// Only a difference at the same count can omit the finite log factorial.
+fn poisson_small_logpdf(
+    e: &mut Emitter,
+    x: &Value,
+    product: &Value,
+    rate: &Value,
+    relative: bool,
+) -> Value {
+    if relative {
+        return e.sub(product, rate);
+    }
+    let one = e.scalar(1.0);
+    let x_plus_one = e.add(x, &one);
+    let lgamma_x1 = e.lgamma(&x_plus_one);
+    let score = e.sub(product, rate);
+    e.sub(&score, &lgamma_x1)
 }
 
 /// Loader's saddle-point form: -D(x, rate) - log(2*pi*x)/2 - Stirling(x).
@@ -3069,7 +3308,12 @@ fn poisson_large_logpdf(
     rate: &Value,
     log_x: &Value,
     log_x_over_rate: &Value,
+    relative: bool,
 ) -> Value {
+    if relative {
+        let deviance = e.native_products(|e| poisson_deviance(e, x, rate, log_x_over_rate));
+        return e.neg(&deviance);
+    }
     let one = e.scalar(1.0);
     let inverse = e.div(&one, x);
     let inverse2 = e.mul(&inverse, &inverse);
@@ -3219,7 +3463,28 @@ fn dirac_score(e: &mut Emitter, eq: &Value) -> Value {
 /// key untouched — the `(value, new_rngstate)` pair threads the RNG state
 /// through unchanged (spec §07 rng ABI: a deterministic draw advances no key).
 fn dirac_sample(e: &mut Emitter, p: &Params) -> Result<Value, EmitError> {
-    p.get(e, "value")
+    let point = p.get(e, "value")?;
+    let Some(batch) = e.batch_shape() else {
+        return Ok(point);
+    };
+    // A broadcast already carries its own points. An iid draw repeats
+    // the same whole event along the new sample axes without using the key.
+    let event: &[_] = match &point.ty {
+        MlirTy::Scalar => &[],
+        MlirTy::Ranked(_) if p.sample_shape.is_some() => return Ok(point),
+        MlirTy::Ranked(shape) => shape,
+        _ => {
+            return Err(EmitError::at(
+                p.kernel_input,
+                "iid point sampling requires a tensor value",
+            ));
+        }
+    };
+    let mut shape: Vec<_> = batch.into_iter().map(Some).collect();
+    let start = shape.len() as u64;
+    shape.extend_from_slice(event);
+    let axes: Vec<_> = (start..shape.len() as u64).collect();
+    Ok(e.broadcast_in_dim(&point, &axes, MlirTy::Ranked(shape)))
 }
 
 /// §08 Geometric, verbatim: `log f = log(p) + k * log(1 - p)` — `k` is the
@@ -3429,6 +3694,19 @@ fn negative_binomial2_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<V
     Ok(outside_count_support(e, &supported, &score))
 }
 
+/// Read a direct link only inside the current query. A bound probability or
+/// rate is an input in its own right, even if its old definition was a link.
+fn link_argument(e: &Emitter, field: NodeId, op: BuiltinId) -> Option<NodeId> {
+    let Node::Call(call) = e.definition(field)? else {
+        return None;
+    };
+    let [arg] = *call.args else {
+        return None;
+    };
+    (call.head == CallHead::Builtin(op) && call.named.is_empty() && call.inputs.is_none())
+        .then_some(arg)
+}
+
 /// Category scores gather probabilities before taking logarithms, so unused zero
 /// probabilities cannot poison reverse mode. Invalid categories select a safe
 /// probability and then return -inf, never the gather's clamped category.
@@ -3439,12 +3717,10 @@ fn categorical_score(
     idx: &Value,
     base: i64,
 ) -> Result<Value, EmitError> {
-    // A probability written as softmax(eta) in a form the link rules do not
-    // reach, such as a broadcast callback, still scores from its log.
-    match e.log_operand(probs) {
-        Some(logs) => categorical_select(e, id, &logs, idx, base, true),
-        None => categorical_select(e, id, probs, idx, base, false),
+    if let Some(logs) = e.log_of_softmax(probs).or_else(|| e.log_operand(probs)) {
+        return categorical_select(e, id, &logs, idx, base, true);
     }
+    categorical_select(e, id, probs, idx, base, false)
 }
 
 /// `Categorical(softmax(eta))` at one category: `logsoftmax(eta)` selected, so a
@@ -3453,7 +3729,7 @@ fn categorical_logit_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Va
     let eta = p.field_id(e, "eta")?;
     let variate = p.variate_id()?;
     let logs = crate::norms::lower_softmax(e, variate, &[eta], crate::norms::Softmax::Log)?;
-    whole_category(e, v, 1, |e, v| {
+    whole_category(e, v, |e, v| {
         categorical_select(e, variate, &logs, v, 1, true)
     })
 }
@@ -3505,47 +3781,72 @@ fn categorical_select(
     } else {
         e.gather(probs, &safe_idx, base)
     };
+    Ok(masked_category(e, selected, logs, &valid))
+}
+
+fn masked_category(e: &mut Emitter, selected: Value, logs: bool, valid: &Value) -> Value {
     let score = if logs {
         selected
     } else {
         let one = e.scalar(1.0);
-        let safe_prob = e.select(&valid, &selected, &one);
+        let safe_prob = e.select(valid, &selected, &one);
         e.log(&safe_prob)
     };
     let outside = e.inf(MlirTy::Scalar);
     let outside = e.neg(&outside);
-    Ok(e.select(&valid, &score, &outside))
+    e.select(valid, &score, &outside)
 }
 
 fn categorical_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
-    let probs = p.get(e, "p")?;
-    let variate = p.variate_id()?;
-    whole_category(e, v, 1, |e, v| categorical_score(e, variate, &probs, v, 1))
+    categorical_field(e, p.variate_id()?, p.field_id(e, "p")?, v, 1)
 }
 
 fn categorical0_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
-    let probs = p.get(e, "p")?;
-    let variate = p.variate_id()?;
-    whole_category(e, v, 0, |e, v| categorical_score(e, variate, &probs, v, 0))
+    categorical_field(e, p.variate_id()?, p.field_id(e, "p")?, v, 0)
+}
+
+fn categorical_field(
+    e: &mut Emitter,
+    variate: NodeId,
+    field: NodeId,
+    v: &Value,
+    base: i64,
+) -> Result<Value, EmitError> {
+    let (values, logs) = probability_values(e, field)?;
+    whole_category(e, v, |e, v| {
+        categorical_select(e, variate, &values, v, base, logs)
+    })
+}
+
+/// Prefer log probabilities for a softmax. Ordinary simplex inputs still
+/// require the observation mask before taking any logarithm.
+fn probability_values(e: &mut Emitter, field: NodeId) -> Result<(Value, bool), EmitError> {
+    if let Some(eta) = link_argument(e, field, BuiltinId::Softmax) {
+        let logs = crate::norms::lower_softmax(e, field, &[eta], crate::norms::Softmax::Log)?;
+        return Ok((logs, true));
+    }
+    let probs = e.lower_node(field)?;
+    Ok(match e.log_of_softmax(&probs) {
+        Some(logs) => (logs, true),
+        None => (probs, false),
+    })
 }
 
 /// A real-typed category scores like the integer it equals, and has density zero
-/// off the integers (§08 domain `integers`). Fractional lanes are scored at the
-/// in-range stand-in `base` and then masked, so the score never sees them.
+/// off the integers (§08 domain `integers`). A negative label is outside both
+/// index bases. The ordinary range check then masks the gather and logarithm.
 fn whole_category(
     e: &mut Emitter,
     v: &Value,
-    base: i64,
     score: impl FnOnce(&mut Emitter, &Value) -> Result<Value, EmitError>,
 ) -> Result<Value, EmitError> {
     let Some(whole) = whole_count(e, v) else {
         return score(e, v);
     };
-    let stand_in = e.scalar(base as f64);
+    let stand_in = e.scalar(-1.0);
     let safe = e.select(&whole, v, &stand_in);
     let category = e.convert(&safe, ElemKind::Int);
-    let scored = score(e, &category)?;
-    Ok(outside_count_support(e, &whole, &scored))
+    score(e, &category)
 }
 
 fn categorical_batched(
@@ -3557,8 +3858,7 @@ fn categorical_batched(
     let field = e.resolve_ref_one(p.field_id(e, "p")?);
     let probs_id = unbatch_field_id(e, p, "p")?;
     if probs_id != field {
-        let probs = e.lower_node(probs_id)?;
-        return categorical_score(e, p.variate_id()?, &probs, v, base);
+        return categorical_field(e, p.variate_id()?, probs_id, v, base);
     }
     let variate = p.variate_id()?;
     // Rows selected by an index vector, `rows[idx]`: score each observation from its
@@ -3567,11 +3867,15 @@ fn categorical_batched(
         && matches!(e.cell_ty(v), MlirTy::Ranked(dims) if dims.len() == 1)
         && e.batch_rank(v) == 0
     {
-        return categorical_row_score(e, variate, &gathered, v, base);
+        return whole_category(e, v, |e, v| {
+            categorical_row_score(e, variate, &gathered, v, base)
+        });
     }
     // An array of probability vectors pairs one vector with each variate cell.
     e.lower_broadcast_cells(variate, &[field, variate], |e, values| {
-        categorical_score(e, variate, &values[0], &values[1], base)
+        whole_category(e, &values[1], |e, v| {
+            categorical_score(e, variate, &values[0], v, base)
+        })
     })
 }
 
@@ -3586,7 +3890,7 @@ pub(crate) struct RowGather {
 /// Recognize a `get`/`get0` of whole rows by one integer index vector. `None` for
 /// any other selection, which keeps its general lowering.
 pub(crate) fn row_gather(e: &mut Emitter, id: NodeId) -> Result<Option<RowGather>, EmitError> {
-    let Node::Call(c) = e.node(id) else {
+    let Some(Node::Call(c)) = e.definition(id) else {
         return Ok(None);
     };
     let base = match c.head {
@@ -3662,7 +3966,6 @@ fn categorical_row_score(
     let width = e.int_value_const(n as i64);
     let row_start = e.mul(&gathered.index, &width);
     let flat_index = e.add(&row_start, &category);
-    let logs = e.log_operand(&gathered.rows);
     // `row_gather` admits only static [m, n] rows.
     let MlirTy::Ranked(dims) = &gathered.rows.ty else {
         unreachable!("row_gather admits only ranked rows");
@@ -3671,27 +3974,23 @@ fn categorical_row_score(
         .iter()
         .map(|d| d.expect("static rows"))
         .product::<u64>();
-    let rows = logs.as_ref().unwrap_or(&gathered.rows);
-    let flat = e.reshape(rows, MlirTy::Ranked(vec![Some(cells)]));
+    let logs = e
+        .log_of_softmax(&gathered.rows)
+        .or_else(|| e.log_operand(&gathered.rows));
+    let flat = e.reshape(
+        logs.as_ref().unwrap_or(&gathered.rows),
+        MlirTy::Ranked(vec![Some(cells)]),
+    );
     let selected = e.gather(&flat, &flat_index, 0);
-    let score = if logs.is_some() {
-        selected
-    } else {
-        let one = e.scalar(1.0);
-        let safe_prob = e.select(&valid, &selected, &one);
-        e.log(&safe_prob)
-    };
-    let outside = e.inf(MlirTy::Scalar);
-    let outside = e.neg(&outside);
-    Ok(e.select(&valid, &score, &outside))
+    Ok(masked_category(e, selected, logs.is_some(), &valid))
 }
 
 fn categorical_logpdf_batched(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
-    whole_category(e, v, 1, |e, v| categorical_batched(e, p, v, 1))
+    categorical_batched(e, p, v, 1)
 }
 
 fn categorical0_logpdf_batched(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
-    whole_category(e, v, 0, |e, v| categorical_batched(e, p, v, 0))
+    categorical_batched(e, p, v, 0)
 }
 
 // ---- §08/§09 multivariate vector batch (Task 12) ----------------------------
@@ -3894,7 +4193,6 @@ fn dirichlet_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, Emi
 /// bounded `while` over `n` Categorical(p) draws accumulated into counts.
 fn multinomial_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, EmitError> {
     let n = p.get(e, "n")?;
-    let probs = p.get(e, "p")?;
     let zero = e.constant_like(0.0, v);
     let fixed_valid = e.constant_reals(v).and_then(|values| {
         let valid = values
@@ -3937,8 +4235,14 @@ fn multinomial_logpdf(e: &mut Emitter, p: &Params, v: &Value) -> Result<Value, E
     // Invalid rows must avoid log(0) even in the inactive AD branch.
     let active_v = e.select(&in_support, &safe_v, &zero);
     let empty = e.compare("EQ", &active_v, &zero);
-    let safe_probs = e.select(&empty, &one_vec, &probs);
-    let log_p = e.log(&safe_probs);
+    let (values, logs) = probability_values(e, p.field_id(e, "p")?)?;
+    let log_p = if logs {
+        let zeros = e.constant_like(0.0, &values);
+        e.select(&empty, &zeros, &values)
+    } else {
+        let safe_probs = e.select(&empty, &one_vec, &values);
+        e.log(&safe_probs)
+    };
     let x_log_p = e.mul(&active_v, &log_p);
     let sum_x_log_p = e.reduce_sum(&x_log_p);
 
@@ -5786,7 +6090,8 @@ fn poisson_ptrs(e: &mut Emitter, rate: &Value, active: &Value) -> Value {
             let large_x = e.select(&large, &safe, &cutoff);
             let log_x = e.log(&large_x);
             let log_x_over_rate = log_ratio(e, &large_x, &log_x, rate, &log_rate);
-            let large_score = poisson_large_logpdf(e, &large_x, rate, &log_x, &log_x_over_rate);
+            let large_score =
+                poisson_large_logpdf(e, &large_x, rate, &log_x, &log_x_over_rate, false);
             let score = e.select(&large, &large_score, &small_score);
 
             let numerator = e.mul(&v, &inverse_alpha);

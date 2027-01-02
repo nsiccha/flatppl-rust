@@ -383,7 +383,10 @@ fn determinize_inner(
         }
         if specialize_sequences {
             specialize_sequences = false;
-            if crate::density::broadcast::specialize_sequence_parameters(&mut work) {
+            let applied = rewrite_calls(&mut work, |m, id| {
+                Ok(crate::density::apply_deferred_score(m, id))
+            })?;
+            if crate::density::broadcast::specialize_sequence_parameters(&mut work) || applied {
                 // No query has pinned latent provenance yet. Drop generic
                 // helpers whose object inputs were specialized at their uses.
                 if let Some(roots) = roots {
@@ -1105,7 +1108,11 @@ fn apply_rule(
                 )
             })
             .ok_or_else(|| {
-                crate::density::refuse(target_node, m, "totalmass needs a closed-form mass")
+                crate::density::check_weights(m, measure)
+                    .err()
+                    .unwrap_or_else(|| {
+                        crate::density::refuse(target_node, m, "totalmass needs a closed-form mass")
+                    })
             })??;
         let root = if let Some(exp) = graph::expect_call(m, root, BuiltinId::Exp)
             && let [log_mass] = *exp.args

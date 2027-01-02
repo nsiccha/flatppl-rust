@@ -359,7 +359,38 @@ fn constant(module: &mut Module, op: BuiltinId) -> NodeId {
     module.alloc(Node::Const(name))
 }
 
+// Keep literal singleton parameters and the unit cotangent visible to
+// broadcast folding. A named input may replace its RHS, so leave it opaque.
+pub(super) fn singleton_number(module: &Module, id: NodeId) -> Option<f64> {
+    let [item] = *graph::expect_call(module, id, BuiltinId::Vector)?.args else {
+        return None;
+    };
+    match *module.node(item) {
+        Node::Lit(Scalar::Real(x)) => Some(x),
+        Node::Lit(Scalar::Int(x)) => Some(x as f64),
+        _ => None,
+    }
+}
+
+pub(super) fn unit_vector(module: &Module, id: NodeId) -> bool {
+    let Some(fill) = graph::expect_call(module, id, BuiltinId::Fill) else {
+        return false;
+    };
+    matches!(fill.args.as_ref(), &[item, size]
+        if matches!(module.node(item), Node::Lit(Scalar::Real(1.0)))
+        && matches!(module.node(size), Node::Lit(Scalar::Int(n)) if *n > 0))
+}
+
 pub(super) fn broadcast(module: &mut Module, op: BuiltinId, args: &[NodeId]) -> NodeId {
+    // Drop a neutral shift or scale only when the other operand supplies the axis.
+    if let (BuiltinId::Sub | BuiltinId::Divide, &[value, rhs]) = (op, args)
+        && singleton_number(module, rhs) == Some(if op == BuiltinId::Sub { 0.0 } else { 1.0 })
+    {
+        let (resolved, _) = graph::resolve_ref(module, value);
+        if matches!(real_shape(module, resolved), Some([_, ..])) || unit_vector(module, value) {
+            return value;
+        }
+    }
     if let (BuiltinId::Mul, [left, right]) = (op, args) {
         for (&unit, &value) in [(left, right), (right, left)] {
             let (resolved, _) = graph::resolve_ref(module, value);

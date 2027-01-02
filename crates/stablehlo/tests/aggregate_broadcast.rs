@@ -99,6 +99,23 @@ outputs = [mapped[4, :, :], mapped[1, :, :], mapped[4, :, :]]
 }
 
 #[test]
+fn long_permutations_of_computed_scalars_pack_as_one_gather() {
+    let slices = (0..16)
+        .map(|i| format!("y[{}]", (i * 7) % 13 + 1))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ir = emit(&format!(
+        "x = elementof(cartpow(reals, 13))\ny = exp.(x)\n\
+        inputs = x\noutputs = [{slices}]\n"
+    ));
+    assert_eq!(ir.matches("\"stablehlo.gather\"").count(), 1);
+    assert!(
+        ir.contains("dense<[0, 7, 1, 8, 2, 9, 3, 10, 4, 11, 5, 12, 6, 0, 7, 1]>"),
+        "{ir}"
+    );
+}
+
+#[test]
 fn batched_input_vector_uses_one_ordered_gather() {
     let ir = emit(
         r#"
@@ -198,6 +215,165 @@ outputs = select.(points)
 }
 
 #[test]
+fn independent_sums_share_a_reducer_before_dependent_uses() {
+    let ir = emit(
+        r#"
+flatppl_compat = "0.1"
+x = elementof(cartpow(reals, 128))
+a = sum(exp.(x))
+b = sum(x .* x)
+c = sum(sin.(x .+ a))
+inputs = x
+outputs = (a, c, b)
+"#,
+    );
+    assert_eq!(ir.matches("\"stablehlo.reduce\"").count(), 1, "{ir}");
+    assert_eq!(ir.matches("stablehlo.reduce(").count(), 1, "{ir}");
+    assert!(ir.contains("-> (tensor<f32>, tensor<f32>)"), "{ir}");
+    assert!(
+        ir.find("\"stablehlo.reduce\"") < ir.find("stablehlo.sine"),
+        "{ir}"
+    );
+}
+
+#[test]
+fn float32_gather_sum_stays_separate_from_the_index_check() {
+    let ir = emit(
+        "t = [0.125, 0.25, 0.5, 1.0]\ni = external(cartpow(integers, 1024))\n\
+        inputs = i\noutputs = sum(get0(t, i))",
+    );
+    assert!(ir.contains("\"stablehlo.gather\""), "{ir}");
+    assert_eq!(ir.matches("stablehlo.reduce(").count(), 2, "{ir}");
+}
+
+#[test]
+fn mixed_reductions_keep_their_operators_and_support_predicate() {
+    let ir = emit(
+        "x = elementof(cartpow(reals, 128))\nv = x .* x\ninputs = x\n\
+         outputs = (sum(v), minimum(v), maximum(v), lall(x .>= 0.0))",
+    );
+    assert_eq!(ir.matches("\"stablehlo.reduce\"").count(), 1, "{ir}");
+    assert!(!ir.contains("stablehlo.reduce("), "{ir}");
+    for (j, op) in ["add", "minimum", "maximum", "and"].iter().enumerate() {
+        let ty = if j == 3 { "i1" } else { "f32" };
+        assert!(
+            ir.contains(&format!("stablehlo.{op} %a{j}, %b{j} : tensor<{ty}>")),
+            "{ir}"
+        );
+    }
+}
+
+#[test]
+fn adding_an_extremum_does_not_split_an_existing_sum_group() {
+    for last in ["sum(exp.(x))", "minimum(x)"] {
+        let ir = emit(&format!(
+            "x = elementof(cartpow(reals, 128))\ninputs = x\n\
+             outputs = (sum(x), sum(x .* x), sum(sin.(x)), sum(cos.(x)), {last})"
+        ));
+        assert_eq!(ir.matches("\"stablehlo.reduce\"").count(), 1, "{ir}");
+        assert!(!ir.contains("stablehlo.reduce("), "{ir}");
+    }
+}
+
+#[test]
+fn support_reduction_pairs_respect_target_and_dependency_limits() {
+    use flatppl_stablehlo::{Dtype, Target};
+    let fused = |target, n, terms| {
+        let source = format!(
+            "x = elementof(cartpow(reals, {n}))\nok = lany(x .> 0.0)\ninputs = x\n\
+             outputs = ifelse(ok, sum({terms}), -1.0)"
+        );
+        emit_for(&source, target, Dtype::F64).contains("\"stablehlo.reduce\"")
+    };
+    assert!(fused(Target::Cpu, 128, "x .* x"));
+    assert!(!fused(Target::Cpu, 2049, "x .* x"));
+    assert!(!fused(Target::Gpu, 128, "x .* x"));
+    assert!(!fused(Target::Gpu, 256, "x .* x"));
+    assert!(!fused(Target::Gpu, 256, "x"));
+    assert!(!fused(Target::Cpu, 128, "log.(ifelse.(ok, x, 1.0))"));
+}
+
+#[test]
+fn products_share_a_reducer_only_with_equal_widths() {
+    let ir = emit(
+        r#"
+flatppl_compat = "0.1"
+x = elementof(cartpow(reals, 128))
+y = elementof(cartpow(reals, 64))
+inputs = (x, y)
+outputs = (sum(x .* x), sum(y .* y), prod(sin.(x)))
+"#,
+    );
+    assert_eq!(ir.matches("\"stablehlo.reduce\"").count(), 1, "{ir}");
+    assert!(ir.contains("stablehlo.multiply %a1, %b1"), "{ir}");
+    assert_eq!(ir.matches("stablehlo.reduce(").count(), 1, "{ir}");
+    assert!(
+        ir.contains("(tensor<64xf32>, tensor<f32>) -> tensor<f32>"),
+        "{ir}"
+    );
+}
+
+#[test]
+fn fused_mask_counts_and_products_keep_integer_arithmetic() {
+    let ir = emit(
+        "x = elementof(cartpow(reals, 128))\nv = x .> 0.0\ninputs = x\n\
+                   outputs = (sum(v), prod(v), lall(v))",
+    );
+    assert!(ir.contains("stablehlo.add %a0, %b0 : tensor<i32>"), "{ir}");
+    assert!(
+        ir.contains("stablehlo.multiply %a1, %b1 : tensor<i32>"),
+        "{ir}"
+    );
+    assert!(ir.contains("stablehlo.and %a2, %b2 : tensor<i1>"), "{ir}");
+}
+
+#[test]
+fn guarded_logs_check_each_lane_before_the_map() {
+    let source = "x = elementof(cartpow(reals, 128))\nok = lall(x .> 0.0)\n\
+                  inputs = x\noutputs = sum(log.(ifelse.(ok, x, 1.0)))";
+    let ir = emit(source);
+    let guard = ir.find("stablehlo.select ").unwrap();
+    let log = ir.find("stablehlo.log ").unwrap();
+    let reduce = ir
+        .find("\"stablehlo.reduce\"")
+        .unwrap_or_else(|| panic!("{ir}"));
+    assert!(guard < log && log < reduce, "{ir}");
+    assert!(ir[reduce..].contains("stablehlo.select "), "{ir}");
+    assert!(emit(&source.replace("x .> 0.0", "0.0 .< x")).contains("\"stablehlo.reduce\""));
+    // Keep an unsafe domain, a non-neutral fallback and a different operand separate.
+    for fallback in [
+        source.replace("> 0.0", "> -1.0"),
+        source.replace("x, 1.0", "x, 2.0"),
+        source.replace("ok, x,", "ok, -x,"),
+    ] {
+        assert!(
+            !emit(&fallback).contains("\"stablehlo.reduce\""),
+            "{fallback}"
+        );
+    }
+}
+
+#[test]
+fn logsumexp_shares_one_pass_only_for_bounded_or_shifted_terms() {
+    for (terms, maxima) in [
+        ("sin.(x)", 0),
+        ("x .- maximum(x)", 1),
+        ("x .- minimum(x)", 1),
+        ("x", 1),
+    ] {
+        let ir = emit(&format!(
+            "x = elementof(cartpow(reals, 128))\nv = {terms}\ninputs = x\noutputs = (logsumexp(v), sum(v))"
+        ));
+        assert_eq!(ir.matches("stablehlo.maximum").count(), maxima, "{ir}");
+        assert_eq!(
+            ir.contains("stablehlo.add %a1, %b1") && ir.contains("stablehlo.add %a0, %b0"),
+            matches!(terms, "sin.(x)" | "x .- maximum(x)"),
+            "{ir}"
+        );
+    }
+}
+
+#[test]
 fn unequal_segment_sums_share_one_reduction() {
     let ir = emit(
         r#"
@@ -262,6 +438,39 @@ outputs = mapped.(points)
 "#,
     );
     assert_eq!(ir.matches("applies stablehlo.multiply").count(), 1, "{ir}");
+}
+
+#[test]
+fn reductions_keep_their_order_around_a_scatter_region() {
+    let ir = emit(
+        "x = elementof(cartpow(reals, 32))\ni = elementof(cartpow(integers, 32))\n\
+         inputs = (x, i)\noutputs = (sum(x), scatter(x, 32, i), prod(x))",
+    );
+    assert!(ir.contains("\"stablehlo.scatter\""), "{ir}");
+    assert!(!ir.contains("\"stablehlo.reduce\""), "{ir}");
+}
+
+#[test]
+fn segment_packing_keeps_variadic_reductions_on_both_sides() {
+    // All six reductions have width 32. Only the middle pair packs as segments.
+    let indices = |first| {
+        (first..=64)
+            .step_by(2)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let ir = emit(&format!(
+        "x = elementof(cartpow(reals, 32))\ny = elementof(cartpow(reals, 64))\n\
+         z = y .+ sum(x)\nv = x .+ sum(z[[{}]])\ninputs = (x, y)\n\
+         outputs = (prod(x), sum(v), sum(z[[{}]]), prod(v))",
+        indices(1),
+        indices(2),
+    ));
+    let stages = ir.split("\"stablehlo.reduce\"").collect::<Vec<_>>();
+    assert_eq!(stages.len(), 3, "{ir}");
+    assert_eq!(ir.matches("stablehlo.reduce(").count(), 1, "{ir}");
+    assert!(stages[1].contains("stablehlo.reduce("), "{ir}");
 }
 
 #[test]

@@ -6,6 +6,19 @@ fn determinize_src(src: &str) -> flatppl_core::Module {
     determinize(&m).expect("must lower, not refuse")
 }
 
+#[test]
+fn folded_nan_has_one_spelling_and_zero_keeps_its_sign() {
+    let emit =
+        |expr: &str| flatppl_flatpir::write(&determinize_src(&format!("y = {expr}\noutputs = y")));
+    for expr in ["0.0 / 0.0", "-(0.0 / 0.0)", "sqrt(-1.0)"] {
+        let pir = emit(expr);
+        assert!(pir.contains("(divide 0.0 0.0)"), "{expr}: {pir}");
+        assert!(!pir.contains("(neg "), "{expr}: {pir}");
+    }
+    assert!(emit("-1.0 * 0.0").contains("(neg 0.0)"));
+    assert!(!emit("1.0 * 0.0").contains("(neg "));
+}
+
 // Constant subexpressions in the determinised FlatPDL fold to a literal:
 // scoring a mixture with literal weights leaves `log(0.3 + 0.5)`; const-fold
 // reduces the `add(0.3, 0.5)` to `0.8`. Pass 1.

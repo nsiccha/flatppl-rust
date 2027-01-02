@@ -5,7 +5,8 @@ use crate::density::{build_record, draw_argument, split_kernel_constructor};
 use flatppl_core::CatalogueId;
 use flatppl_core::DistId;
 use flatppl_core::graph;
-use flatppl_core::{BuiltinId, ConstRef};
+use flatppl_core::member::members::ExtLinearAlgebra;
+use flatppl_core::{BuiltinId, Call, ConstRef, MemberId, StdModule};
 use flatppl_core::{
     CallHead, Dim, Module, Node, NodeId, Ref, RefNs, Scalar, ScalarType, Symbol, Type,
 };
@@ -290,11 +291,7 @@ pub(crate) fn conditional_draw(
     }
     let params = parameters(m, latent, &prior_kwargs, &lik_kwargs)?;
     let [n]: [u32; 1] = shape(m, params[0])?.try_into().ok()?;
-    // One vector solve per latent axis, with O(n^2) literal basis entries.
-    // Keep the generated graph bounded until matrix RHS solves are portable.
-    if n > 64 {
-        return None;
-    }
+    let rows = shape(m, params[4])?[0];
     let [mu, covariance, matrix, offset, noise] = params.map(|value| real_array(m, value));
     let observed = real_array(m, *observation);
     let mean = graph::call(m, BuiltinId::Mul, &[matrix, mu]);
@@ -303,24 +300,31 @@ pub(crate) fn conditional_draw(
     let at = graph::call(m, BuiltinId::Transpose, &[matrix]);
     let propagated = graph::call(m, BuiltinId::Mul, &[ac, at]);
     let marginal_cov = graph::call(m, BuiltinId::Add, &[propagated, noise]);
-    let zero = real(m, 0.0);
-    let one = real(m, 1.0);
-    let mut basis = Vec::new();
-    let mut gain_rows = Vec::new();
-    for i in 0..n {
-        let entries: Vec<_> = (0..n).map(|j| if i == j { one } else { zero }).collect();
-        let axis = graph::call(m, BuiltinId::Vector, &entries);
-        basis.push(axis);
-        let column = graph::call(m, BuiltinId::Mul, &[ac, axis]);
-        gain_rows.push(graph::call(m, BuiltinId::Linsolve, &[marginal_cov, column]));
-    }
-    let rows = graph::call(m, BuiltinId::Vector, &gain_rows);
-    let gain = graph::call(m, BuiltinId::Rowstack, &[rows]);
+    // Keep an invalid C or R a distribution parameter error, even if S is indefinite.
+    let valid = component_valid(m, mu, covariance, offset, noise);
+    let size = m.alloc(Node::Lit(Scalar::Int(i64::from(rows))));
+    let identity = graph::call(m, BuiltinId::Eye, &[size]);
+    let marginal_cov = graph::call(m, BuiltinId::Ifelse, &[valid, marginal_cov, identity]);
+    // Solve S K' = A C for all columns using one factor of S = A C A' + R.
+    let factor = graph::call(m, BuiltinId::LowerCholesky, &[marginal_cov]);
+    let alias = graph::standard_module_alias(m, StdModule::ExtLinearAlgebra, "__linalg");
+    let solve = graph::member_ref(
+        m,
+        alias,
+        MemberId::ExtLinearAlgebra(ExtLinearAlgebra::CholeskySolve),
+    );
+    let solution = m.alloc(Node::Call(Call {
+        head: CallHead::User(solve),
+        args: Box::new([factor, ac]),
+        named: Box::default(),
+        inputs: None,
+    }));
+    let gain = graph::call(m, BuiltinId::Transpose, &[solution]);
     let residual = graph::call(m, BuiltinId::Sub, &[observed, mean]);
     let adjustment = graph::call(m, BuiltinId::Mul, &[gain, residual]);
     let posterior_mu = graph::call(m, BuiltinId::Add, &[mu, adjustment]);
-    let basis = graph::call(m, BuiltinId::Vector, &basis);
-    let identity = graph::call(m, BuiltinId::Rowstack, &[basis]);
+    let size = m.alloc(Node::Lit(Scalar::Int(i64::from(n))));
+    let identity = graph::call(m, BuiltinId::Eye, &[size]);
     let ka = graph::call(m, BuiltinId::Mul, &[gain, matrix]);
     let b = graph::call(m, BuiltinId::Sub, &[identity, ka]);
     let bc = graph::call(m, BuiltinId::Mul, &[b, covariance]);
@@ -330,7 +334,6 @@ pub(crate) fn conditional_draw(
     let kt = graph::call(m, BuiltinId::Transpose, &[gain]);
     let measurement = graph::call(m, BuiltinId::Mul, &[kr, kt]);
     let posterior_cov = graph::call(m, BuiltinId::Add, &[propagated, measurement]);
-    let valid = component_valid(m, mu, covariance, offset, noise);
     let invalid = graph::call(m, BuiltinId::Neg, &[identity]);
     let posterior_cov = graph::call(m, BuiltinId::Ifelse, &[valid, posterior_cov, invalid]);
     let measure = build_constructor(

@@ -2,7 +2,7 @@ use flatppl_stablehlo::{EmitOptions, Mode, Target};
 
 #[test]
 fn thin_qr_keeps_rectangular_workspace_in_native_batches() {
-    for (target, n) in [(Target::Cpu, 9), (Target::Gpu, 4)] {
+    for (target, n) in [(Target::Cpu, 9), (Target::Gpu, 4), (Target::Gpu, 12)] {
         let mut module = flatppl_syntax::parse(&format!(
             "A = external(cartpow(cartpow(reals, [96, {n}]), 3))\n\
              getq(a) = qr(a).Q\ngetr(a) = qr(a).R\n\

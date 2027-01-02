@@ -44,6 +44,28 @@ fn normal_restriction_admits_iid_and_threads_rng_between_samples() {
 }
 
 #[test]
+fn shifted_half_lines_sample_each_side_with_a_runtime_cut() {
+    for base in [
+        "Cauchy(0.0, 2.0)",
+        "Laplace(0.0, 2.0)",
+        "Logistic(0.0, 2.0)",
+        "StudentT(5.0)",
+    ] {
+        for bounds in ["a, inf", "-inf, a"] {
+            let model = lower(&format!(
+                "a = external(reals)\n\
+                 d = normalize(truncate({base}, interval({bounds})))\n\
+                 x, _ = rand(iid(d, 12), rnginit(7))\n\
+                 inputs = a\noutputs = x"
+            ));
+            let module = emit(&model);
+            assert!(module.contains("tensor<12xf32>"), "{module}");
+            assert!(module.contains("stablehlo.rng_bit_generator"), "{module}");
+        }
+    }
+}
+
+#[test]
 fn hurdle_count_normalization_preserves_integer_outcomes_and_row_axes() {
     for law in ["Poisson(rate)", "NegativeBinomial(0.2, 0.2 / rate)"] {
         let model = lower(&format!(

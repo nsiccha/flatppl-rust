@@ -206,7 +206,8 @@ fn native(mut value: serde_json::Value, mode: Hs3Mode) -> Result<Hs3Conversion> 
         }
         reader::Version::Legacy => {
             let legacy_analyses = value_has_analyses(&value);
-            let module = convert::document_to_module(&serde_json::from_value(value)?)?;
+            let clip_shapes = mode == Hs3Mode::RootCompatible && reader::is_root(&value);
+            let module = convert::document_to_module(&serde_json::from_value(value)?, clip_shapes)?;
             Ok(Hs3Conversion {
                 module,
                 warnings: vec![],

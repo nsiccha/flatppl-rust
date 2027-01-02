@@ -21,6 +21,21 @@ fn gaussian_reverse_vector_disintegration_keeps_the_conditional() {
 }
 
 #[test]
+fn gaussian_conditional_solves_all_latent_axes_together() {
+    let source = r#"
+        A = elementof(cartpow(reals, [3,65]))
+        z ~ MvNormal(zeros(65), eye(65))
+        y ~ MvNormal(A*z, eye(3))
+        posterior, predictive = disintegrate("z", lawof((z=z, y=y)))
+        inputs = A
+        outputs = logdensityof(posterior(y=zeros(3)), zeros(65))
+    "#;
+    let mut context = Context::default();
+    let module = context.parse(source, None, None).unwrap();
+    module.compile(&EmitOptions::default()).unwrap();
+}
+
+#[test]
 fn prior_query_pins_do_not_change_gaussian_conditionals() {
     let mut context = Context::default();
     let source = "z~MvNormal([1.,-2.],rowstack([[2.,1.],[1.,3.]]))\ny~MvNormal(rowstack([[1.,2.]])*z+[.5],rowstack([[4.]]))\nposterior,predictive=disintegrate(\"z\",lawof((z=z,y=y)))\noutputs=(prior=logdensityof(lawof(z),[0.,0.]),observed=logdensityof(lawof(y),[1.5]),posterior=logdensityof(posterior(y=[1.5]),[.5,-.25]))";

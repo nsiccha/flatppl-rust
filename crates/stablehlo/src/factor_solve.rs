@@ -1,6 +1,7 @@
 //! Factor solves preserve vector/matrix RHS cells and complex arithmetic.
 
 use super::*;
+use flatppl_core::ScalarType;
 
 type Pair = (Value, Value);
 
@@ -45,8 +46,8 @@ impl Emitter<'_> {
         id: NodeId,
         a: &Pair,
         b: &Pair,
-        lower: &Value,
-        unit_diagonal: &Value,
+        lower: bool,
+        unit_diagonal: bool,
     ) -> Result<Pair, EmitError> {
         let MlirTy::Ranked(adims) = self.cell_ty(&a.0) else {
             return Err(EmitError::at(
@@ -96,13 +97,13 @@ impl Emitter<'_> {
         let axes = self.axes_of(&b.0);
         let arows = self.axis_indices(&a.0, batch);
         let acols = self.axis_indices(&a.0, batch + 1);
-        let below = self.compare("GE", &arows, &acols);
-        let above = self.compare("LE", &arows, &acols);
-        let triangle = self.select(lower, &below, &above);
+        let triangle = self.compare(if lower { "GE" } else { "LE" }, &arows, &acols);
         let off_diagonal = self.compare("NE", &arows, &acols);
-        let nonunit = self.not(unit_diagonal);
-        let used = self.or(&nonunit, &off_diagonal);
-        let used = self.and(&triangle, &used);
+        let used = if unit_diagonal {
+            self.and(&triangle, &off_diagonal)
+        } else {
+            triangle
+        };
         let zeros = self.constant_like(0.0, &a.0);
         let used_a = (
             self.select(&used, &a.0, &zeros),
@@ -112,6 +113,43 @@ impl Emitter<'_> {
         let finite_b = self.finite_matrix_parts(&b);
         let domain = self.and(&finite_a, &finite_b);
         self.record_runtime_error(&domain, 12);
+        // A real factor needs no complex pivot scaling. Keep the same domain
+        // and singularity checks, including the ignored unit diagonal.
+        let real = matches!(
+            self.type_of(id),
+            Some(Type::Array { elem, .. }) if matches!(elem.as_ref(), Type::Scalar(ScalarType::Real))
+        );
+        if real {
+            let (factor, valid) = if unit_diagonal {
+                let one = self.scalar(1.0);
+                (self.select(&off_diagonal, &a.0, &one), domain)
+            } else {
+                let nonzero = self.compare("NE", &a.0, &zeros);
+                let pivot = self.or(&off_diagonal, &nonzero);
+                let valid = self.reduce_all(&pivot);
+                self.record_runtime_error(&valid, 4);
+                (a.0, self.and(&domain, &valid))
+            };
+            // Indexed substitution saves CPU dispatch for narrow right-hand
+            // sides. Wider blocks benefit from the native matrix solve.
+            let result = if self.target == crate::Target::Cpu
+                && n > 2
+                && matches!(bdims.as_slice(), [_] | [_, Some(1..=16)])
+            {
+                self.tri_solve_decomposed(&factor, &b.0, lower)
+            } else {
+                self.tri_solve_matrix(&factor, &b.0, false, lower)
+            };
+            let nan = self.scalar(f64::NAN);
+            let re = self.select(&valid, &result, &nan);
+            let re = if vector {
+                self.reshape_cell(&re, MlirTy::Ranked(vec![Some(n)]))
+            } else {
+                re
+            };
+            let im = self.constant_like(0.0, &re);
+            return Ok((re, im));
+        }
         let rows = self.axis_indices(&b.0, batch);
         let zero = self.constant_like(0.0, &b.0);
         let scalar_axes = Axes {
@@ -129,9 +167,12 @@ impl Emitter<'_> {
             MATRIX_UNROLL_LIMIT,
             &[zero.clone(), zero, valid],
             |e, index, state| {
-                let last = e.int_value_const(n as i64 - 1);
-                let backwards = e.sub(&last, index);
-                let k = e.select(lower, index, &backwards);
+                let k = if lower {
+                    index.clone()
+                } else {
+                    let last = e.int_value_const(n as i64 - 1);
+                    e.sub(&last, index)
+                };
                 let row = (
                     e.indexed_matrix_axis(&a.0, &k, 0),
                     e.indexed_matrix_axis(&a.1, &k, 0),
@@ -142,9 +183,7 @@ impl Emitter<'_> {
                 );
                 let indices = e.axis_indices(&row.0, batch);
                 let at_pivot = e.compare("EQ", &indices, &k);
-                let before = e.compare("LT", &indices, &k);
-                let after = e.compare("GT", &indices, &k);
-                let active = e.select(lower, &before, &after);
+                let active = e.compare(if lower { "LT" } else { "GT" }, &indices, &k);
                 let row_zero = e.constant_like(0.0, &row.0);
                 let coefficients = (
                     e.select(&active, &row.0, &row_zero),
@@ -173,8 +212,11 @@ impl Emitter<'_> {
                 let pi = e.reduce_sum_last_axis(&pi);
                 let one = e.scalar(1.0);
                 let zero = e.scalar(0.0);
-                let pr = e.select(unit_diagonal, &one, &pr);
-                let pi = e.select(unit_diagonal, &zero, &pi);
+                let (pr, pi) = if unit_diagonal {
+                    (one.clone(), zero.clone())
+                } else {
+                    (pr, pi)
+                };
                 let abs_r = e.abs(&pr);
                 let abs_i = e.abs(&pi);
                 let scale = e.max(&abs_r, &abs_i);

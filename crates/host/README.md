@@ -65,6 +65,37 @@ column and reuses training levels, contrasts, means and priors. Preparing data
 does not change the training snapshot, and requires its original context.
 The typed `import_formula` and `prepare` methods remain available to Rust callers.
 
+## Reuse work across calls
+
+For a regression with `inputs = (X, y, beta)`, prepare the design and response
+once and vary the coefficients.
+
+```rust
+let fit = context.prepare_likelihood(&query, &["X".into(), "y".into()])?;
+let setup = fit.preparation.compile(&options)?;
+let score = fit.score.compile(&options)?;
+```
+
+Run `setup` with `X` and `y`. Append its results in `fit.summaries` order to
+the remaining score inputs. Check the exported schemas. A data input can
+also occur in an unreduced term and remain an argument of the score.
+
+The same split can hold covariance parameters fixed while a mean varies.
+Recompute the summaries when any prepared input changes. Derivatives of
+`fit.score` hold those summaries fixed. Differentiate the original query
+for derivatives with respect to the prepared inputs.
+
+For independent observation vectors, `context.prepare_mergeable_likelihood`
+also exports a `combine` query. Prepare each nonempty chunk, combining two
+complete sets of summaries at a time, left then right. Use the same query
+and precision for every chunk, varying only the observation lengths.
+Run `score` once on the final summaries so the prior contributes once.
+
+Use `RulePolicy::default().with_evaluations(n).with_table_budget(bytes)`
+with `compile_with_rules` or `compile_source_with_rules` to price lookup
+tables for a known workload. The defaults assume two evaluations per setup
+and allow 256 MiB of new tables per extraction.
+
 ## Batch independent calls
 
 `LoadedModule::compile_batched` accepts a `BatchSpec` from the StableHLO crate.

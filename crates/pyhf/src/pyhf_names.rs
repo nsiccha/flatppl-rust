@@ -23,10 +23,15 @@ pub(crate) fn rename_parameters(doc: &mut PyhfDocument) -> BTreeMap<String, Stri
     used.extend(["flatppl_compat", "hepphys", "likelihood"].map(str::to_owned));
     let mut names = BTreeMap::new();
     for source in declared {
-        if check_binding_name(&source, "pyhf parameter").is_ok() {
+        if !source.starts_with('_') && check_binding_name(&source, "pyhf parameter").is_ok() {
             continue;
         }
-        let base = sanitize_ident(&source);
+        // Imported queries need a public binding even when the source
+        // parameter or its sanitized spelling starts with an underscore.
+        let mut base = sanitize_ident(&source);
+        if base.starts_with('_') {
+            base.insert_str(0, "par");
+        }
         let mut target = base.clone();
         let mut suffix = 2;
         while used.contains(&target) || check_binding_name(&target, "pyhf parameter").is_err() {

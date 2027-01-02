@@ -99,7 +99,7 @@ outputs = logdensityof(reg.BernoulliLogitGLM(X, alpha, beta), [true, false, fals
     )
     .unwrap();
     let printed = flatppl_syntax::print(&lowered);
-    assert_eq!(printed.matches("invlogit.(").count(), 2, "{printed}");
+    assert_eq!(printed.matches("invlogit.(").count(), 1, "{printed}");
     let reparsed = lower(&printed);
     flatppl_determinizer::is_flatpdl(&reparsed).unwrap();
 }

@@ -39,6 +39,19 @@ fn emit(source: &str) -> String {
     .unwrap()
 }
 
+#[test]
+fn fixed_supported_counts_share_the_logit_across_a_row() {
+    let source = "
+logits = elementof(cartpow(reals, 2))
+observed = rowstack([[0, 1, 2], [1, 2, 0]])
+eta = addaxes(logits, 0, 1)
+inputs = logits
+outputs = logdensityof(Binomial.(fill(3, [2, 3]), invlogit.(eta)), observed)
+";
+    let hlo = emit(source);
+    assert!(hlo.lines().any(|line| line.contains("stablehlo.exponential") && line.ends_with("tensor<2x1xf64>")), "{hlo}");
+}
+
 /// The right-hand side defining `ssa`.
 fn definition<'a>(hlo: &'a str, ssa: &str) -> &'a str {
     hlo.lines()

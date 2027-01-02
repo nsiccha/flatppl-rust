@@ -5,6 +5,15 @@ fn emit(source: &str, target: Target) -> String {
 }
 
 fn emit_with_dtype(source: &str, target: Target, dtype: Dtype) -> String {
+    emit_scan(source, target, dtype, true)
+}
+
+fn emit_scan(
+    source: &str,
+    target: Target,
+    dtype: Dtype,
+    restrict_enzyme_compatible: bool,
+) -> String {
     let mut module = flatppl_syntax::parse(source).expect("parse");
     let diagnostics = flatppl_infer::infer(&mut module);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -21,6 +30,7 @@ fn emit_with_dtype(source: &str, target: Target, dtype: Dtype) -> String {
         &EmitOptions {
             dtype,
             target,
+            restrict_enzyme_compatible,
             ..Default::default()
         },
     )
@@ -230,12 +240,145 @@ fn long_elementary_scalar_gpu_scans_widen_and_keep_the_exact_tail() {
 }
 
 #[test]
+fn scalar_record_scans_limit_repeated_math_by_precision() {
+    let source = "input = elementof(cartpow(reals, 82))
+step(s, x) = record(latest = sin(s.latest + x), prior = cos(s.latest))
+states = scan(step, record(latest = 0.3, prior = 1.0), input)
+inputs = input
+total(s) = s.latest + s.prior
+outputs = sum(total.(states))";
+    for (target, dtype, calls) in [
+        (Target::Cpu, Dtype::F32, 1),
+        (Target::Gpu, Dtype::F32, 8 + 2),
+        (Target::Gpu, Dtype::F64, 4 + 2),
+    ] {
+        let ir = emit_with_dtype(source, target, dtype);
+        assert_eq!(ir.matches("stablehlo.sine").count(), calls, "{ir}");
+        assert_eq!(ir.matches("stablehlo.cosine").count(), calls, "{ir}");
+    }
+}
+
+#[test]
+fn terminal_carry_keeps_nested_vector_axes() {
+    let source = "xs = elementof(cartpow(reals,11))\n\
+                  seed = fill(fill(1.0,3),2)\n\
+                  states = scan((s,x) -> s, seed, xs)\n\
+                  inputs = xs\noutputs = sum(sum.(states[11]))";
+    let ir = emit_scan(source, Target::Gpu, Dtype::F64, false);
+    assert!(ir.contains("stablehlo.while"));
+    assert!(!ir.contains("stablehlo.dynamic_update_slice"));
+}
+
+#[test]
+fn tensor_products_batch_only_factors_independent_of_the_carry() {
+    for (step, needs_loop) in [
+        ("fill(x,3) .* s", false),
+        ("s .* (s .+ x)", true),
+        ("s .* fill(get([1.0,2.0],integer(floor(x))),3)", true),
+    ] {
+        let source = format!(
+            "seed = elementof(cartpow(reals,3))\n\
+             xs = elementof(cartpow(reals,11))\n\
+             states = scan((s,x) -> {step}, seed, xs)\n\
+             inputs = (seed,xs)\noutputs = sum(states[3])"
+        );
+        let ir = emit_scan(&source, Target::Gpu, Dtype::F64, false);
+        assert_eq!(ir.contains("stablehlo.while"), needs_loop, "{step}");
+        assert!(emit(&source, Target::Cpu).contains("stablehlo.while"));
+        assert!(emit(&source, Target::Gpu).contains("stablehlo.while"));
+    }
+}
+
+#[test]
+fn compact_gpu_vector_scans_group_steps_for_history_and_terminal_state() {
+    let prefix = "seed = elementof(cartpow(reals,11))\n\
+                  xs = elementof(cartpow(reals,181))\n\
+                  states = scan((s,x) -> tanh.(s .+ x), seed, xs)\n\
+                  inputs = (seed,xs)\n";
+    for (result, history) in [
+        ("sum(states[181])", false),
+        ("sum(states[23]) + sum(states[181])", true),
+    ] {
+        let source = format!("{prefix}outputs = {result}");
+        for (target, steps) in [(Target::Cpu, 1), (Target::Gpu, 8 + 5)] {
+            let ir = emit(&source, target);
+            assert_eq!(ir.matches("stablehlo.tanh").count(), steps, "{ir}");
+        }
+        let ir = emit_scan(&source, Target::Gpu, Dtype::F64, false);
+        assert_eq!(ir.contains("stablehlo.dynamic_update_slice"), history);
+    }
+}
+
+#[test]
+fn gpu_vector_scans_keep_one_copy_of_a_long_gather() {
+    for n in [100, 200] {
+        let source = format!(
+            "days = indicesof(zeros({n}))\n\
+             xs = elementof(cartpow(reals, {n}))\n\
+             seed = elementof(cartpow(reals, 3))\n\
+             step(s, i, data) = tanh.(s .+ sum(data[ifelse.(days .< i, i .- days, 1)]))\n\
+             states = scan(step, seed, days, xs)\n\
+             inputs = (seed, xs)\noutputs = sum(states[{n}])"
+        );
+        let ir = emit_scan(&source, Target::Gpu, Dtype::F64, false);
+        assert_eq!(ir.matches("\"stablehlo.gather\"").count(), 1, "{ir}");
+    }
+}
+
+#[test]
+fn gpu_steps_keep_short_vectors_of_scalars_available_by_component() {
+    let source = "init = elementof(cartpow(reals,2))
+xs = elementof(cartpow(reals,128))
+step(s,t) = s .+ t .* [s[2], -sin(s[1])]
+states = scan(step,init,xs)
+inputs = (init,xs)
+outputs = sum(states[128])";
+    for dtype in [Dtype::F32, Dtype::F64] {
+        for (target, enzyme, split) in [
+            (Target::Gpu, false, true),
+            (Target::Gpu, true, false),
+            (Target::Cpu, false, false),
+        ] {
+            let ir = emit_scan(source, target, dtype, enzyme);
+            assert!(ir.contains("stablehlo.while"), "{ir}");
+            let adds_vectors = ir
+                .lines()
+                .any(|line| line.contains(" = stablehlo.add ") && line.contains("tensor<2xf"));
+            assert_eq!(adds_vectors, !split, "{ir}");
+        }
+    }
+}
+
+#[test]
+fn gpu_steps_keep_fixed_point_updates_in_components() {
+    let source = "init = elementof(cartpow(reals,3))
+rows = elementof(cartpow(cartpow(reals,3),64))
+step(s,i,p) = (s .+ p[i]) .+ (scatter(s[1],3,2) .+ scatter0(s[2],3,0))
+states = scan(step,init,indicesof(rows),rows)
+inputs = (init,rows)
+outputs = sum(states[64])";
+    for (target, enzyme, masks) in [
+        (Target::Gpu, false, false),
+        (Target::Gpu, true, true),
+        (Target::Cpu, false, true),
+    ] {
+        let ir = emit_scan(source, target, Dtype::F64, enzyme);
+        assert!(ir.contains("stablehlo.while"));
+        assert_eq!(ir.contains("stablehlo.select"), masks, "{ir}");
+        let vector_add = ir
+            .lines()
+            .any(|line| line.contains(" = stablehlo.add ") && line.contains("tensor<3xf64>"));
+        assert_eq!(vector_add, masks);
+    }
+}
+
+#[test]
 fn empty_and_large_state_scans_keep_their_existing_lowering() {
     let empty = "seed = elementof(reals)\n\
                  xs = filter(x -> x > 10.0, [1.0,2.0])\n\
                  states = scan((s,x) -> tanh(s+x), seed, xs)\n\
                  inputs = seed\noutputs = sum(states)";
-    let large = "seed = elementof(cartpow(reals,9))\n\
+    let large = "seed = elementof(cartpow(reals,17))\n\
                  xs = elementof(cartpow(reals,35))\n\
                  states = scan((s,x) -> tanh.(s .+ x), seed, xs)\n\
                  inputs = (seed,xs)\noutputs = sum(states[35])";

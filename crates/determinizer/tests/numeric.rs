@@ -597,6 +597,13 @@ fn bounded_rectangle_mass_and_iid_normalizer_require_opt_in() {
             let pir = flatppl_flatpir::write(&output);
             assert_eq!(pir.matches(integral).count(), 1, "{pir}");
             assert!(pir.contains("(%ref self a)"), "live bound: {pir}");
+            // Failed quadrature stays local to the lane. Zero mass still
+            // fails the normalizer check.
+            if query.starts_with("logdensityof") {
+                for check in ["(isfinite ", "(isnan "] {
+                    assert!(pir.contains(check), "{pir}");
+                }
+            }
         }
     }
 }

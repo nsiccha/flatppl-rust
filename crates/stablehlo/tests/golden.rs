@@ -428,8 +428,8 @@ fn binary_scores_keep_proven_logits_through_group_selection() {
                     ..Default::default()
                 },
             );
-            // A sigmoid used by the score always receives -abs(logit). A
-            // sigmoid on the original input would discard a tail again.
+            // Both the portable softplus rule and the emitter's sigmoid
+            // evaluate the small tail at -abs(logit), never at the raw logit.
             let operand = |op: &str, name: &str| {
                 module.lines().find_map(|line| {
                     line.trim()
@@ -438,17 +438,18 @@ fn binary_scores_keep_proven_logits_through_group_selection() {
                         .next()
                 })
             };
-            let mut sigmoids = module
+            let mut tails = module
                 .lines()
                 .filter_map(|line| {
-                    line.split_once(" = stablehlo.logistic ")?
+                    line.split_once(" = stablehlo.logistic ")
+                        .or_else(|| line.split_once(" = stablehlo.exponential "))?
                         .1
                         .split_whitespace()
                         .next()
                 })
                 .peekable();
-            assert!(sigmoids.peek().is_some(), "{source}\n{module}");
-            for z in sigmoids {
+            assert!(tails.peek().is_some(), "{source}\n{module}");
+            for z in tails {
                 assert!(
                     operand("stablehlo.negate", z)
                         .and_then(|magnitude| operand("stablehlo.abs", magnitude))
@@ -943,6 +944,25 @@ fn emitter_matvec_result_type_is_lhs_leading_dim() {
     let mv = e.matvec(&mat, &vec3);
     assert_eq!(mv.ty, MlirTy::Ranked(vec![Some(5)]));
     assert_ne!(mv.ty, vec3.ty);
+}
+
+#[test]
+fn matvec_contracts_the_original_cpu_matrix_without_a_transpose() {
+    let lower = |rows| {
+        let src = format!(
+            "m = elementof(cartpow(reals, [{rows}, 64]))\n\
+             x = elementof(cartpow(reals, {rows}))\n\
+             inputs = (m, x)\noutputs = transpose(m) * x\n"
+        );
+        emit_logdensity(&determinize_abi_roots(&src, &["inputs", "outputs"]))
+    };
+    let ir = lower(128);
+    assert!(!ir.contains("stablehlo.transpose"), "{ir}");
+    assert!(ir.contains("contracting_dims = [0] x [0]"), "{ir}");
+    assert!(ir.contains("-> tensor<64xf32>"), "{ir}");
+    // Keep row dots for skinny matrices and long f32 sums.
+    assert!(lower(1).contains("contracting_dims = [1] x [0]"));
+    assert!(lower(2048).contains("contracting_dims = [1] x [0]"));
 }
 
 /// `matvec` panics rather than mis-lowering when the shapes don't line up
@@ -6214,6 +6234,20 @@ fn emit_sample_dirac_has_expected_structure() {
     assert!(is_delimiter_balanced(&out));
 }
 
+#[test]
+fn repeated_point_draws_keep_the_event_axes_and_key() {
+    for (point, ty) in [("t", "tensor<3xf32>"), ("[t, -t]", "tensor<3x2xf32>")] {
+        let d = determinize_src(&format!(
+            "rng = elementof(rngstates)\nt = elementof(reals)\n\
+             c, next = rand(iid(Dirac({point}), 3), rng)\ninputs = (rng,t)\noutputs = (c,next)"
+        ));
+        let out = emit_sample(&d);
+        assert!(out.contains(&format!("-> ({ty}, tensor<2xui64>)")), "{out}");
+        assert!(!out.contains("rng_bit_generator"), "{out}");
+        assert!(out.contains(", %key :"), "{out}");
+    }
+}
+
 /// Freeze the exact emitted text: any drift (op count, ordering, key-threading)
 /// must be a deliberate, reviewed change to this golden file.
 #[test]
@@ -9229,24 +9263,6 @@ fn determinize_abi_roots_with_options(
     .expect("must determinize, not refuse")
 }
 
-/// The determiniser's refusal reason for a model this emitter's guards used to be the only
-/// gate for. `infer` must still be clean — a refusal that inference had already reported
-/// would not be the determiniser's.
-fn determinize_err(src: &str) -> String {
-    let mut m = flatppl_syntax::parse(src).expect("parse");
-    let diags = flatppl_infer::infer(&mut m);
-    assert!(diags.is_empty(), "infer diagnostics: {diags:?}");
-    let syms: Vec<flatppl_core::Symbol> =
-        ["inputs", "outputs"].iter().map(|r| m.intern(r)).collect();
-    flatppl_determinizer::determinize_with_roots(
-        &m,
-        &flatppl_infer::ModuleBundle::new(),
-        Some(&syms),
-    )
-    .expect_err("must refuse in the determiniser, not reach the emitter")
-    .reason
-}
-
 const ABI_TWO_OUTPUT_SRC: &str = "\
 a = elementof(reals)
 b = elementof(reals)
@@ -11538,7 +11554,7 @@ outputs = lp
 /// divisor, and §06 requires `scale` to be value-compatible with the variate of `m`.
 /// The branch now refuses, so this model no longer reaches the emitter at all.
 #[test]
-fn determinize_refuses_a_scalar_variate_locscale_with_a_vector_scale() {
+fn infer_refuses_a_scalar_variate_locscale_with_a_vector_scale() {
     let src = "\
 sc = elementof(cartpow(posreals, 3))
 m0 = locscale(Normal(mu = 0.0, sigma = 1.0), 1.0, sc)
@@ -11546,7 +11562,7 @@ lp = logdensityof(lawof(record(y = draw(m0))), record(y = 0.5))
 inputs = (sc)
 outputs = lp
 ";
-    let err = determinize_err(src);
+    let err = infer_refusal(src);
     assert!(
         err.contains("locscale over a scalar variate requires a scalar scale")
             && err.contains("a vector"),

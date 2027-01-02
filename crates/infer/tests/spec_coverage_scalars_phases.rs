@@ -84,6 +84,11 @@ fn boolean_in_arithmetic_promotes_to_integer() {
         "true+true add must be integer; got: {line}"
     );
 
+    for expr in ["neg(true)", "neg([true, false])", "neg.([true, false])"] {
+        let out = ir(&format!("x = {expr}"));
+        assert!(out.contains("(%scalar integer)"), "{expr}: {out}");
+    }
+
     // `3.0 * false` → mul node type is (%scalar real)
     let out = ir("y = 3.0 * false");
     let line = out

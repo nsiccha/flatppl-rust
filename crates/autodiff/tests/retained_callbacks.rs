@@ -27,6 +27,19 @@ fn check_transforms(source: &str, inputs: &[&str]) {
 }
 
 #[test]
+fn shared_parameters_keep_iid_scores_together() {
+    for law in ["Binomial(n, p)", "Poisson(n * p)"] {
+        let module = lower(&format!(
+            "p = elementof(unitinterval)\n\
+             score(n,p) = logdensityof(iid({law},3),[0,2,1])\n\
+             inputs = p\noutputs = sum(score.([1,2,4],p))"
+        ));
+        let text = flatppl_syntax::print(&gradient(&module, &["p"]).unwrap());
+        assert_eq!(text.matches("builtin_logdensityof").count(), 1, "{text}");
+    }
+}
+
+#[test]
 fn differentiates_iid_truncated_normal_with_scalar_captures() {
     let source = "
 mu = elementof(reals)
@@ -49,6 +62,22 @@ outputs = logdensityof(likelihood, record(mu = mu, sigma = sigma))
     };
     let module = determinize_query_with_options(&surface, &ModuleBundle::new(), &options).unwrap();
     assert!(gradient(&module, &["mu", "sigma"]).is_ok());
+
+    // Both serialized formats retain log CDFs but expand the difference.
+    let portable = flatppl_determinizer::LoweringOptions {
+        retain_standard_functions: &[flatppl_core::MemberId::SpecialFunctions(
+            flatppl_core::member::members::SpecialFunctions::LogNdtr,
+        )],
+        ..Default::default()
+    };
+    let module = flatppl_determinizer::determinize_with_options(
+        &surface,
+        &ModuleBundle::new(),
+        None,
+        &portable,
+    )
+    .unwrap();
+    check_transforms(&flatppl_syntax::print(&module), &["mu", "sigma"]);
 }
 
 #[test]
@@ -174,18 +203,57 @@ outputs = sum(sums .* sums) + sum(peaks .* peaks)
 }
 
 #[test]
+fn nested_sums_keep_a_single_matrix_of_contributions() {
+    let source = "
+means = elementof(cartpow(reals, 3))
+points = elementof(cartpow(cartpow(reals, 16), 3))
+quadratic(x, m) = -((x - m)^2)
+row(xs, m) = sum(quadratic.(xs, m))
+inputs = (points, means)
+outputs = sum(row.(points, means))
+";
+    check_transforms(source, &["points", "means"]);
+    let module = lower(source);
+    let text = flatppl_syntax::print(&gradient(&module, &["points", "means"]).unwrap());
+    assert!(text.contains("aggregate(sum,"), "{text}");
+    assert!(text.contains("rowstack(points)"), "{text}");
+}
+
+#[test]
 fn differentiates_nested_fixed_event_callbacks() {
-    check_transforms(
-        "
-means = elementof(cartpow(reals, 2))
+    for width in [2, 3, 24] {
+        let source = format!(
+            "
+means = elementof(cartpow(reals, {width}))
 points = elementof(cartpow(reals, 4))
 quadratic(x, m) = -((x - m)^2)
 mixture(x, m) = logsumexp(quadratic.(x, m))
 inputs = (points, means)
 outputs = sum(mixture.(points, [means]))
-",
-        &["points", "means"],
-    );
+"
+        );
+        let inputs = &["points", "means"];
+        check_transforms(&source, inputs);
+        let text = flatppl_syntax::print(&gradient(&lower(&source), inputs).unwrap());
+        assert_eq!(text.contains("aggregate(maximum,"), width == 24, "{text}");
+        assert_eq!(text.matches("log1p.(").count(), 1, "{text}");
+    }
+}
+
+#[test]
+fn wide_logsumexp_broadcasts_a_shared_vector_over_observations() {
+    let source = "
+means = elementof(cartpow(reals, 24))
+points = elementof(cartpow(reals, 4))
+score(y, m) = logsumexp(-0.5 .* (y .- m) .^ 2)
+inputs = (points, means)
+outputs = sum(score.(points, [means]))
+";
+    let inputs = &["points", "means"];
+    check_transforms(source, inputs);
+    let text = flatppl_syntax::print(&gradient(&lower(source), inputs).unwrap());
+    assert!(text.contains("aggregate(maximum,"), "{text}");
+    assert!(!text.contains("colstack("), "{text}");
 }
 
 const PROBABILITY_SCAN: &str = "

@@ -287,7 +287,13 @@ impl Emitter<'_> {
 
     /// DLMF 8.17.7 with its leading one excluded from the series. The
     /// log-gamma increment is factored by a before it can round away Q.
-    fn small_beta_logs(&mut self, a: &Value, b: &Value, x: &Value) -> (Value, Value, Value) {
+    fn small_beta_logs(
+        &mut self,
+        a: &Value,
+        b: &Value,
+        x: &Value,
+        active: &Value,
+    ) -> (Value, Value, Value) {
         let one = self.constant_like(1.0, x);
         let zero = self.constant_like(0.0, x);
         let shifted = self.compare("LT", b, &one);
@@ -326,7 +332,7 @@ impl Emitter<'_> {
         let log_ratio = self.select(&ordered, &log_ratio_near, &log_ratio_far);
         let log_ratio = self.select(&shifted, &log_ratio, &zero);
         let tolerance = self.scalar(self.ratio_tolerance());
-        let budget = self.constant_like(256.0, x);
+        let budget = self.selected_terms(256, active);
         let state = self.special_loop(
             256,
             &budget,
@@ -705,7 +711,10 @@ impl Emitter<'_> {
         let use_wide_temme = self.and(&very_large, &wide);
         let use_temme = self.or(&use_temme, &use_wide_temme);
         let small_shape = self.compare("LT", &actual_a, &half);
-        let small_argument = self.compare("LE", &actual_x, &one);
+        // Just above one the upper fraction can exhaust its budget for small shapes.
+        // At x = 1.5 the first omitted term of the alternating sum is below 2.3e-33.
+        let small_limit = self.scalar(1.5);
+        let small_argument = self.compare("LE", &actual_x, &small_limit);
         let positive_argument = self.compare("GT", &actual_x, &zero);
         let use_small = self.and(&small_shape, &small_argument);
         let use_small = self.and(&use_small, &positive_argument);
@@ -726,7 +735,7 @@ impl Emitter<'_> {
         let series_budget = self.add(&series_budget, &sixty_four);
         let maximum = self.scalar(256.0);
         let series_budget = self.min(&series_budget, &maximum);
-        let series = self.special_loop(
+        let series = self.convergent_loop(
             256,
             &series_budget,
             &[initial.clone(), initial, zero.clone()],
@@ -952,7 +961,8 @@ impl Emitter<'_> {
         let sixty_four = self.scalar(64.0);
         let series_budget = self.mul(&root_a, &twelve);
         let series_budget = self.add(&series_budget, &sixty_four);
-        let series = self.special_loop(
+        let skip_series = self.convert(&use_fraction, ElemKind::Real);
+        let series = self.convergent_loop(
             4096,
             &series_budget,
             &[
@@ -960,7 +970,7 @@ impl Emitter<'_> {
                 one.clone(),
                 zero.clone(),
                 zero.clone(),
-                zero.clone(),
+                skip_series,
             ],
             |e, index, state| {
                 let n = e.convert(index, ElemKind::Real);
@@ -1025,7 +1035,9 @@ impl Emitter<'_> {
         let fraction_budget = self.add(&fraction_budget, &sixty_four);
         let big = self.scalar(4503599627370496.0);
         let big_inverse = self.scalar(1.0 / 4503599627370496.0);
-        let fraction = self.special_loop(
+        let skip_fraction = self.not(&use_fraction);
+        let skip_fraction = self.convert(&skip_fraction, ElemKind::Real);
+        let fraction = self.convergent_loop(
             640,
             &fraction_budget,
             &[
@@ -1041,7 +1053,7 @@ impl Emitter<'_> {
                 dq1,
                 ans,
                 dans,
-                zero.clone(),
+                skip_fraction,
             ],
             |e, index, state| {
                 let [y, z, p2, q2, p1, q1, dp2, dq2, dp1, dq1, ans, dans, flag] = state else {
@@ -1149,7 +1161,7 @@ impl Emitter<'_> {
     // the tiny first shape. The reflected branch ensures z <= 0.501 and
     // r*z <= 1.001, so 96 terms suffice, even at integer r where the value
     // series terminates but its derivative continues.
-    fn small_beta_score_r(&mut self, l: &Value, r: &Value, z: &Value) -> Value {
+    fn small_beta_score_r(&mut self, l: &Value, r: &Value, z: &Value, active: &Value) -> Value {
         let one = self.constant_like(1.0, z);
         let zero = self.constant_like(0.0, z);
         let shifted = self.compare("LT", r, &one);
@@ -1169,7 +1181,7 @@ impl Emitter<'_> {
         let shift = self.div(l, &total);
         let shift = self.div(&shift, r);
         let shift = self.select(&shifted, &shift, &zero);
-        let budget = self.scalar(96.0);
+        let budget = self.selected_terms(96, active);
         let state = self.special_loop(
             96,
             &budget,
@@ -1274,7 +1286,7 @@ impl Emitter<'_> {
         let maximum = self.scalar(4096.0);
         let budget = self.min(&budget, &maximum);
         // C, D, H, their logarithmic derivatives, and a done flag.
-        let state = self.special_loop(
+        let state = self.convergent_loop(
             4096,
             &budget,
             &[one.clone(), d, h, zero.clone(), log_d, log_h, zero.clone()],
@@ -1379,7 +1391,7 @@ impl Emitter<'_> {
         let small_l = self.select(&small, &left, &threshold);
         let small_r = self.select(&small, &right, &one);
         let small_z = self.select(&small, &z, &half);
-        let series = self.small_beta_score_r(&small_l, &small_r, &small_z);
+        let series = self.small_beta_score_r(&small_l, &small_r, &small_z, &small);
         let score = self.select(&small, &series, &score);
         let slope = self.mul(&j, &score);
         let negative = self.neg(&slope);
@@ -1463,7 +1475,7 @@ impl Emitter<'_> {
         let sixty_four = self.scalar(64.0);
         let budget = self.mul(&fourth_root, &sixteen);
         let budget = self.add(&budget, &sixty_four);
-        let state = self.special_loop(
+        let state = self.convergent_loop(
             4096,
             &budget,
             &[one.clone(), initial.clone(), initial, zero.clone()],
@@ -1517,7 +1529,7 @@ impl Emitter<'_> {
         let small_x = self.scalar(0.25);
         let small_x = self.select(&use_small, &z, &small_x);
         let (small_log_p, small_log_q, small_done) =
-            self.small_beta_logs(&small_a, &small_b, &small_x);
+            self.small_beta_logs(&small_a, &small_b, &small_x, &use_small);
         let log_value = self.select(&use_small, &small_log_p, &log_value);
         let (tail, complement) = if logarithmic {
             let direct_complement = self.special_log1mexp(&log_value);

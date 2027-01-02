@@ -1014,8 +1014,59 @@ impl Emitter<'_> {
         self.select(&valid, &value, &nan)
     }
 
+    // I_0 and I_1 occur together in the von Mises score. Their derivatives
+    // also use I_{-1} and I_2. For these fixed integer orders I_{-n} = I_n.
+    fn scaled_i_low_order(&mut self, n: f64, x: &Value) -> Value {
+        // At the split the first omitted terms for both polynomials are
+        // below the target relative precision. They decrease away from it.
+        let (cut, degree, tail) = match self.dtype {
+            Dtype::F32 => (12.0, 19, 10),
+            Dtype::F64 => (24.0, 40, 22),
+        };
+        // DLMF 10.25.2 in (x/16)^2. All terms have the same sign.
+        // Keep both polynomials in range even on the inactive branch.
+        let split = self.scalar(cut);
+        let small = self.compare("LE", x, &split);
+        let lo = self.select(&small, x, &split);
+        let hi = self.select(&small, &split, x);
+        let mut a = [1.0; 41];
+        for i in 1..=degree {
+            let k = i as f64;
+            a[i] = a[i - 1] * (64.0 / (k * (k + n)));
+        }
+        let scale = self.scalar(1.0 / 16.0);
+        let z = self.mul(&lo, &scale);
+        let z = self.mul(&z, &z);
+        let mut series = crate::registry::horner(self, &z, &a[..=degree]);
+        for i in 1..=n as usize {
+            let factor = self.scalar(0.5 / i as f64);
+            let factor = self.mul(&factor, &lo);
+            series = self.mul(&series, &factor);
+        }
+        let negative = self.neg(&lo);
+        let decay = self.exp(&negative);
+        let series = self.mul(&decay, &series);
+
+        // DLMF 10.40.1, 10.17.1. Cancel exp(x) analytically and avoid
+        // multiplying 2π by x before taking the square root.
+        let mut b = [1.0; 23];
+        for i in 1..=tail {
+            let k = i as f64;
+            b[i] = b[i - 1] * (((2.0 * k - 1.0).powi(2) - 4.0 * n * n) / (8.0 * k));
+        }
+        let one = self.scalar(1.0);
+        let inv = self.div(&one, &hi);
+        let poly = crate::registry::horner(self, &inv, &b[..=tail]);
+        let scale = self.scalar(std::f64::consts::TAU.sqrt().recip());
+        let poly = self.mul(&poly, &scale);
+        let root = self.sqrt(&hi);
+        let asymptotic = self.div(&poly, &root);
+        self.select(&small, &series, &asymptotic)
+    }
+
     pub(super) fn bessel_real(&mut self, member: &str, order: &Value, x: &Value) -> Value {
         let order = self.convert(order, ElemKind::Real);
+        let fixed = self.constant_real(&order).map(f64::abs);
         let x = self.convert(x, ElemKind::Real);
         let (order, x) = self.broadcast_pair(&order, &x);
         let positive = self.abs(&x);
@@ -1028,9 +1079,10 @@ impl Emitter<'_> {
         let safe_x = self.select(&is_positive, &positive, &one);
         let (sinpi, cospi) = self.special_sincospi(&order);
         let reflected_order = self.select(&negative_order, &n, &one);
-        let value = match member {
-            "bessel_k" => self.bessel_tail(&n, &safe_x, 0),
-            "bessel_y" => {
+        let value = match (member, fixed) {
+            ("bessel_i_scaled", Some(v @ (0.0 | 1.0 | 2.0))) => self.scaled_i_low_order(v, &safe_x),
+            ("bessel_k", _) => self.bessel_tail(&n, &safe_x, 0),
+            ("bessel_y", _) => {
                 let base = self.bessel_positive_y(&n, &safe_x);
                 let j = self.bessel_positive_j(&n, &safe_x);
                 let c = self.mul(&cospi, &base);
@@ -1038,7 +1090,7 @@ impl Emitter<'_> {
                 let reflected = self.sub(&c, &s);
                 self.select(&negative_order, &reflected, &base)
             }
-            "bessel_i" | "bessel_i_scaled" => {
+            ("bessel_i" | "bessel_i_scaled", _) => {
                 let scaled = member == "bessel_i_scaled";
                 let base = if scaled {
                     let logarithm = self.bessel_positive_i(&n, &safe_x, true, true);

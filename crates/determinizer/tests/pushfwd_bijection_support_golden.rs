@@ -31,6 +31,27 @@ fn gated_density(out: &str) -> String {
 }
 
 #[test]
+fn matching_lattice_images_can_use_the_written_arguments() {
+    for (law, point) in [
+        ("pushfwd(fn(exp(_)), Poisson(2.0))", "exp(1.0)"),
+        (
+            "pushfwd(fn(log(_)), pushfwd(fn(_ + 1.0), Poisson(2.0)))",
+            "log(3.0)",
+        ),
+    ] {
+        let src = format!("y = {point}\nlp = logdensityof({law}, y)");
+        let out = pir(&src);
+        assert!(
+            out.contains("(isfinite ") && out.contains("(iszero "),
+            "{out}"
+        );
+        // A runtime input can override its binding, even a fixed one.
+        let runtime = pir(&format!("{src}\ninputs = y\noutputs = lp"));
+        assert!(!runtime.contains("(isfinite "), "{runtime}");
+    }
+}
+
+#[test]
 fn pushfwd_log_over_positive_support_lowers() {
     // `Exponential` has POSITIVE (a.e.) support. Its inferred support is
     // `nonnegreals` (`Exponential` ≡ `Gamma(shape = 1)`); the base is continuous,

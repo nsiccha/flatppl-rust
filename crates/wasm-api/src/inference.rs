@@ -307,8 +307,22 @@ fn prepare(request: TargetRequest) -> Result<Prepared, Failure> {
             .rhs,
         )
         .ok_or_else(|| fail("the free coordinate layout is unresolved".into()))?;
-    let mut dimension = 0;
-    let unpack = unpack(&free, free_ty, "q", &mut dimension).map_err(fail)?;
+    // The sampler already supplies a flat vector. An identity gather would
+    // also create a scatter and a literal index for every gradient coordinate.
+    let (unpack, dimension) = match free_ty {
+        Type::Array { elem, shape }
+            if matches!(elem.as_ref(), Type::Scalar(ScalarType::Real))
+                && let [Dim::Static(n)] = **shape
+                && n > 0 =>
+        {
+            ("q".to_owned(), n)
+        }
+        _ => {
+            let mut dimension = 0;
+            let value = unpack(&free, free_ty, "q", &mut dimension).map_err(fail)?;
+            (value, dimension)
+        }
+    };
     let pack = pack(&free, free_ty, "__free", raw.then_some(&domain)).map_err(fail)?;
 
     let volume = if mle {

@@ -462,8 +462,10 @@ impl Emitter<'_> {
             results.push((call.id, self.pyhf_reduce(&samples, 0, false)));
             offset = end;
         }
-        self.memo.extend(results);
-        Ok(self.memo[&id].clone())
+        for (node, value) in results {
+            self.memo.insert(node, value);
+        }
+        Ok(self.memo.get(&id).expect("grouped yield").clone())
     }
 
     /// A sample's nominal plus its shift rows.
@@ -831,7 +833,7 @@ impl Emitter<'_> {
             let view = self.reshape_axes(&block, MlirTy::Ranked(cell), axes);
             self.memo.insert(call.id, view);
         }
-        Ok(self.memo[&id].clone())
+        Ok(self.memo.get(&id).expect("grouped interpolation").clone())
     }
 
     /// HistFactory code4p returns the additive shift, not the shifted template.

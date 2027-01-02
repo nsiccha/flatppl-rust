@@ -29,6 +29,106 @@ fn determinize_lowers_a_gaussian_to_stdout() {
     );
 }
 
+#[test]
+fn determinize_preserves_normal_interval_tails_in_both_formats() {
+    let dir = common::Scratch::new("interval-tail");
+    let input = dir.path("score.flatppl");
+    std::fs::write(
+        &input,
+        "p = elementof(reals)\ninputs = p\n\
+         outputs = logdensityof(normalize(truncate(Normal(0.0, 1.0), \
+         interval(p, p + 1.0))), p + 0.5)\n",
+    )
+    .unwrap();
+    // At p = 20 even binary64 rounds both ordinary CDFs to one.
+    for form in ["flatppl", "flatpir"] {
+        let out = flatppl()
+            .args(["determinize", "--emit", form])
+            .arg(&input)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("log_ndtr"), "{text}");
+        if form == "flatpir" {
+            let pir = dir.path("score.flatpir");
+            std::fs::write(&pir, text).unwrap();
+            let converted = flatppl()
+                .arg("convert")
+                .arg(&pir)
+                .arg(dir.path("roundtrip.flatppl"))
+                .output()
+                .unwrap();
+            let diagnostics = String::from_utf8_lossy(&converted.stderr);
+            assert!(converted.status.success(), "{diagnostics}");
+            assert!(!diagnostics.contains("unused-binding"), "{diagnostics}");
+        }
+    }
+}
+
+#[test]
+fn determinize_reflects_tails_in_the_base_coordinate() {
+    let dir = common::Scratch::new("log-tail");
+    let input = dir.path("score.flatppl");
+    for (law, point, bounds, cdf) in [
+        (
+            "LogNormal",
+            "exp(p + 0.5)",
+            "exp(p), exp(p + 1.0)",
+            "log_ndtr",
+        ),
+        ("Logistic", "p + 0.5", "p, p + 1.0", "softplus"),
+    ] {
+        std::fs::write(&input, format!(
+            "p = elementof(reals)\ninputs = p\n\
+             outputs = logdensityof(normalize(truncate({law}(0.0, 1.0), interval({bounds}))), {point})\n"
+        )).unwrap();
+        let out = flatppl().arg("determinize").arg(&input).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains(cdf), "{text}");
+        assert!(text.contains("log1mexp"), "{text}");
+    }
+}
+
+#[test]
+fn binned_interval_mass_shares_the_endpoint_work_within_each_callback() {
+    let dir = common::Scratch::new("binned-tail");
+    let input = dir.path("score.flatppl");
+    std::fs::write(
+        &input,
+        "mu = elementof(reals)\nsigma = elementof(posreals)\nedge = elementof(posreals)\n\
+         M = weighted(5.0, normalize(truncate(Normal(mu, sigma), interval(-0.5, edge))))\n\
+         inputs = (mu, sigma, edge)\n\
+         outputs = logdensityof(BinnedPoissonProcess([-2,-1,0,1], M), [0,0,2])\n",
+    )
+    .unwrap();
+    for form in ["flatppl", "flatpir"] {
+        let out = flatppl()
+            .args(["determinize", "--emit", form])
+            .arg(&input)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        // Two endpoints per interval, once for the bin and once for the normalizer.
+        let calls = text.matches("log_ndtr").count();
+        assert!((1..=4).contains(&calls), "{form}: {calls} log CDF calls");
+    }
+}
+
 /// `densityof` has no dedicated `builtin_*` primitive (§07 lists six
 /// `builtin_*`, only `builtin_logdensityof` for density); it lowers as
 /// `exp(<the logdensityof lowering>)` (§06). Self-contained CLI-corpus
