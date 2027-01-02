@@ -193,7 +193,10 @@ fn fixed_normal_design_groups_repeated_instrument_calibrations()
     }
     let query = context.parse(&calibrations(4, 13, "a,b,s,readings"), None, None)?;
     let report = context.analyze_query(&query, &["readings".into()], true, true)?;
-    assert!(report.preparation_refusal.is_some());
+    assert!(report.preparation_refusal.is_none());
+    assert!(report.reductions.decisions.iter().any(
+        |d| matches!(&d.outcome, ReductionOutcome::Reduced {partition:Some(p), ..} if p.groups==13)
+    ));
     Ok(())
 }
 
@@ -276,6 +279,124 @@ fn nonlinear_gaussian_groups_must_compress_the_observations()
                 .preparation
                 .is_some(),
             expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn logistic_design_prepares_the_outcome_sign_before_the_product()
+-> Result<(), Box<dyn std::error::Error>> {
+    use flatppl_host::DerivativeMode;
+    let mut context = Context::default();
+    for (eta, x, y, summaries) in [
+        ("X * b", "reals", "booleans", 1),
+        ("a .+ X * b", "reals", "booleans", 1),
+        ("X * b .+ a", "reals", "integers", 2),
+        ("X * b", "integers", "booleans", 1),
+        ("a .+ X * b", "integers", "integers", 3),
+    ] {
+        let intercept = eta.contains('a');
+        let inputs = if intercept { "(X,y,a,b)" } else { "(X,y,b)" };
+        let source = format!(
+            "X=external(cartpow({x},[64,3]))\ny=external(cartpow({y},64))\n\
+            a=elementof(reals)\nb=elementof(cartpow(reals,3))\ninputs={inputs}\n\
+            outputs=logdensityof(Bernoulli.(invlogit.({eta})),y)"
+        );
+        let query = context.parse(&source, None, None)?;
+        for live in ["X", "y"] {
+            assert!(context.prepare_likelihood(&query, &[live.into()]).is_err());
+        }
+        let parts = context.prepare_likelihood(&query, &["X".into(), "y".into()])?;
+        assert_eq!(parts.summaries.len(), summaries);
+        let wrt = if intercept {
+            vec!["a".into(), "b".into()]
+        } else {
+            vec!["b".into()]
+        };
+        for dtype in [Dtype::F32, Dtype::F64] {
+            let options = EmitOptions {
+                dtype,
+                ..Default::default()
+            };
+            let prep = parts.preparation.compile(&options)?;
+            assert_eq!(prep.inputs.len(), 2);
+            let steps = [(DerivativeMode::Gradient, wrt.clone())];
+            let score = parts.score.compile_source(&options, None, false, &steps)?;
+            assert!(
+                !score
+                    .inputs
+                    .iter()
+                    .any(|field| matches!(field.name.as_str(), "X" | "y"))
+            );
+            if x == "reals" {
+                assert_eq!(score.runtime_status.unwrap().codes, [9]);
+            }
+            assert!(score.stablehlo.contains("stablehlo.dot_general"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn logistic_design_shares_a_conditioned_response_only_with_the_matching_design()
+-> Result<(), Box<dyn std::error::Error>> {
+    let source = "X=external(cartpow(reals,[13,2]))\nY=external(cartpow(reals,[13,2]))\n\
+        y=external(cartpow(booleans,13))\nu=external(cartpow(booleans,13))\n\
+        b=elementof(cartpow(reals,2))\nc=elementof(cartpow(reals,2))\ninputs=(X,Y,y,u,b,c)\n\
+        f=logdensityof(Bernoulli.(invlogit.(X * b)),y)\n\
+        g=logdensityof(Bernoulli.(invlogit.(X * c)),y)\n\
+        h=logdensityof(Bernoulli.(invlogit.(Y * c)),y)\n\
+        z=logdensityof(Bernoulli.(invlogit.(X * c)),u)\noutputs=f+g";
+    let mut context = Context::default();
+    let data = ["X".into(), "Y".into(), "y".into(), "u".into()];
+    for (out, selected, count) in [("f+g", 3, 1), ("f+h", 3, 2), ("f+z", 3, 1), ("f+z", 4, 2)] {
+        let q = context.parse(
+            &source.replace("outputs=f+g", &format!("outputs={out}")),
+            None,
+            None,
+        )?;
+        let parts = context.prepare_likelihood(&q, &data[..selected])?;
+        assert_eq!(parts.summaries.len(), count);
+        let score = parts.score.compile(&EmitOptions::default())?;
+        assert_eq!(
+            score.inputs.iter().any(|v| v.name == "X"),
+            out == "f+z" && selected == 3
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn logistic_design_leaves_repeated_and_wide_fixed_rows_for_the_glm()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (rows, labels, prepare) in [
+        (
+            "[[1.0,2.0],[3.0,2.0],[5.0,6.0],[7.0,4.0]]",
+            "[1,0,1,1]",
+            true,
+        ),
+        (
+            "[[1.0,2.0],[3.0,2.0],[1.0,2.0],[3.0,2.0]]",
+            "[1,0,1,1]",
+            false,
+        ),
+        ("[[1.0,2.0],[3.0,2.0]]", "[1,0]", false),
+    ] {
+        let q = Context::default().parse(
+            &format!(
+                "reg=standard_module(\"regression\",\"0.1\")\nX=rowstack({rows})\n\
+            a=elementof(reals)\nb=elementof(cartpow(reals,2))\ninputs=(a,b)\n\
+            outputs=logdensityof(reg.BernoulliLogitGLM(X,a,b),{labels})"
+            ),
+            None,
+            None,
+        )?;
+        assert_eq!(
+            q.compile_prepared(&EmitOptions::default())?
+                .preparation
+                .is_some(),
+            prepare
         );
     }
     Ok(())

@@ -359,6 +359,27 @@ impl NativeContext {
         ))
     }
 
+    fn prepare_mergeable_likelihood(
+        &mut self,
+        module: &NativeModule,
+        data_inputs: Vec<String>,
+    ) -> PyResult<(NativeModule, NativeModule, NativeModule, Vec<String>)> {
+        let plan = self
+            .inner
+            .prepare_mergeable_likelihood(&module.inner, &data_inputs)
+            .map_err(error)?;
+        Ok((
+            NativeModule {
+                inner: plan.preparation,
+            },
+            NativeModule {
+                inner: plan.combine,
+            },
+            NativeModule { inner: plan.score },
+            plan.summaries,
+        ))
+    }
+
     fn slice(&mut self, module: &NativeModule, outputs: Vec<String>) -> PyResult<NativeModule> {
         let outputs: Vec<&str> = outputs.iter().map(String::as_str).collect();
         self.inner

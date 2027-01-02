@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[path = "legacy_calculus.rs"]
 mod calculus;
 
-pub fn document_to_module(doc: &Document) -> Result<Module> {
+pub fn document_to_module(doc: &Document, clip_shapes: bool) -> Result<Module> {
     reject_unsupported(doc)?;
 
     let mut m = Module::new();
@@ -53,7 +53,7 @@ pub fn document_to_module(doc: &Document) -> Result<Module> {
     // 2.  Distributions → bindings (relabel with the variate).
     emit_distributions(&mut m, doc, &function_parameters)?;
     // 2b. Native histfactory_dist distributions → channel assembly (pyhf-shared).
-    emit_histfactory_channels(&mut m, doc)?;
+    emit_histfactory_channels(&mut m, doc, clip_shapes)?;
     // 3.  Presets (domains, parameter_points).
     emit_presets(&mut m, doc);
     // 3b. Embedded `data` → `<name> = table(...)` + `<name>_domain = cartprod(...)`.
@@ -1164,10 +1164,11 @@ fn emit_distributions(m: &mut Module, doc: &Document, functions: &FunctionBindin
 
 /// Step 2b: assemble each native `histfactory_dist` into a channel likelihood
 /// via the pyhf-shared assembler. Binds `hepphys` once if any channel is present.
-fn emit_histfactory_channels(m: &mut Module, doc: &Document) -> Result<()> {
+fn emit_histfactory_channels(m: &mut Module, doc: &Document, clip_shapes: bool) -> Result<()> {
     let mut b = Builder::new(m);
     let mut bound_hepphys = false;
     let mut terms = flatppl_pyhf::Terms::default();
+    terms.clip_shapes = clip_shapes;
 
     // Every channel's staterror layout first: a name shared across channels is
     // ONE parameter over the union of their bins, and it is declared while the
@@ -1595,6 +1596,38 @@ fn fold_function(
 #[cfg(test)]
 mod tests {
     use flatppl_syntax::{Syntax, print_with};
+
+    #[test]
+    fn legacy_root_floors_the_combined_shape_before_scaling() {
+        use crate::{Hs3Mode, read_hs3_with};
+        use serde_json::json;
+
+        let mut doc = json!({
+            "metadata":{"hs3_version":"0.2","packages":[{"name":"ROOT"}]},
+            "distributions":[{"name":"ch","type":"histfactory_dist","samples":[
+                {"name":"signal","data":{"contents":[1]},"modifiers":[
+                    {"type":"histosys","parameter":"a","data":{"lo":{"contents":[0]},"hi":{"contents":[2]}}},
+                    {"type":"histosys","parameter":"b","data":{"lo":{"contents":[0]},"hi":{"contents":[3]}}},
+                    {"type":"normfactor","parameter":"mu"}]},
+                {"name":"other","data":{"contents":[5]},"modifiers":[]}]}],
+            "data":[{"name":"obs","type":"binned","contents":[4]}],
+            "likelihoods":[{"name":"L","distributions":["ch"],"data":["obs"]}]
+        });
+        let convert = |d: &serde_json::Value, mode| {
+            let result = read_hs3_with(&d.to_string(), mode).unwrap();
+            print_with(&result.module, Syntax::Minimal)
+        };
+        let text = convert(&doc, Hs3Mode::RootCompatible);
+        assert_eq!(text.matches("broadcast(max,").count(), 1);
+        assert!(
+            text.contains("broadcast(mul, broadcast(max, broadcast(add,"),
+            "{text}"
+        );
+        assert!(!convert(&doc, Hs3Mode::Strict).contains("broadcast(max,"));
+        doc["metadata"] = json!({"hs3_version":"0.2"});
+        assert!(!convert(&doc, Hs3Mode::RootCompatible).contains("broadcast(max,"));
+    }
+
     const MINIMAL: &str = r#"{
       "metadata":{"hs3_version":"0.2"},
       "distributions": [

@@ -241,6 +241,37 @@ fn a_fixed_budget_bounds_special_function_loops() {
 }
 
 #[test]
+fn shape_derivatives_wait_for_all_lanes_but_keep_static_enzyme_bounds() {
+    let m = determinize_abi(&format!(
+        "{SF}\na = external(reals)\nx = external(cartpow(reals, 3))\n\
+         inputs = (a, x)\noutputs = sf.gammainc_grad_a.(a, x)"
+    ));
+    for target in [Target::Cpu, Target::Gpu] {
+        for source_derivative in [true, false] {
+            let opts = EmitOptions {
+                target,
+                source_derivative,
+                ..Default::default()
+            };
+            let ir = flatppl_stablehlo::emit(&m, Mode::LogDensity, &opts).unwrap();
+            let conditions = ir
+                .split("cond {")
+                .skip(1)
+                .map(|r| r.split_once("} do {").unwrap().0)
+                .collect::<Vec<_>>();
+            assert_eq!(conditions.len(), 2);
+            for cond in conditions {
+                assert_eq!(
+                    cond.contains("stablehlo.minimum"),
+                    source_derivative,
+                    "{cond}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn incomplete_gamma_tails_share_one_broadcast_evaluation() {
     let src = format!(
         "{SF}\na = external(reals)\nx = external(cartpow(reals, 3))\ninputs = (a, x)\n\
@@ -403,6 +434,35 @@ fn normal_log_cdf_compacts_only_fixed_infinite_lanes() {
 }
 
 #[test]
+fn interval_integration_keeps_the_declared_result_arity() {
+    let source = "lo = -0.3\nhi = inf\nx = 0.4\ninputs = (lo, hi, x)\n\
+                  outputs = logdensityof(normalize(truncate(Gamma(2, 1.3), interval(lo, hi))), x)";
+    let options = EmitOptions {
+        integration: Some(Default::default()),
+        ..Default::default()
+    };
+    let m = determinize_with(source, &options.lowering_options());
+    let out = flatppl_stablehlo::emit(&m, Mode::LogDensity, &options).unwrap();
+    assert!(!out.contains("flatppl.runtime_status"), "{out}");
+}
+
+#[test]
+fn ordered_truncated_elements_emit_without_quadrature() {
+    for (law, cut) in [
+        ("Gamma(2.0, 1.0)", "interval(0.0, 1.0)"),
+        ("Gamma(2.5, 1.0)", "interval(90.0, 91.0)"),
+        ("Uniform(interval(0.0, 2.0))", "interval(0.05, 0.5)"),
+    ] {
+        let source = format!(
+            "x = elementof(ordered(3))\ninputs = x\n\
+             d = normalize(truncate({law}, {cut}))\n\
+             outputs = logdensityof(tilt(iid(d, 3), Lebesgue(ordered(3))), x)"
+        );
+        emit_with(&source, Mode::LogDensity, Dtype::F64).unwrap();
+    }
+}
+
+#[test]
 fn normal_interval_mass_uses_only_endpoint_cdfs() {
     let source = "\
 mu = elementof(reals)
@@ -485,6 +545,21 @@ fn normal_interval_mass_keeps_cdfs_compact_until_restoring_row_order() {
         "{ir}"
     );
     assert!(!ir.contains("tensor<80xf64>"), "{ir}");
+}
+
+#[test]
+fn fixed_low_orders_of_scaled_i_avoid_iterative_solvers() {
+    for dtype in [Dtype::F32, Dtype::F64] {
+        let source = format!(
+            "{SF}\nx = external(cartpow(reals, 3))\ninputs = x\n\
+             outputs = (real.(sf.bessel_i_scaled.(0, x)), \
+                        real.(sf.bessel_i_scaled.(1.0, x)), \
+                        real.(sf.bessel_i_scaled.(-2.0, x)))"
+        );
+        let ir = emit_with(&source, Mode::LogDensity, dtype).unwrap();
+        assert!(ir.contains("flatppl.runtime_status"));
+        assert!(!ir.contains("stablehlo.while"));
+    }
 }
 
 // Direct tails, logarithms and scaled Bessels must remain live arithmetic with

@@ -60,10 +60,12 @@
 (rewrite (Pullback "softmax" 1 0)
   (MapBinary "mul" (Out) (MapBinary "sub" (Bar) (MathDot (Bar) (Out)))) :ruleset pullbacks)
 (rewrite (Pushforward "softmax" 1 0) (Pullback "softmax" 1 0) :ruleset pullbacks)
+; Both normalizations share the shifted exponentials and their sum. A
+; derivative alone also avoids the round trip through log probabilities.
 (rewrite (Pullback "logsoftmax" 1 0)
-  (MapBinary "sub" (Bar) (MapBinary "mul" (MapUnary "exp" (Out)) (Unary "sum" (Bar)))) :ruleset pullbacks)
+  (MapBinary "sub" (Bar) (MapBinary "mul" (Unary "softmax" (Arg 0)) (Unary "sum" (Bar)))) :ruleset pullbacks)
 (rewrite (Pushforward "logsoftmax" 1 0)
-  (MapBinary "sub" (Bar) (MathDot (Bar) (MapUnary "exp" (Out)))) :ruleset pullbacks)
+  (MapBinary "sub" (Bar) (MathDot (Bar) (Unary "softmax" (Arg 0)))) :ruleset pullbacks)
 (rewrite (Pullback "l2unit" 1 0)
   (MapBinary "divide" (MapBinary "sub" (Bar) (MapBinary "mul" (Out) (MathDot (Out) (Bar))))
     (Unary "l2norm" (Arg 0))) :ruleset pullbacks)

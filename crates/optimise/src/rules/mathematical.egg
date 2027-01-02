@@ -48,6 +48,22 @@
       ((union r (B op x (Integer (- (+ n (+ base base)) (+ k 1))))))
       :ruleset mathematical :name "mathematical.reflect-literal-index")
 
+; §07. Two real scalar updates at the same fixed position share a mask.
+; Preserve the original addition tree even when a whole subtree collapses.
+(relation math-point-add (String))
+(math-point-add "add")
+(math-point-add "broadcast.add")
+(relation math-point-base (String i64))
+(math-point-base "scatter" 1)
+(math-point-base "scatter0" 0)
+(rule ((math-point-add add)
+       (= r (B add (T op x (Integer n) (Integer k)) (T op y (Integer n) (Integer k))))
+       (math-point-base op base) (real-value x) (real-value y)
+       (>= k base) (< (- k base) n))
+      ((let z (B "add" x y)) (real-value z)
+       (union r (T op z (Integer n) (Integer k))))
+      :ruleset mathematical :name "mathematical.sum-same-point")
+
 ; A scalar count is the one-axis written form. The host provides raw integer
 ; vector literals in their written order, including counts that must fail.
 (relation math-written-size (Expr MathDims))

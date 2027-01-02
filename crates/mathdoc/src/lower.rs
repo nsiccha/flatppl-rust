@@ -2006,6 +2006,15 @@ impl<'m> Lowerer<'m> {
         if lens.is_empty() {
             return Broadcast::Plain;
         }
+        // A singleton operand cannot fix the length of an axis that an
+        // unresolved argument may expand at application.
+        if let Some(axes) = self.collection_axes(node) {
+            for (len, axis) in lens.iter_mut().zip(axes) {
+                if matches!(len, AxisLen::Static(1)) {
+                    *len = axis;
+                }
+            }
+        }
         let mut indices: Vec<Math> = shared.map(<[Math]>::to_vec).unwrap_or_default();
         while indices.len() < lens.len() {
             indices.push(self.fresh_index());
@@ -2020,12 +2029,12 @@ impl<'m> Lowerer<'m> {
             .collect();
         let mut args = Vec::new();
         for a in &call.args[1..] {
-            args.push(self.operand(*a, &indices, &axes));
+            args.push(self.operand(*a, &indices));
         }
         let mut kwargs = Vec::new();
         for n in call.named.iter() {
             let name = self.m.resolve(n.name).to_string();
-            let v = self.operand(n.value, &indices, &axes);
+            let v = self.operand(n.value, &indices);
             kwargs.push((name, v));
         }
         let body = self.apply_head(head, args, kwargs);
@@ -2044,17 +2053,14 @@ impl<'m> Lowerer<'m> {
     }
 
     /// A broadcast operand: indexed when it is a collection, itself otherwise.
-    fn operand(&mut self, a: NodeId, indices: &[Math], axes: &[Axis]) -> Math {
+    fn operand(&mut self, a: NodeId, indices: &[Math]) -> Math {
         if !self.is_collection(a) {
             return self.expr(a);
-        }
-        if self.mode.is_none() {
-            return self.indexed(a, indices);
         }
         // A singleton keeps its one valid index even when the result has
         // more rows. This also applies inside a nested broadcast.
         let mut local = indices.to_vec();
-        for (k, (i, axis)) in local.iter_mut().zip(axes).enumerate() {
+        for (k, i) in local.iter_mut().enumerate() {
             let singleton = match self.m.type_of(a) {
                 Some(Type::Array { shape, .. }) => matches!(shape.get(k), Some(Dim::Static(1))),
                 Some(Type::TVector { len, .. } | Type::Table { nrows: len, .. }) => {
@@ -2062,7 +2068,7 @@ impl<'m> Lowerer<'m> {
                 }
                 _ => false,
             };
-            if singleton && axis.len.as_ref() != Some(&Math::int(1)) {
+            if singleton {
                 *i = Math::int(1);
             }
         }

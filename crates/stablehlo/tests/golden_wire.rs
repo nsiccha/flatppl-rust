@@ -464,6 +464,47 @@ fn a_boolean_output_is_typed_i1_end_to_end() {
     }
 }
 
+#[test]
+fn arithmetic_promotes_boolean_operands_before_lowering() {
+    for (expr, kind) in [
+        ("abs(p)", "f32"),
+        ("abs2(p)", "f32"),
+        ("neg(p)", "i32"),
+        ("p + p", "i32"),
+        ("p - p", "i32"),
+        ("p * p", "i32"),
+    ] {
+        let out = emit(&format!(
+            "p = elementof(booleans)\ny = {expr}\ninputs = p\noutputs = y"
+        ));
+        assert!(
+            out.contains(&format!("(tensor<i1>) -> tensor<{kind}>")),
+            "{expr}: {out}"
+        );
+        assert!(
+            out.contains(&format!("-> tensor<{kind}> {{")),
+            "{expr}: {out}"
+        );
+    }
+}
+
+#[test]
+fn a_boolean_scale_has_a_numeric_log_volume() {
+    for law in [
+        "tilt(d, Lebesgue(ordered(3)))",
+        "normalize(truncate(d, ordered(3)))",
+    ] {
+        let out = emit(&format!(
+            "x = elementof(cartpow(reals, 3))\nd = iid(locscale(Normal(0.0, 1.0), 0.0, true), 3)\nlp = logdensityof({law}, x)\ninputs = x\noutputs = lp"
+        ));
+        assert!(
+            !out.lines()
+                .any(|line| line.contains("stablehlo.abs ") && line.ends_with("i1>")),
+            "{out}"
+        );
+    }
+}
+
 /// Boolean inputs and literals need no predicate-producing call wrapper.
 #[test]
 fn boolean_values_gate_connectives() {

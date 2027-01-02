@@ -151,6 +151,8 @@
 (check (= $magnitude-square $square))
 (check (= $vabs-product (B "broadcast.mul" $vector $vector)))
 (check (= $mabs-product (B "broadcast.mul" $matrix $matrix)))
+(fail (check (portable-magnitude $singleton "broadcast.abs" "broadcast.mul" "broadcast.pow")))
+(fail (check (portable-transposable $singleton)))
 (fail (check (= $opaque-square (B "pow" $unknown-shape (Integer 2)))))
 (fail (check (= $matrix-product (B "mul" $matrix $matrix))))
 (fail (check (= $fourth $square)))

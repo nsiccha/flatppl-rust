@@ -1,5 +1,5 @@
-use flatppl_core::BuiltinId;
 use flatppl_core::graph;
+use flatppl_core::{BuiltinId, Dim};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
@@ -170,15 +170,15 @@ impl Template {
         let Some(&variate) = step.args.last() else {
             return Ok(None);
         };
-        let same_shape = tensor::real_axes(&emitter.module, variate)
-            .zip(tensor::real_axes(&emitter.module, step.node))
-            .is_some_and(|(x, out)| x == out);
-        if !same_shape {
+        let Some(axes) = tensor::numeric_axes(&emitter.module, variate) else {
+            return Ok(None);
+        };
+        // A shared observation can have fewer cells than its pointwise score.
+        let elementwise = step.pointwise(&emitter.module);
+        if !elementwise && tensor::real_axes(&emitter.module, step.node) != Some(axes) {
             return Ok(None);
         }
-        let elementwise =
-            tensor::real_axes(&emitter.module, variate).is_some_and(|s| !s.is_empty());
-        let call = if elementwise {
+        let call = if elementwise || !axes.is_empty() {
             tensor::broadcast
         } else {
             graph::call
@@ -221,7 +221,7 @@ impl Template {
             targets: step.targets.clone(),
             broadcast: step.broadcast,
         };
-        // Every slot's contribution has the variate's cells here (same shape as the result).
+        // Mask before reducing shared parameters back to their original shape.
         let contribution = self.instantiate_plain(emitter, &guarded, slot, bar)?;
         let m = &mut emitter.module;
         let zero = real(m, 0.0);
@@ -436,6 +436,55 @@ impl Template {
             ("ArrayPullback", [bar]) => {
                 let bar = self.emit(*bar, emitter, values)?;
                 tensor::array_pullback(emitter, bar, values.step)?
+            }
+            ("CountAtLeast" | "InCategory", [base]) => {
+                let &observed = values.step.args.last()?;
+                let base = self.int(*base)?;
+                let x = emitter.primal(observed);
+                let m = &mut emitter.module;
+                let lower = tensor::int(m, base);
+                let mut inside = tensor::broadcast(m, BuiltinId::Ge, &[x, lower]);
+                // A real observation must also be whole. Integer inputs need
+                // no floating-point conversion, even for large counts.
+                if tensor::real_axes(m, observed).is_some() {
+                    let floor = tensor::broadcast(m, BuiltinId::Floor, &[x]);
+                    let part = tensor::broadcast(m, BuiltinId::Sub, &[x, floor]);
+                    let whole = tensor::broadcast(m, BuiltinId::Iszero, &[part]);
+                    inside = tensor::broadcast(m, BuiltinId::Land, &[inside, whole]);
+                }
+                if head == "InCategory" {
+                    let parameter = values.step.args[0];
+                    let n = match tensor::real_shape(m, parameter) {
+                        Some([Dim::Static(n)] | [_, Dim::Static(n)]) => *n,
+                        _ => tensor::nested_vector(m, parameter)?.1,
+                    };
+                    let upper = tensor::int(m, base + i64::from(n));
+                    let below = tensor::broadcast(m, BuiltinId::Lt, &[x, upper]);
+                    inside = tensor::broadcast(m, BuiltinId::Land, &[inside, below]);
+                }
+                inside
+            }
+            ("CategoryIndex", [fallback, inside]) => {
+                let observed = values.step.args[1];
+                let x = emitter.primal(observed);
+                let fallback = self.int(*fallback)?;
+                let real = tensor::real_axes(&emitter.module, observed).is_some();
+                // Row masks compare labels directly. Any outside integer
+                // already compares unequal to every class.
+                if fallback < 0 && !real {
+                    x
+                } else {
+                    let inside = self.emit(*inside, emitter, values)?;
+                    let m = &mut emitter.module;
+                    let fallback = tensor::int(m, fallback);
+                    let safe = tensor::broadcast(m, BuiltinId::Ifelse, &[inside, x, fallback]);
+                    if real {
+                        let floor = tensor::broadcast(m, BuiltinId::Floor, &[safe]);
+                        tensor::broadcast(m, BuiltinId::Integer, &[floor])
+                    } else {
+                        safe
+                    }
+                }
             }
             ("Scatter", [bar, base]) => {
                 let bar = self.emit(*bar, emitter, values)?;

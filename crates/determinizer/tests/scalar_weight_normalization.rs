@@ -46,6 +46,50 @@ fn constant_weight_cancels_only_under_a_valid_mass_guard() {
 }
 
 #[test]
+fn logit_weights_use_the_link_only_when_the_probability_is_derived() {
+    let source = |inputs: &str| {
+        format!(
+            "x = elementof(reals)\np = invlogit(x)\nq = invlogit(-x)\ninputs = {inputs}\n\
+         m = normalize(superpose(weighted(p, Bernoulli(0.5)), weighted(q, Dirac(0))))\n\
+         outputs = logdensityof(m, 1)"
+        )
+    };
+    let linked = flatppl_syntax::print(&lower(&source("x")));
+    assert!(linked.contains("softplus"), "{linked}");
+    let supplied = flatppl_syntax::print(&lower(&source("(p, q)")));
+    assert!(!supplied.contains("softplus"), "{supplied}");
+    assert!(supplied.contains("log(p)"), "{supplied}");
+    let distinct = source("x")
+        .replace("invlogit(-x)", "1 - p")
+        .replace("Dirac(0)", "Binomial(3, 0.4)")
+        .replace("m, 1", "m, 2");
+    let linked = flatppl_syntax::print(&lower(&distinct));
+    assert!(!linked.contains("log(q)"), "{linked}");
+    // Counting measures can also be evaluated at real-valued points.
+    for s in [
+        source("x").replace("m, 1", "m, 0.0"),
+        source("x").replace("Dirac(0)", "Dirac(0.5)"),
+        source("x")
+            .replace("Dirac(0)", "Dirac(0.5)")
+            .replace("m, 1", "m, 0.5"),
+    ] {
+        let mut model = lower(&s);
+        assert!(flatppl_infer::infer(&mut model).is_empty());
+    }
+}
+
+#[test]
+fn a_kernel_argument_replaces_the_original_logit_weight() {
+    let source = "x = elementof(reals)\np = invlogit(x)\nt = elementof(unitinterval)\n\
+                  m = normalize(superpose(weighted(p, Poisson(0.8)), weighted(1-p, Dirac(0))))\n\
+                  y ~ m\nK = kernelof(y, p)\ninputs = t\noutputs = logdensityof(K(t), 1)";
+    let direct = "t = elementof(unitinterval)\ninputs = t\n\
+                  m = normalize(superpose(weighted(t, Poisson(0.8)), weighted(1-t, Dirac(0))))\n\
+                  outputs = logdensityof(m, 1)";
+    assert_eq!(output(source), output(direct));
+}
+
+#[test]
 fn positive_constant_weight_preserves_sample_and_successor_state() {
     let prefix = "state = rnginit(19)\n";
     for base in ["Normal(2, 3)", "Poisson(2)"] {

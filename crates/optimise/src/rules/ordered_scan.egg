@@ -1,18 +1,19 @@
 (ruleset ordered-scan)
 
-; The emitter supplies an eligible scalar scan and its bounded callback size.
-(relation ordered-scalar-scan (i64 i64))
-; Width 16 has a higher XLA compile cost. Require a longer loop before
-; trading that cost for the additional reduction in the number of groups.
-(relation ordered-group-width (i64 i64))
-(ordered-group-width 8 16)
-(ordered-group-width 16 32)
+; Expanding chains of transcendental operations can cost more than the saved
+; launches. Allow at most two single-precision calls or one double per step.
+; Reserve the largest groups for long arithmetic recurrences.
+(relation ordered-scalar-scan (i64 i64 i64))
+(relation ordered-group-width (i64 i64 i64))
+(ordered-group-width 8 8 2)
+(ordered-group-width 16 32 0)
 
 ; Keep the tail explicit. Its steps contribute to generated code size, not to
 ; the number of launch groups in the loop.
 (relation ordered-block-geometry (i64 i64 i64 i64 i64))
-(rule ((ordered-scalar-scan length nodes)
-       (ordered-group-width width minimum))
+(rule ((ordered-scalar-scan length nodes cost)
+       (ordered-group-width width minimum budget)
+       (<= cost budget))
       ((ordered-block-geometry width (/ length width) (% length width) nodes minimum))
   :ruleset ordered-scan :name "ordered-scan.block-geometry")
 
@@ -23,18 +24,31 @@
       ((ordered-block-choice width))
   :ruleset ordered-scan :name "ordered-scan.choose-width")
 
+; A serial vector loop already emits one step. Charge only the extra copies
+; in the loop and the tail. Short, costly steps can still run in pairs.
+(relation ordered-vector-scan (i64 i64))
+(relation ordered-vector-width (i64 i64))
+(ordered-vector-width 2 16)
+(ordered-vector-width 4 8)
+(ordered-vector-width 8 16)
+(rule ((ordered-vector-scan length nodes)
+       (ordered-vector-width width minimum)
+       (>= (/ length width) minimum)
+       (<= (* (- (+ width (% length width)) 1) nodes) 768))
+      ((ordered-block-choice width))
+  :ruleset ordered-scan :name "ordered-scan.choose-vector-width")
+
 (ruleset ordered-scan-index)
 
-; The emitter proves the sequence has unit positive stride and fits the target
-; integer width. Only an already-unrolled scan can reuse its block counter
-; across several otherwise independent index-vector reads.
+; The emitter proves unit stride in either direction and a fit in the
+; target integer width. A serial loop can use its counter directly.
 (relation ordered-scan-range (i64 i64 i64))
 (relation ordered-scan-width (i64 i64))
 (relation ordered-index-choice (i64 i64))
 (rule ((ordered-scan-range length first last)
        (ordered-scan-width length width)
-       (> width 1)
+       (> width 0)
        (<= width length)
-       (= (- last first) (- length 1)))
+       (= (abs (- last first)) (- length 1)))
       ((ordered-index-choice first last))
   :ruleset ordered-scan-index :name "ordered-scan-index.choose")

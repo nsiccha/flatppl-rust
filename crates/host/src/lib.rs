@@ -17,6 +17,7 @@ mod export;
 mod formula;
 mod incremental;
 mod inspect;
+mod mergeable;
 mod normal_coordinates;
 mod posterior;
 mod readers;
@@ -44,6 +45,7 @@ pub use flatppl_stablehlo::{
 pub use formula::{FormulaModel, FormulaTableSource, PreparedFormulaPrediction};
 pub use incremental::{IncrementalScoreQueries, IncrementalTermQuery, ScoreRevisions, ScoreTicket};
 pub use inspect::{BindingKind, Bound, Domain, DomainField, InputInfo};
+pub use mergeable::MergeableLikelihood;
 pub use normal_coordinates::{
     NormalCoordinateExports, PreparedNormalCoordinate, PreparedNormalCoordinates,
 };

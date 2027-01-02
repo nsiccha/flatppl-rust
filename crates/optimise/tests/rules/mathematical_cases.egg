@@ -138,8 +138,21 @@
 (type-id $transposed-diagonal 6)
 (type-id $extracted-diagonal 1)
 
+(let $p (Leaf 20))
+(let $q (Leaf 21))
+(real-value $p)
+(real-value $q)
+(let $at-first (T "scatter" $p (Integer 6) (Integer 1)))
+(let $together (B "add" $at-first (T "scatter" $q (Integer 6) (Integer 1))))
+(let $different-points (B "add" $at-first (T "scatter" $q (Integer 6) (Integer 2))))
+(let $past-end (B "add" (T "scatter0" $p (Integer 6) (Integer 6))
+                       (T "scatter0" $q (Integer 6) (Integer 6))))
+
 (run-schedule (saturate mathematical))
 
+(check (= $together (T "scatter" (B "add" $p $q) (Integer 6) (Integer 1))))
+(fail (check (= $different-points $together)))
+(fail (check (= $past-end (T "scatter0" (B "add" $p $q) (Integer 6) (Integer 6)))))
 (check (= $same-matrix $m))
 (check (= $same-cell $cell))
 (check (= $column $v))

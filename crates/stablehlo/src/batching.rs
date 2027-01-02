@@ -3,6 +3,8 @@
 //! array. Nesting survives independently of MLIR's flattened tensor shape.
 
 use super::*;
+use flatppl_core::Idx;
+use flatppl_core::member::members::SpecialFunctions;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Axes {
@@ -96,6 +98,9 @@ impl Emitter<'_> {
         module: &mut Option<Module>,
     ) -> bool {
         let type_of = |id| scope.types.get(&id).or_else(|| self.type_of(id));
+        // A GPU can run one time loop across all host lanes. On CPU the
+        // scalar loop can be faster, particularly for reverse scatters.
+        let gpu = self.target == crate::Target::Gpu && !self.restrict_enzyme_compatible;
         let mut pending = outputs.to_vec();
         let mut seen = HashSet::new();
         while let Some(id) = pending.pop() {
@@ -111,6 +116,21 @@ impl Emitter<'_> {
                     pending.push(self.m.binding(binding).rhs);
                 }
                 Node::Call(call) => {
+                    // The standard unary CHLO operations preserve every lane.
+                    if gpu
+                        && let CallHead::User(callee) = call.head
+                        && matches!(
+                            self.member(callee),
+                            Some(MemberId::SpecialFunctions(
+                                SpecialFunctions::Erf
+                                    | SpecialFunctions::Erfc
+                                    | SpecialFunctions::Digamma
+                            ))
+                        )
+                    {
+                        pending.extend(self.m.node(id).children());
+                        continue;
+                    }
                     let CallHead::Builtin(name) = call.head else {
                         return false;
                     };
@@ -170,16 +190,21 @@ impl Emitter<'_> {
                     // `*` is elementwise when an operand is a scalar. The matrix and
                     // vector products keep the scalar lowering.
                     let is_scalar = |id| matches!(type_of(id), Some(Type::Scalar(_)));
-                    if name == "mul"
+                    if !gpu
+                        && name == "mul"
                         && !is_scalar(id)
                         && !call.args.iter().any(|&operand| is_scalar(operand))
                     {
                         return false;
                     }
-                    if name == "in" && !call.args.first().is_some_and(|&point| is_scalar(point)) {
+                    if !gpu
+                        && name == "in"
+                        && !call.args.first().is_some_and(|&point| is_scalar(point))
+                    {
                         return false;
                     }
-                    if matches!(name, "get" | "get0")
+                    if !gpu
+                        && matches!(name, "get" | "get0")
                         && !call
                             .args
                             .get(1)
@@ -195,6 +220,43 @@ impl Emitter<'_> {
                             self.m.const_ref(kernel)
                                 == Some(ConstRef::Builtin(BuiltinId::Dist(DistId::Cauchy)))
                         })
+                    {
+                        pending.extend(self.m.node(id).children());
+                        continue;
+                    }
+                    if gpu
+                        && matches!(
+                            name,
+                            "array"
+                                | "table"
+                                | "zeros"
+                                | "ones"
+                                | "fill"
+                                | "linspace"
+                                | "reverse"
+                                | "cat"
+                                | "joinblocks"
+                                | "rowstack"
+                                | "addaxes"
+                                | "transpose"
+                                | "scatter"
+                                | "scatter0"
+                                | "conv"
+                                | "crosscorr"
+                                | "cumsum"
+                                | "std"
+                                | "loggamma"
+                                | "invprobit"
+                                | "equal"
+                                | "land"
+                                | "lor"
+                                | "lall"
+                                | "lany"
+                                | "ordered"
+                                | "zerosum"
+                                | "stdsimplex"
+                                | "cartpow"
+                        )
                     {
                         pending.extend(self.m.node(id).children());
                         continue;
@@ -274,6 +336,37 @@ impl Emitter<'_> {
                     }
                     pending.extend(self.m.node(id).children());
                 }
+                Node::Const(name)
+                    if gpu
+                        && matches!(
+                            self.m.resolve(*name),
+                            "reals"
+                                | "posreals"
+                                | "unitinterval"
+                                | "all"
+                                | "pi"
+                                | "Beta"
+                                | "Dirichlet"
+                                | "LogNormal"
+                                | "StudentT"
+                                | "Poisson"
+                                | "NegativeBinomial2"
+                                | "land"
+                                | "lor"
+                                | "ifelse"
+                                | "ge"
+                                | "gt"
+                                | "le"
+                                | "lt"
+                                | "max"
+                                | "iszero"
+                                | "isfinite"
+                                | "isinf"
+                                | "logit"
+                                | "log1p"
+                                | "loggamma"
+                                | "invprobit"
+                        ) => {}
                 Node::Const(name)
                     if !matches!(
                         self.m.resolve(*name),
@@ -997,7 +1090,7 @@ impl Emitter<'_> {
         if let Some((source, indices)) = &selection {
             let mut axes = self.axes_of(&elems[0]);
             axes.layers.insert(0, 1);
-            if let Some(value) = self.gather_input_selection(source, indices, axes) {
+            if let Some(value) = self.assemble_selection(source, indices, axes) {
                 return value;
             }
         }
@@ -1055,33 +1148,72 @@ impl Emitter<'_> {
         value
     }
 
-    /// Coalesce scalar slice stretches, retaining existing selection boundaries.
-    /// Bypassing gathered chunks can inline them into costly downstream fusions.
-    pub(super) fn coalesce_input_slices(&mut self, parts: &[Value], axes: &Axes) -> Vec<Value> {
+    /// Keep gathered chunks intact. Inlining them into later fusions can cost
+    /// more than referring to the existing selection.
+    pub(super) fn coalesce_input_slices(&mut self, mut parts: &[Value], axes: &Axes) -> Vec<Value> {
         let mut output = Vec::with_capacity(parts.len());
-        let mut start = 0;
-        for end in 0..=parts.len() {
-            if end < parts.len()
-                && matches!(
-                    self.selection_producer(&parts[end]),
-                    Some(Pointwise::Slice(..))
-                )
+        while let Some(first) = parts.first() {
+            let is_slice = |v| matches!(self.selection_producer(v), Some(Pointwise::Slice(..)));
+            let is_fill = |v: &Value| {
+                v.ty == first.ty
+                    && matches!(self.selection_producer(v), Some(Pointwise::Broadcast(..)))
+            };
+            let (len, block) = if is_slice(first) {
+                let len = parts.iter().take_while(|v| is_slice(v)).count();
+                let block =
+                    self.static_selections(&parts[..len], true)
+                        .and_then(|(source, indices)| {
+                            self.assemble_selection(&source, &indices, axes.clone())
+                        });
+                (len, block)
+            } else if self.target == crate::Target::Cpu
+                && axes.batch == 0
+                && shape(&first.ty).len() == 1
+                && is_fill(first)
             {
-                continue;
-            }
-            if let Some((source, indices)) = self.static_selections(&parts[start..end], true)
-                && let Some(value) = self.gather_input_selection(&source, &indices, axes.clone())
-            {
+                let len = parts.iter().take_while(|v| is_fill(v)).count();
+                (len, self.repeated_slice(&parts[..len], axes))
+            } else {
+                (1, None)
+            };
+            if let Some(value) = block {
                 output.push(value);
             } else {
-                output.extend_from_slice(&parts[start..end]);
+                output.extend_from_slice(&parts[..len]);
             }
-            if let Some(part) = parts.get(end) {
-                output.push(part.clone());
-            }
-            start = end + 1;
+            parts = &parts[len..];
         }
         output
+    }
+
+    /// Avoid the CPU fusion of many piecewise concatenations. Equal runs of
+    /// adjacent entries expand in a single broadcast along the new inner axis.
+    fn repeated_slice(&mut self, parts: &[Value], axes: &Axes) -> Option<Value> {
+        let scalars = parts
+            .iter()
+            .map(|part| match self.selection_producer(part)? {
+                Pointwise::Broadcast(x, _) if x.ty == MlirTy::Scalar => Some(x.clone()),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let (source, indices) = self.static_selections(&scalars, false)?;
+        if !indices.windows(2).all(|pair| pair[0] + 1 == pair[1]) {
+            return None;
+        }
+        let count = parts.len() as u64;
+        let width = shape(&parts[0].ty)[0]?;
+        let start = indices[0];
+        let section = self.slice(&source, &[start], &[start + count], &[1]);
+        let block = self.broadcast_in_dim(
+            &section,
+            &[0],
+            MlirTy::Ranked(vec![Some(count), Some(width)]),
+        );
+        Some(self.reshape_axes(
+            &block,
+            MlirTy::Ranked(vec![Some(count * width)]),
+            axes.clone(),
+        ))
     }
 
     fn selection_producer(&self, value: &Value) -> Option<&Pointwise> {
@@ -1143,14 +1275,141 @@ impl Emitter<'_> {
         Some((source?, indices))
     }
 
-    /// Assemble input selections directly. Computed sources keep their concat
-    /// boundary, with selection provenance available to explicit reductions.
-    pub(super) fn gather_input_selection(
+    /// Identify a read of one cell of a real vector, including a scalar
+    /// taken from a one-element gather.
+    fn scalar_read(&self, value: &Value) -> Option<(&Value, u64, u64)> {
+        let mut op = self.selection_producer(value)?;
+        loop {
+            let (base, index) = match op {
+                Pointwise::Slice(base, start, end, strides)
+                    if strides == &[1] && start[0].checked_add(1) == Some(end[0]) =>
+                {
+                    (base, start[0])
+                }
+                Pointwise::Gather(base, 0, indices) if indices.len() == 1 => (base, indices[0]),
+                _ => return None,
+            };
+            let [Some(width)] = shape(&base.ty) else {
+                return None;
+            };
+            if self.batch_rank(base) != 0 || index >= *width {
+                return None;
+            }
+            if *width > 1 {
+                return Some((base, index, *width));
+            }
+            op = self.selection_producer(base)?;
+        }
+    }
+
+    /// Reading several short vectors cell by cell creates large GPU fusions.
+    /// Join the sources once and gather in destination order. Keep any sums
+    /// at repeated positions as computed scalars at the end of the pool.
+    fn gather_point_reads(&mut self, values: &[Value]) -> Option<Value> {
+        if self.target != crate::Target::Gpu {
+            return None;
+        }
+        let mut offsets = HashMap::new();
+        let mut parts = Vec::new();
+        let mut indices = Vec::with_capacity(values.len());
+        let mut extra = Vec::new();
+        let mut size = 0u64;
+        for v in values {
+            if let Some((base, index, width)) = self.scalar_read(v) {
+                let offset = *offsets.entry(&base.ssa).or_insert_with(|| {
+                    parts.push(base.clone());
+                    let start = size;
+                    size += width;
+                    start
+                });
+                indices.push(offset + index);
+            } else {
+                extra.push((indices.len(), v.clone()));
+                indices.push(0);
+            }
+            // Skip scattered reads from large arrays and sparsely filled results.
+            if size > 4 * values.len() as u64
+                || extra.len() * 4 > values.len()
+                || parts.len() * 4 > values.len()
+            {
+                return None;
+            }
+        }
+        if matches!(self.dtype, Dtype::F32) && size + extra.len() as u64 > i32::MAX as u64 {
+            return None;
+        }
+        if extra.is_empty() && parts.len() == 1 {
+            return self.gather_selection(&parts[0], &indices);
+        }
+        if !extra.is_empty() {
+            let mut cells = Vec::with_capacity(extra.len());
+            for (position, cell) in extra {
+                indices[position] = size;
+                size += 1;
+                cells.push(cell);
+            }
+            parts.push(self.vector(&cells));
+        }
+        let axes = Axes {
+            batch: 0,
+            layers: vec![1],
+        };
+        let pool = self.concatenate_parts(parts, 0, tensor(vec![Some(size)]), axes);
+        self.gather_selection(&pool, &indices)
+    }
+
+    /// A dense scatter sum can read a different cell of the same computed
+    /// tensor in each update. Gather those cells in destination order, keeping
+    /// the final addition on the original side of each scalar expression.
+    pub(crate) fn gather_point_sums(&mut self, values: &[Value]) -> Option<Value> {
+        if let Some(joined) = self.gather_point_reads(values) {
+            return Some(joined);
+        }
+        let mut left = Vec::with_capacity(values.len());
+        let mut right = Vec::with_capacity(values.len());
+        for v in values {
+            let Pointwise::Binary(op, a, b) = &self.pointwise.get(&v.ssa)?.op else {
+                return None;
+            };
+            if op != "stablehlo.add" {
+                return None;
+            }
+            left.push(a.clone());
+            right.push(b.clone());
+        }
+        if let Some((source, indices)) = self.static_selections(&right, false) {
+            let b = self.gather_selection(&source, &indices)?;
+            let a = self
+                .gather_point_reads(&left)
+                .unwrap_or_else(|| self.vector(&left));
+            return Some(self.add(&a, &b));
+        }
+        let (source, indices) = self.static_selections(&left, false)?;
+        let a = self.gather_selection(&source, &indices)?;
+        let b = self
+            .gather_point_reads(&right)
+            .unwrap_or_else(|| self.vector(&right));
+        Some(self.add(&a, &b))
+    }
+
+    /// Gather from inputs or long vectors of scalar views. Short computed
+    /// selections keep their concat boundary for reduction packing.
+    pub(super) fn assemble_selection(
         &mut self,
         source: &Value,
         indices: &[u64],
         axes: Axes,
     ) -> Option<Value> {
+        let long_vector =
+            !self.restrict_enzyme_compatible && axes.layers == [1] && indices.len() >= 16;
+        if !long_vector && !self.is_input_view(source) {
+            return None;
+        }
+        let gathered = self.gather_selection(source, indices)?;
+        Some(self.axes_view(&gathered, axes))
+    }
+
+    fn is_input_view(&self, source: &Value) -> bool {
         let mut root = source;
         while let Some(pointwise::Producer {
             op: Pointwise::Reshape(input),
@@ -1158,25 +1417,23 @@ impl Emitter<'_> {
         }) = self.pointwise.get(&root.ssa)
         {
             if input.ty != root.ty {
-                return None;
+                return false;
             }
             root = input;
         }
         // Mode builders reserve %argN for ABI inputs. Generated operations and
         // region arguments use numeric names, so bind() alone proves nothing.
-        if !root
-            .ssa
+        root.ssa
             .strip_prefix("%arg")
             .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_digit()))
-        {
-            return None;
-        }
+    }
+
+    fn gather_selection(&mut self, source: &Value, indices: &[u64]) -> Option<Value> {
         let index = self.folded_constant(
             indices.iter().map(|&i| Scalar::Int(i as i64)).collect(),
             tensor(vec![Some(indices.len() as u64)]),
             Axes::default(),
         )?;
-        let gathered = self.gather_axis(source, &index, 0, 0);
-        Some(self.axes_view(&gathered, axes))
+        Some(self.gather_axis(source, &index, 0, 0))
     }
 }

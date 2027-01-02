@@ -145,6 +145,104 @@ fn family_reductions_are_portable_and_the_switch_preserves_the_query_abi() {
 }
 
 #[test]
+fn repeated_pointwise_scores_count_whole_rows() {
+    let rows = "x=[0.0,1.0,1.0,0.0,1.0,0.0,1.0,1.0,0.0,0.0,0.0,0.0]\n\
+                y=[3.0,2.0,2.0,3.0,2.0,3.0,2.0,2.0,2.0,2.0,2.0,2.0]\n\
+                a=elementof(reals)\ninputs=a";
+    for (expr, counts) in [
+        ("exp.((-exp(a)) .* x)", "[7.0, 5.0]"),
+        ("abs.(tanh.(a .* x .- y)) .^ 2", "[3.0, 5.0, 4.0]"),
+    ] {
+        let source = format!("{rows}\nv={expr}\ns=sum(v)\noutputs=1.0 - s");
+        let mut m = lower(&source, false);
+        assert_eq!(
+            flatppl_determinizer::sufficient_statistics(&mut m),
+            1,
+            "{source}"
+        );
+        let text = flatppl_syntax::print(&m);
+        assert!(text.contains(counts), "{text}");
+        assert_eq!(flatppl_determinizer::sufficient_statistics(&mut m), 0);
+    }
+}
+
+#[test]
+fn repeated_matrix_rows_keep_the_whole_predictor_together() {
+    let rows = ["[1.0,2.0]", "[1.0,3.0]", "[1.0,2.0]"].repeat(4);
+    let flat = rows.join(",").replace(['[', ']'], "");
+    let first = ["1.0"; 12].join(",");
+    let second = ["2.0", "3.0", "2.0"].repeat(4).join(",");
+    let offset = ["1.0", "1.0", "2.0"].repeat(4).join(",");
+    for matrix in [
+        format!("rowstack([{}])", rows.join(",")),
+        format!("colstack([[{first}],[{second}]])"),
+        format!("array([{flat}],[12,2],[1,2])"),
+        format!("array([{first},{second}],[12,2],[2,1])"),
+    ] {
+        let source =
+            format!("X={matrix}\nb=elementof(cartpow(reals,2))\na=[{offset}]\ninputs=b\noutputs=");
+        for (expr, counts) in [
+            ("sum(exp.(X*b))", "[8.0, 4.0]"),
+            ("sum(invlogit.(X*b .+ a))", "[4.0, 4.0, 4.0]"),
+            ("sum(softplus.(X*b + a))", "[4.0, 4.0, 4.0]"),
+        ] {
+            let query = format!("{source}{expr}");
+            let mut m = lower(&query, false);
+            assert_eq!(
+                flatppl_determinizer::sufficient_statistics(&mut m),
+                1,
+                "{query}"
+            );
+            let text = flatppl_syntax::print(&m);
+            assert!(text.contains(counts), "{text}");
+            assert_eq!(flatppl_determinizer::sufficient_statistics(&mut m), 0);
+            let mut live = lower(&query.replace("inputs=b", "inputs=(b,X)"), false);
+            assert_eq!(flatppl_determinizer::sufficient_statistics(&mut live), 0);
+        }
+    }
+    // Distinct double-precision rows can round to the same f32 values.
+    let rows = ["[1.0,2.0]", "[1.0,2.00000001]"].repeat(4).join(",");
+    let query = format!(
+        "data=record(X=rowstack([{rows}]))\nb=elementof(cartpow(reals,2))\ninputs=b\noutputs=sum(exp.(data.X*b))"
+    );
+    let text = flatppl_syntax::print(&lower(&query, true));
+    assert!(text.contains("[4.0, 4.0]"), "{text}");
+    for ordinary in [
+        query.replace("inputs=b", "inputs=(b,data)"),
+        query.replace("2.00000001", "1e38"),
+    ] {
+        let mut m = lower(&ordinary, false);
+        assert_eq!(flatppl_determinizer::sufficient_statistics(&mut m), 0);
+    }
+}
+
+#[test]
+fn repeated_scores_respect_other_readers_and_live_columns() {
+    let source = "x=[0.0,1.0,1.0,0.0,1.0,0.0,1.0,1.0]\n\
+                  a=elementof(reals)\nv=exp.(a .* x)\ns=sum(v)";
+    for (inputs, outputs) in [
+        ("(a,x)", "s"),
+        ("a", "(v,s)"),
+        ("a", "s + v[1]"),
+        ("a", "s > 1.0"),
+        ("a", "s - abs(s)"),
+        ("a", "sum(tanh.(a .* x))"),
+        (
+            "a",
+            "sum(exp.(a .* [1e38,-1e38,1e38,-1e38,1e38,-1e38,1e38,-1e38]))",
+        ),
+    ] {
+        let query = format!("{source}\ninputs={inputs}\noutputs={outputs}");
+        let mut m = lower(&query, false);
+        assert_eq!(
+            flatppl_determinizer::sufficient_statistics(&mut m),
+            0,
+            "{query}"
+        );
+    }
+}
+
+#[test]
 fn promoted_group_indices_and_circular_points_never_become_static_guards() {
     for source in [
         "mu=elementof(cartpow(reals,2))\ng=[1,2,1,2]\ny=[1.0,2.0,3.0,4.0]\ninputs=(mu,g)\noutputs=logdensityof(Normal.(mu[g],1.0),y)",
@@ -283,7 +381,7 @@ fn runtime_positive_ranges_and_partition_identity_preserve_ordinary_fallbacks() 
             "interval(.01,10)",
             "g",
             64,
-            131072,
+            2097153,
         ),
     ] {
         let source = format!(
@@ -432,14 +530,6 @@ fn runtime_gaussian_grouping_retains_unproved_or_overflowing_ranges() {
             "interval(-10,10)",
             "interval(0.5,4)",
             "interval(-20,20)",
-            64,
-            131072,
-            "g",
-        ),
-        (
-            "interval(-10,10)",
-            "interval(0.5,4)",
-            "interval(-20,20)",
             3,
             8,
             "h",
@@ -454,6 +544,61 @@ fn runtime_gaussian_grouping_retains_unproved_or_overflowing_ranges() {
             flatppl_flatpir::write(&ordinary),
             flatppl_flatpir::write(&lower(&source, true))
         );
+    }
+}
+
+#[test]
+fn common_normal_scale_pools_the_within_group_energy_for_unbounded_data() {
+    let source = "mu=elementof(cartpow(reals,10))
+        sigma=elementof(posreals)
+        g=external(cartpow(integers,500))
+        y=external(cartpow(reals,500))
+        inputs=(mu,sigma,g,y)
+        outputs=logdensityof(Normal.(mu[g],sigma),y)";
+    let query = lower(source, false);
+    let q = prepare_unpacked(&query, &["g".into(), "y".into()]);
+    assert!(flatppl_syntax::print(&q.preparation).contains("scatter("));
+    assert!(inputs(&q.score).iter().all(|s| s != "g" && s != "y"));
+    assert!(prepare_likelihood(&query, &["y".into()]).is_err());
+}
+
+#[test]
+fn large_partitions_scatter_moments_without_a_group_by_row_mask() {
+    let source = "mu=elementof(cartpow(interval(-10,10),64))
+        sigma=elementof(cartpow(interval(.5,4),64))
+        g=external(cartpow(integers,131072))
+        y=external(cartpow(interval(-20,20),131072))
+        inputs=(mu,sigma,g,y)
+        outputs=logdensityof(Normal.(mu[g],sigma[g]),y)";
+    let q = prepare_unpacked(&lower(source, false), &["g".into(), "y".into()]);
+    assert!(flatppl_syntax::print(&q.preparation).contains("scatter("));
+    assert!(inputs(&q.score).iter().all(|s| s != "g" && s != "y"));
+}
+
+#[test]
+fn grouped_squares_reuse_fixed_rows_but_retain_live_indices() {
+    for location in ["mu[g]", "get0(mu,g)"] {
+        let query = lower(
+            &format!(
+                "mu=elementof(cartpow(reals,80))\ng=external(cartpow(integers,1024))\n\
+             y=external(cartpow(interval(-20,20),1024))\ninputs=(mu,g,y)\n\
+             outputs=sum((y .- {location}) .^ 2)"
+            ),
+            false,
+        );
+        let q = prepare_unpacked(&query, &["g".into(), "y".into()]);
+        assert!(inputs(&q.score).iter().all(|s| s != "g" && s != "y"));
+        assert!(prepare_likelihood(&query, &["y".into()]).is_err());
+        for module in [q.preparation, q.score] {
+            let mut printed = flatppl_syntax::parse(&flatppl_syntax::print(&module)).unwrap();
+            let errors = flatppl_infer::infer(&mut printed);
+            assert!(
+                errors
+                    .iter()
+                    .all(|d| d.severity != flatppl_infer::Severity::Error),
+                "{errors:?}"
+            );
+        }
     }
 }
 
@@ -885,6 +1030,20 @@ fn runtime_setup_requires_explicit_preparation() {
 }
 
 #[test]
+fn nested_preparation_splits_an_existing_response_summary() {
+    let query = lower(
+        "X=elementof(cartpow(reals,[6,2]))\ny=external(cartpow(reals,6))\nb=elementof(reals)\n\
+         inputs=(X,y,b)\noutputs=b*sum((transpose(qr(X).Q)*y).^2)",
+        false,
+    );
+    let fit = prepare_likelihood(&query, &["X".into(), "y".into()]).unwrap();
+    let design = prepare_likelihood(&fit.preparation, &["X".into()]).unwrap();
+    assert_eq!(inputs(&design.preparation), ["X"]);
+    assert_eq!(inputs(&design.score), ["y", &design.summaries[0]]);
+    assert_eq!(inputs(&fit.score), ["b", &fit.summaries[0]]);
+}
+
+#[test]
 fn distinct_regression_designs_keep_distinct_preparation() {
     let source = "a=elementof(reals)\nb=elementof(reals)\nx=external(cartpow(interval(-100,100),5))\nz=external(cartpow(interval(-100,100),5))\ny=external(cartpow(interval(-100,100),5))\ninputs=(a,b,x,z,y)\noutputs=(logdensityof(Normal.(a .* x,1.0),y),logdensityof(Normal.(b .* z,1.0),y))";
     let prepared =
@@ -1088,6 +1247,23 @@ outputs=logdensityof(iid(event_law,6),obs)";
 }
 
 #[test]
+fn a_distinct_prefix_can_still_meet_the_event_reuse_threshold() {
+    for (levels, expected) in [(512, 1), (513, 0), (1024, 0)] {
+        let obs = (0..1024).map(|i| i % levels).collect::<Vec<_>>();
+        let source = format!(
+            "p=elementof(unitinterval)\n\
+             m=normalize(superpose(weighted(p,Geometric(p)),weighted(1-p,Dirac(0))))\n\
+             obs={obs:?}\ninputs=p\noutputs=logdensityof(iid(m,1024),obs)"
+        );
+        let mut m = lower(&source, false);
+        assert_eq!(
+            flatppl_determinizer::sufficient_statistics(&mut m),
+            expected
+        );
+    }
+}
+
+#[test]
 fn a_split_count_keeps_the_final_observation_in_order() {
     // All 31 counts occur three times. One occurrence of the last count can
     // fill the last score lane without adding an out-of-support dummy event.
@@ -1110,4 +1286,240 @@ fn a_split_count_keeps_the_final_observation_in_order() {
             .contains(&format!("obs[[{}]]", indices.join(","))),
         "{reduced}"
     );
+}
+
+#[test]
+fn explicit_squares_prepare_fixed_rows_and_keep_live_coefficients() {
+    let source = "beta=elementof(cartpow(reals,2))
+        a=elementof(reals)
+        X=external(cartpow(interval(-100,100),[64,2]))
+        y=external(cartpow(interval(-100,100),64))
+        inputs=(a,beta,X,y)";
+    for residual in [
+        "sum((y - X*beta) .^ 2)",
+        "sum((y .- exp(a) .- X*beta) .^ 2.0)",
+        "sum(abs2.((a .+ X*beta) - y))",
+    ] {
+        let query = lower(&format!("{source}\noutputs={residual}"), true);
+        assert_eq!(summary_count(&query), 0);
+        let prepared = prepare_likelihood(&query, &["X".into(), "y".into()]).unwrap();
+        assert_eq!(&inputs(&prepared.score)[..2], ["a", "beta"]);
+        assert!(inputs(&prepared.score).iter().all(|s| s != "X" && s != "y"));
+        assert!(flatppl_determinizer::is_flatpdl(&prepared.preparation).is_ok());
+        assert!(flatppl_determinizer::is_flatpdl(&prepared.score).is_ok());
+        assert!(prepare_likelihood(&query, &["y".into()]).is_err());
+    }
+}
+
+#[test]
+fn explicit_squares_center_scalar_locations() {
+    let query = lower(
+        "a=elementof(reals)
+        y=external(cartpow(interval(-1e13,1e13),64))
+        inputs=(a,y)
+        r=y .- a
+        outputs=sum(r .* r)",
+        true,
+    );
+    let prepared = prepare_likelihood(&query, &["y".into()]).unwrap();
+    assert_eq!(inputs(&prepared.score)[0], "a");
+    assert!(inputs(&prepared.score).iter().all(|s| s != "y"));
+    assert!(!flatppl_syntax::print(&prepared.preparation).contains("qr("));
+}
+
+#[test]
+fn explicit_squares_respect_promoted_data_and_other_readers() {
+    let source = "b=elementof(reals)
+        x=[0.0,1.0,2.0,3.0,4.0,5.0]
+        y=[1.0,0.0,3.0,4.0,1.0,2.0]
+        inputs=b
+        outputs=(sum((y - x*b) .^ 2),y)";
+    let mut fixed = lower(source, true);
+    assert!(summary_count(&fixed) > 0);
+    assert_eq!(flatppl_determinizer::sufficient_statistics(&mut fixed), 0);
+    let promoted = source.replace("inputs=b", "inputs=(b,y)");
+    assert_eq!(summary_count(&lower(&promoted, true)), 0);
+    let bounded = promoted.replace(
+        "[1.0,0.0,3.0,4.0,1.0,2.0]",
+        "external(cartpow(interval(-1,5),6))",
+    );
+    let prepared = prepare_likelihood(&lower(&bounded, true), &["y".into()]).unwrap();
+    assert_eq!(&inputs(&prepared.score)[..2], ["b", "y"]);
+}
+
+#[test]
+fn explicit_squares_keep_integer_arithmetic_and_unprofitable_designs() {
+    // Folding the two fixed offsets together first would erase the final one.
+    let shifted = "b=elementof(reals)\nx=ones(64)\ny=fill(1.0e20,64)\ninputs=b\n\
+                   outputs=sum(((y .- x .* b) .+ x) .^ 2)";
+    assert_eq!(summary_count(&lower(shifted, true)), 0);
+    let source = "beta=elementof(integers)
+        x=external(cartpow(integers,64))
+        y=external(cartpow(interval(-1,1),64))
+        inputs=(beta,x,y)
+        outputs=sum((y .- beta .* x) .^ 2)";
+    assert!(prepare_likelihood(&lower(source, true), &["x".into(), "y".into()]).is_err());
+    for (n, p) in [(5, 4), (512, 128)] {
+        let source = format!(
+            "beta=elementof(cartpow(reals,{p}))
+            X=external(cartpow(interval(-1,1),[{n},{p}]))
+            y=external(cartpow(interval(-1,1),{n}))
+            inputs=(beta,X,y)
+            outputs=sum((y - X*beta) .^ 2)"
+        );
+        assert!(prepare_likelihood(&lower(&source, true), &["X".into(), "y".into()]).is_err());
+    }
+}
+
+#[test]
+fn explicit_squares_only_fold_proven_positive_fixed_weights() {
+    let source = "a=elementof(reals)
+        b=elementof(reals)
+        w=external(cartpow(interval(0.1,10),64))
+        x=external(cartpow(interval(-1,1),64))
+        y=external(cartpow(interval(-1,1),64))
+        inputs=(a,b,w,x,y)
+        outputs=sum(w .* ((y .- a .- x .* exp(b)) .^ 2))";
+    let data = ["w".into(), "x".into(), "y".into()];
+    let query = lower(source, true);
+    let prepared = prepare_likelihood(&query, &data).unwrap();
+    assert!(inputs(&prepared.score).iter().all(|s| !data.contains(s)));
+    assert!(flatppl_determinizer::is_flatpdl(&prepared.preparation).is_ok());
+    assert!(prepare_likelihood(&query, &data[1..]).is_err());
+    let unsafe_weights = source.replace("interval(0.1,10)", "interval(0,10)");
+    assert!(prepare_likelihood(&lower(&unsafe_weights, true), &data).is_err());
+}
+
+#[test]
+fn independent_axes_factor_but_a_shared_axis_still_pairs_cells() {
+    let source = "x=elementof(cartpow(interval(1,2),16))\ny=external(cartpow(interval(1,2),16))\ninputs=(x,y)\noutputs=";
+    for expr in [
+        "aggregate(sum,[],x[.i]*y[.j])",
+        "sum(aggregate(sum,[.i],x[.i]*y[.j]))",
+        "sum(addaxes(x,0,1) .* addaxes(y,1,0))",
+        "sum(x * transpose(y))",
+        "sum(broadcast(v -> sum(v .* y),x))",
+        "sum(broadcast((v,w) -> sum(w .* v),x,[y]))",
+    ] {
+        let reduced = lower(&format!("{source}{expr}"), true);
+        let text = flatppl_syntax::print(&reduced);
+        assert!(text.contains("sum(x) * sum(y)"), "{text}");
+    }
+    for expr in [
+        "aggregate(sum,[],x[.i]*y[.i])",
+        "sum(x .* y)",
+        "sum(broadcast(v -> sum(v .* [v,v]),x))",
+    ] {
+        let mut query = lower(&format!("{source}{expr}"), false);
+        assert_eq!(flatppl_determinizer::sufficient_statistics(&mut query), 0);
+    }
+    for domain in ["interval(1e-25,1e-24)", "interval(1e19,1e20)", "reals"] {
+        let inputs = source.replace("interval(1,2)", domain);
+        let mut query = lower(&format!("{inputs}sum(x * transpose(y))"), false);
+        assert_eq!(flatppl_determinizer::sufficient_statistics(&mut query), 0);
+    }
+}
+
+#[test]
+fn repeated_scalar_sums_keep_the_result_type_and_the_live_value() {
+    for (domain, expr, expected) in [
+        ("integers", "sum([x])", "x"),
+        ("reals", "sum(fill(x,512))", "512.0 * x"),
+        ("integers", "sum(fill(x,512))", "512 * x"),
+    ] {
+        let query = lower(
+            &format!("x=elementof({domain})\ninputs=x\noutputs={expr}"),
+            true,
+        );
+        assert!(flatppl_syntax::print(&query).ends_with(&format!("outputs = {expected}")));
+    }
+}
+
+#[test]
+fn interchange_sums_only_the_prepared_matrix_axis() {
+    let source = "a=external(cartpow(interval(1,3),[64,8]))\n\
+        b=elementof(cartpow(interval(-1,1),8))\ninputs=(a,b)\noutputs=";
+    for expr in [
+        "sum(aggregate(sum,[.i],a[.i,.j]*b[.j]))",
+        "aggregate(sum,[],b[.j]*a[.i,.j])",
+        "sum(a .* addaxes(b,1,0))",
+    ] {
+        let query = lower(&format!("{source}{expr}"), false);
+        let parts = prepare_unpacked(&query, &["a".into()]);
+        let signature = inputs(&parts.score);
+        assert_eq!(signature[0], "b");
+        assert_eq!(signature.len(), 2);
+        let text = flatppl_syntax::print(&parts.preparation);
+        assert!(
+            text.contains("aggregate(sum, [") || text.contains("] :="),
+            "{text}"
+        );
+        assert!(prepare_likelihood(&query, &["b".into()]).is_err());
+    }
+}
+
+#[test]
+fn indicators_over_a_label_axis_scatter_only_independent_updates() {
+    let source = "x=external(cartpow(reals,16))\ng=external(cartpow(integers,16))\na=elementof(cartpow(reals,4))\ninputs=(x,g,a)\noutputs=";
+    for expr in [
+        "broadcast(j -> sum(ifelse.(g .== j,x,0.0)),indicesof(a))",
+        "broadcast(j -> sum(j .== g),indicesof0(a))",
+        "broadcast((j,w) -> sum(ifelse.(g .== j,w,0.0)),indicesof(a),[x])",
+    ] {
+        let query = lower(&format!("{source}{expr}"), true);
+        let text = flatppl_syntax::print(&query);
+        assert!(
+            text.contains("scatter") && text.contains("ifelse"),
+            "{text}"
+        );
+        assert_eq!(inputs(&query), ["x", "g", "a"]);
+    }
+    for expr in [
+        "broadcast(j -> sum(ifelse.(g .== j,x .+ j,0.0)),indicesof(a))",
+        "broadcast(j -> sum(g .== j),g)",
+    ] {
+        let mut query = lower(&format!("{source}{expr}"), false);
+        assert_eq!(flatppl_determinizer::sufficient_statistics(&mut query), 0);
+    }
+}
+
+#[test]
+fn a_unit_index_indicator_selects_at_most_one_cell() {
+    for expr in [
+        "sum(ifelse.(indicesof(x) .== j,x,0.0))",
+        "sum(ifelse.(j .== indicesof0(x),x,0.0))",
+        "sum(indicesof(x) .== j)",
+    ] {
+        let source = format!(
+            "x=elementof(cartpow(reals,16))\nj=elementof(integers)\ninputs=(x,j)\noutputs={expr}"
+        );
+        let reduced = lower(&source, true);
+        let text = flatppl_syntax::print(&reduced);
+        assert!(!text.contains("sum(") && text.contains("ifelse("), "{text}");
+        assert_eq!(inputs(&reduced), ["x", "j"]);
+    }
+}
+
+#[test]
+fn adjacent_differences_cancel_only_with_finite_interior_values() {
+    let source = "x=elementof(cartpow(interval(-1,1),8))\ni=indicesof(zeros(7))\n\
+        inputs=x\noutputs=sum(x[i .+ 1] .- x[i])";
+    for form in [
+        source.to_owned(),
+        source.replace("x[i .+ 1] .- x[i]", "x[[2,3,4]] - x[[1,2,3]]"),
+    ] {
+        let reduced = flatppl_syntax::print(&lower(&form, true));
+        assert!(
+            !reduced.contains("sum(") && reduced.contains(" - x[1]"),
+            "{reduced}"
+        );
+    }
+    for unsafe_case in [
+        source.replace("interval(-1,1)", "reals"),
+        source.replace("inputs=x", "inputs=(x,i)"),
+        source.replace("i .+ 1", "i .+ 2"),
+    ] {
+        let mut query = lower(&unsafe_case, false);
+        assert_eq!(flatppl_determinizer::sufficient_statistics(&mut query), 0);
+    }
 }

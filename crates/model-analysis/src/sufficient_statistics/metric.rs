@@ -1081,8 +1081,13 @@ fn observations(
             }
             continue;
         }
-        let f = factor(m, term)
-            .ok_or("Fisher needs independent observed factors. Cannot separate this likelihood.")?;
+        let f = factor(m, term).ok_or_else(|| {
+            if mixtures::components(m, term).is_some() {
+                "Fisher information is unavailable for this mixture likelihood."
+            } else {
+                "Fisher needs independent observed factors. Cannot separate this likelihood."
+            }
+        })?;
         let terms = information(m, &f, &mut dispersion, geometric).ok_or_else(|| {
             format!(
                 "Fisher information is unavailable for this {} likelihood.",

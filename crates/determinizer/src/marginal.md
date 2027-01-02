@@ -874,9 +874,9 @@ For `mu=[1,-2]`, `C=[[2,1],[1,3]]`, `A=[[1,2]]`, `b=[.5]`, `R=[[4]]` and
 `-.5*(log(44*pi)+8/11)`. A plug-in mean would incorrectly keep variance `4`.
 
 Reverse `disintegrate` builds the Gaussian conditional with gain
-`K=C*transpose(A)*inverse(S)` and mean `mu+K*(y-A*mu-b)`. The implementation
-never constructs that inverse. It solves one vector RHS per latent axis and
-stacks the results into `K`. With `B=I-K*A`, it uses Joseph covariance
+`K=C*transpose(A)*inverse(S)` and mean `mu+K*(y-A*mu-b)`. One Cholesky
+factorization of `S` solves `S*transpose(K)=A*C` for all latent axes.
+With `B=I-K*A`, the implementation uses Joseph covariance
 `B*C*transpose(B)+K*R*transpose(K)` rather than subtracting nearly equal
 covariances. Expanding this expression and using `K*S=C*transpose(A)` gives
 `C-C*transpose(A)*inverse(S)*A*C`, the Gaussian conditional covariance.
@@ -887,8 +887,8 @@ The conditional is a native `MvNormal`, supporting density and explicit-state
 sampling. Its covariance retains the original component checks. Bare and
 container selectors retain their respective shapes. Declared draw provenance
 keeps earlier queries from changing later conditionals. The current rule needs
-one selected latent, one complement observation, static dimensions, no other
-uncarried stochastic ancestor, and at most 64 latent axes for reconstruction.
+one selected latent, one complement observation, static dimensions and no
+other uncarried stochastic ancestor.
 Affine marginalization returns a native `MvNormal` with mean `A*mu+b` and
 covariance `A*C*transpose(A)+R`. Its covariance guard preserves the source
 checks even through a later zero map. Real-array shape annotations let the

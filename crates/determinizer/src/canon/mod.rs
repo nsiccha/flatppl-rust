@@ -12,7 +12,9 @@ pub(crate) use flatppl_core::graph::retain_reachable;
 mod flatten;
 pub(crate) use flatten::{authored_container, project, project_tuple};
 mod fold;
-pub(crate) use fold::folded_scalar;
+pub(crate) use fold::{
+    FoldedWeight, fixed_cmp, fixed_sign, folded_scalar, folded_weight, nonzero_tiny, positive_tiny,
+};
 mod inline;
 pub(crate) use inline::{
     expand_composed_call, inline_expression, inline_user_calls, normalize_call_wrappers,
@@ -54,12 +56,13 @@ pub(crate) fn canonicalize(m: &mut Module, roots: Option<&[Symbol]>) {
         if changed {
             let _ = flatppl_infer::infer(m);
         }
-        changed |= crate::density::broadcast::specialize_callable_sequences(m);
-        changed |= flatten::flatten_structural(m);
-        if !changed {
+        let specialized = crate::density::broadcast::specialize_callable_sequences(m);
+        let flattened = flatten::flatten_structural(m);
+        if specialized || flattened {
+            let _ = flatppl_infer::infer(m);
+        } else if !changed {
             break;
         }
-        let _ = flatppl_infer::infer(m);
     }
     if let Some(roots) = roots {
         retain_reachable(m, roots);

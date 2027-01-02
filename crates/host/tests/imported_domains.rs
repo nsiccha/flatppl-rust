@@ -86,14 +86,12 @@ fn reexported_domains_preserve_matrix_and_nested_vector_operations()
             serde_json::to_value(imported.compile(&EmitOptions::default())?)?,
             serde_json::to_value(inline.compile(&EmitOptions::default())?)?
         );
-        if name != "nested" {
-            let inline = context.transform(&inline, false)?;
-            let imported = context.transform(&imported, false)?;
-            assert_eq!(
-                serde_json::to_value(imported.unconstrained.compile(&EmitOptions::default())?)?,
-                serde_json::to_value(inline.unconstrained.compile(&EmitOptions::default())?)?
-            );
-        }
+        let inline = context.transform(&inline, false)?;
+        let imported = context.transform(&imported, false)?;
+        assert_eq!(
+            serde_json::to_value(imported.unconstrained.compile(&EmitOptions::default())?)?,
+            serde_json::to_value(inline.unconstrained.compile(&EmitOptions::default())?)?
+        );
     }
     Ok(())
 }

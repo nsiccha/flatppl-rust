@@ -318,6 +318,14 @@ fn score(e: &mut Emitter, p: &Params, y: &Value, family: Family) -> Result<Value
             let scores = super::binomial_logit_score(e, &eta, &hits, &misses);
             return Ok(e.reduce_sum_last_axis(&scores));
         }
+        if e.sufficient_statistics
+            && e.block_binary_rows(&eta.ty, n)
+            && e.batch_rank(&eta) == 0
+            && e.batch_rank(y) == 0
+            && let Some(score) = e.block_bernoulli_logits(&eta, y, n)
+        {
+            return Ok(score);
+        }
         // The arithmetic of the broadcast law `Bernoulli.(invlogit.(eta))`.
         let one = e.scalar(1.0);
         let zero = e.scalar(0.0);
@@ -334,15 +342,8 @@ fn score(e: &mut Emitter, p: &Params, y: &Value, family: Family) -> Result<Value
         Family::Binomial => {
             let trials = scalar_param(e, p, "n")?;
             let (supported, y) = count_support(e, &y, Some(&trials));
-            let negative_eta = e.neg(&eta);
-            let yes = softplus(e, &negative_eta);
-            let no = softplus(e, &eta);
-            let successes = e.mul(&y, &yes);
-            let failures = e.sub(&trials, &y);
-            let failures = e.mul(&failures, &no);
-            let penalty = e.add(&successes, &failures);
-            let rows = e.neg(&penalty);
             let n_minus_y = e.sub(&trials, &y);
+            let rows = super::binomial_logit_score(e, &eta, &y, &n_minus_y);
             let a = e.add(&y, &one);
             let b = e.add(&n_minus_y, &one);
             let lb = e.log_beta(&a, &b);
@@ -371,7 +372,7 @@ fn score(e: &mut Emitter, p: &Params, y: &Value, family: Family) -> Result<Value
             let large_rate = e.exp(&large_eta);
             let log_y = e.log(&large_y);
             let log_ratio = e.sub(&log_y, &large_eta);
-            let stable = poisson_large_logpdf(e, &large_y, &large_rate, &log_y, &log_ratio);
+            let stable = poisson_large_logpdf(e, &large_y, &large_rate, &log_y, &log_ratio, false);
             let rows = e.select(&large, &stable, &rows);
             Ok(finish(e, &supported, &rows))
         }

@@ -157,15 +157,48 @@ pub(crate) fn lower_kchain_marginal(
         .map(|((_, target), value)| (*target, value))
         .collect();
     let absorbed = crate::kernel::resolve_kernel(m, k_arg).is_some();
+    let body = if absorbed {
+        crate::kernel::conditioned_law(m, kernel.body, &bound)
+    } else {
+        kernel.body
+    };
     let body = crate::kernel::substitute_admitted(
         m,
-        kernel.body,
+        body,
         &bound,
         crate::kernel::Substitute::All,
         absorbed,
     );
     let body = crate::canon::inline_expression(m, body);
     let label = m.intern("latent");
+    // A deterministic transition pushes the prior forward. It does not
+    // require a density for the family of conditional point measures.
+    if let Some(atom) = crate::density::point_mass_atom(m, body) {
+        let law = if atom == point || m.structural_eq(atom, point) {
+            m_arg
+        } else {
+            let map = crate::invert::wrap_functionof(m, label, reference.name, atom);
+            graph::call(m, BuiltinId::Pushfwd, &[map, latent.dist])
+        };
+        return lower_measure_density(m, law, v);
+    }
+    if matches!(m.node(body), Node::Call(c) if matches!(c.head.builtin(),Some(BuiltinId::Record | BuiltinId::Vector)))
+    {
+        let draw = graph::call(m, BuiltinId::Draw, &[latent.dist]);
+        crate::kernel::annotate_rebuilt(m, draw);
+        let input = crate::kernel::named_draw(m, draw);
+        let applied = crate::kernel::substitute_admitted(
+            m,
+            body,
+            &[(reference, input)],
+            crate::kernel::Substitute::All,
+            true,
+        );
+        if let Some(output) = crate::density::point_output(m, applied) {
+            let law = graph::call(m, BuiltinId::Lawof, &[output]);
+            return lower_measure_density(m, law, v);
+        }
+    }
     let kernel = Kernel {
         body,
         inputs: vec![(label, reference)],
@@ -569,6 +602,33 @@ fn build_conjugate_marginal(
         return dirichlet::marginal(m, latent_sym, &prior_kwargs, &lik_kwargs, lik, exempt);
     }
 
+    if prior == CatalogueId::Base(BuiltinId::Dist(DistId::Normal))
+        && graph::constructor_id(m, lik_dist) == Some(prior)
+        && let Some((_, mut prior_args)) = split_kernel_constructor(m, latent_dist)
+        && let Some((_, lik_args)) = split_kernel_constructor(m, lik_dist)
+        && let Some(mu) = find_kwarg(m, &lik_args, "mu")
+        && !is_input_ref(m, mu, latent_sym)
+        && flatppl_model_analysis::references_latent(m, mu, latent_sym, exempt)
+        && let Some(noise) = find_kwarg(m, &lik_args, "sigma")
+        && !flatppl_model_analysis::references_latent(m, noise, latent_sym, exempt)
+        && measure_stochastic_ancestors(m, noise, &[]).is_empty()
+        && let Some([a, b]) =
+            flatppl_model_analysis::posterior::gaussian_block::scalar_affine(m, mu, latent_sym)
+    {
+        // If Y | X ~ Normal(a X + b, s), first push X's Normal law
+        // through the affine mean, then add the independent variance.
+        let magnitude = graph::call(m, BuiltinId::Abs, &[a]);
+        for (name, value) in &mut prior_args {
+            if m.resolve(*name) == "mu" {
+                let scaled = graph::call(m, BuiltinId::Mul, &[a, *value]);
+                *value = graph::call(m, BuiltinId::Add, &[scaled, b]);
+            } else if m.resolve(*name) == "sigma" {
+                *value = graph::call(m, BuiltinId::Mul, &[magnitude, *value]);
+            }
+        }
+        return build_normal_normal_marginal(m, &prior_args, &lik_args).map(Ok);
+    }
+
     let matched = match flatppl_model_analysis::match_conjugate_marginal(
         m,
         latent_dist,
@@ -614,15 +674,50 @@ pub fn match_conjugate_marginal(
 // The implicit `lawof` spelling
 // ---------------------------------------------------------------------------
 
-/// Integrate the sole named latent, recursively composing measure-valued marginals.
+pub(crate) fn affine_normal_law(
+    m: &mut Module,
+    value: NodeId,
+    noise: Option<NodeId>,
+) -> Option<NodeId> {
+    let [mu, sigma] =
+        flatppl_model_analysis::posterior::gaussian_block::affine_normal(m, value, noise)?;
+    Some(build_constructor(
+        m,
+        "Normal",
+        &[("mu", mu), ("sigma", sigma)],
+    ))
+}
+
+/// Integrate named latents, recursively composing measure-valued marginals.
 /// The caller supplies observed draws at which the ancestry walk stops.
 pub(crate) fn conjugate_marginal_measure(
     m: &mut Module,
     likelihood: NodeId,
     exempt: &[NodeId],
 ) -> Option<Result<MarginalForm, RefuseError>> {
-    let (latent, prior) =
-        sole_named_ancestor(&measure_stochastic_ancestors(m, likelihood, exempt))?;
+    let likelihood = crate::kernel::reduce_kernel_application(m, likelihood).unwrap_or(likelihood);
+    let ancestors = measure_stochastic_ancestors(m, likelihood, exempt);
+    let Some((latent, prior)) = sole_named_ancestor(&ancestors) else {
+        if !exempt.is_empty() || ancestors.len() < 2 {
+            return None;
+        }
+        let (CatalogueId::Base(BuiltinId::Dist(DistId::Normal)), args) =
+            split_kernel_constructor(m, likelihood)?
+        else {
+            return None;
+        };
+        let mean = find_kwarg(m, &args, "mu")?;
+        let noise = find_kwarg(m, &args, "sigma")?;
+        return affine_normal_law(m, mean, Some(noise)).map(|law| Ok(MarginalForm::Measure(law)));
+    };
+    let prior = if let Some(law) = graph::expect_call(m, resolve_ref(m, prior).0, BuiltinId::Lawof)
+        && let [value] = *law.args
+        && let Some(base) = graph::draw_argument(m, crate::kernel::declared_body(m, value))
+    {
+        base
+    } else {
+        prior
+    };
     let above = measure_stochastic_ancestors(m, prior, &[]);
     let prior = if above.is_empty() {
         prior

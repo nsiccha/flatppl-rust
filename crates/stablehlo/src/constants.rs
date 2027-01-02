@@ -123,6 +123,16 @@ impl Emitter<'_> {
         }
     }
 
+    /// Check the emitted values, including rounded literals and sliced views.
+    pub(crate) fn fixed_nondecreasing(&self, value: &Value) -> bool {
+        self.fixed_operand(value).is_some_and(|cells| {
+            cells
+                .iter()
+                .zip(cells.iter().skip(1))
+                .all(|(a, b)| compare_scalars("LE", &a, &b) == Some(Scalar::Bool(true)))
+        })
+    }
+
     /// Read a fixed element without expanding its views. Also follow fixed
     /// conditions, comparisons, conversions, and sign operations.
     pub(crate) fn fixed_scalar_at(&self, value: &Value, index: usize) -> Option<Scalar> {
@@ -137,8 +147,10 @@ impl Emitter<'_> {
         };
         match &self.pointwise.get(&value.ssa)?.op {
             Pointwise::Reshape(input) => self.fixed_scalar_at(input, index),
-            Pointwise::Broadcast(input, dimensions) => {
-                let out = coordinates_of(&value.ty, index)?;
+            Pointwise::Broadcast(input, _) if input.ty == MlirTy::Scalar => {
+                self.fixed_scalar_at(input, 0)
+            }
+            Pointwise::Broadcast(input, dimensions) => with_coordinates(&value.ty, index, |out| {
                 let source = shape(&input.ty)
                     .iter()
                     .zip(dimensions)
@@ -148,47 +160,47 @@ impl Emitter<'_> {
                     })
                     .collect::<Option<Vec<_>>>()?;
                 at(input, &source)
-            }
+            }),
             // Result axis i is input axis perm[i].
-            Pointwise::Transpose(input, perm) => {
-                let out = coordinates_of(&value.ty, index)?;
+            Pointwise::Transpose(input, perm) => with_coordinates(&value.ty, index, |out| {
+                if perm.as_slice() == [1, 0] {
+                    out.swap(0, 1);
+                    return at(input, out);
+                }
                 let mut source = vec![0usize; out.len()];
                 for (coordinate, axis) in out.iter().zip(perm) {
                     *source.get_mut(usize::try_from(*axis).ok()?)? = *coordinate;
                 }
                 at(input, &source)
-            }
+            }),
             Pointwise::Slice(input, starts, _, strides) => {
-                let out = coordinates_of(&value.ty, index)?;
-                let source = out
-                    .iter()
-                    .zip(starts.iter().zip(strides))
-                    .map(|(c, (start, stride))| {
-                        usize::try_from(*start)
+                with_coordinates(&value.ty, index, |source| {
+                    for ((c, &start), &stride) in source.iter_mut().zip(starts).zip(strides) {
+                        *c = usize::try_from(start)
                             .ok()?
-                            .checked_add(c.checked_mul(usize::try_from(*stride).ok()?)?)
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                at(input, &source)
+                            .checked_add(c.checked_mul(usize::try_from(stride).ok()?)?)?;
+                    }
+                    at(input, source)
+                })
             }
-            Pointwise::Concat(parts, axis) => {
-                let mut source = coordinates_of(&value.ty, index)?;
+            Pointwise::Concat(parts, axis) => with_coordinates(&value.ty, index, |source| {
                 let coordinate = source.get_mut(*axis)?;
                 for part in parts {
                     let extent = usize::try_from((*shape(&part.ty).get(*axis)?)?).ok()?;
                     if *coordinate < extent {
-                        return at(part, &source);
+                        return at(part, source);
                     }
                     *coordinate -= extent;
                 }
                 None
-            }
+            }),
             // Static, in-bounds, zero-based selections along one axis.
             Pointwise::Gather(input, axis, indices) => {
-                let mut source = coordinates_of(&value.ty, index)?;
-                let coordinate = source.get_mut(*axis)?;
-                *coordinate = usize::try_from(*indices.get(*coordinate)?).ok()?;
-                at(input, &source)
+                with_coordinates(&value.ty, index, |source| {
+                    let coordinate = source.get_mut(*axis)?;
+                    *coordinate = usize::try_from(*indices.get(*coordinate)?).ok()?;
+                    at(input, source)
+                })
             }
             Pointwise::Convert(input, target) => {
                 convert_scalar(self.fixed_scalar_at(input, index)?, *target, self.dtype)
@@ -379,6 +391,10 @@ impl Emitter<'_> {
         )
     }
 
+    pub(crate) fn is_literal(&self, value: &Value) -> bool {
+        self.constants.contains_key(&value.ssa)
+    }
+
     /// The value of a fixed, unbatched real scalar at the emitted precision.
     pub(crate) fn constant_real(&self, value: &Value) -> Option<f64> {
         if value.ty != MlirTy::Scalar || self.batch_rank(value) != 0 {
@@ -437,11 +453,13 @@ impl Emitter<'_> {
         coordinates: &[(Value, Option<usize>)],
         zero: &Value,
     ) -> Value {
-        let mut trial = self.clone();
-        let before = trial.body.len();
-        let compared = trial.compared_point_mask(selected, coordinates, zero);
+        // The comparisons are pure. Dead-code elimination drops unused ones
+        // when a literal wins, without copying the entire emitter per point.
+        let before = self.body.len();
+        let compared = self.compared_point_mask(selected, coordinates, zero);
         if let Some(line) = self.fixed_point_literal(dims, selected, coordinates)
-            && line.len() + 24 < trial.body.len() - before
+            && (line.len() + 24 < self.body.len() - before
+                || self.pure_ops.contains_key(&(line.clone(), None)))
         {
             // Not recorded as fixed data: no other fold may read the mask.
             let ssa = self.pure(line);
@@ -451,7 +469,6 @@ impl Emitter<'_> {
                 elem: ElemKind::Bool,
             };
         }
-        *self = trial;
         compared
     }
 
@@ -467,7 +484,7 @@ impl Emitter<'_> {
             let index = self.broadcast_in_dim(index, &[], zero.ty.clone());
             let hit = self.compare("EQ", &positions, &index);
             mask = Some(match mask {
-                Some(previous) => self.and(&previous, &hit),
+                Some(previous) => self.emit_binary("stablehlo.and", &previous, &hit),
                 None => hit,
             });
         }
@@ -518,13 +535,14 @@ impl Emitter<'_> {
         window: &[usize],
         updates: &Value,
     ) -> Option<Value> {
-        let cells = usize::try_from(dims.iter().product::<u64>()).ok()?;
+        let ty = MlirTy::Ranked(dims.iter().map(|&d| Some(d)).collect());
+        let cells = element_count(&ty)?;
         let update_dims: Vec<usize> = shape(&updates.ty)
             .iter()
             .map(|d| usize::try_from((*d)?).ok())
             .collect::<Option<_>>()?;
-        let count: usize = update_dims.iter().product();
-        if cells > MAX_FOLDED_ELEMENTS || count > MAX_FOLDED_ELEMENTS {
+        let count = element_count(&updates.ty)?;
+        if cells > MAX_FOLDED_ELEMENTS {
             return None;
         }
         let at = |data: &Constant, i: usize| data.get(if data.len() == 1 { 0 } else { i });
@@ -536,26 +554,33 @@ impl Emitter<'_> {
             .iter()
             .map(|(c, _)| self.constants.get(&c.ssa).cloned())
             .collect::<Option<_>>()?;
+        // A stored element per integer update bounds the work by the input
+        // size, even if the other operands are large splats.
+        if count > MAX_FOLDED_ELEMENTS
+            && (updates.elem != ElemKind::Int
+                || (values.len() != count && !indices.iter().any(|ids| ids.len() == count)))
+        {
+            return None;
+        }
         let mut sums = vec![0.0f64; cells];
         let mut ints = vec![0i64; cells];
+        let mut digits = vec![0usize; update_dims.len()];
+        let along: Vec<_> = (0..update_dims.len())
+            .filter(|a| !window.contains(a))
+            .collect();
         for u in 0..count {
             // Row-major digits of `u` over the update axes.
             let mut rest = u;
-            let mut digits = vec![0usize; update_dims.len()];
             for (axis, &n) in update_dims.iter().enumerate().rev() {
                 digits[axis] = rest % n;
                 rest /= n;
             }
-            let along: Vec<usize> = (0..update_dims.len())
-                .filter(|a| !window.contains(a))
-                .map(|a| digits[a])
-                .collect();
             let mut windows = window.iter().map(|&a| digits[a]);
             let mut cell = 0usize;
             for (axis, &n) in dims.iter().enumerate() {
                 let coordinate = match selected.iter().position(|&s| s == axis) {
                     Some(k) => {
-                        let i = coordinates[k].1.map_or(0, |p| along[p]);
+                        let i = coordinates[k].1.map_or(0, |p| digits[along[p]]);
                         match at(&indices[k], i)? {
                             Scalar::Int(i) => {
                                 usize::try_from(i).ok().filter(|&i| (i as u64) < n)?
@@ -569,7 +594,12 @@ impl Emitter<'_> {
             }
             match at(&values, u)? {
                 Scalar::Real(x) => sums[cell] += x,
-                Scalar::Int(i) => ints[cell] = ints[cell].checked_add(i)?,
+                Scalar::Int(i) => {
+                    ints[cell] = ints[cell].checked_add(i)?;
+                    if !self.int_fits(ints[cell]) {
+                        return None;
+                    }
+                }
                 _ => return None,
             }
         }
@@ -578,7 +608,6 @@ impl Emitter<'_> {
         } else {
             sums.into_iter().map(Scalar::Real).collect()
         };
-        let ty = MlirTy::Ranked(dims.iter().map(|&d| Some(d)).collect());
         self.folded_constant(result, ty, Axes::default())
     }
 
@@ -782,9 +811,8 @@ impl Emitter<'_> {
     }
 
     pub(super) fn fold_binary(&mut self, op: &str, a: &Value, b: &Value) -> Option<Value> {
-        let (Some(aa), Some(bb)) = (self.fixed_operand(a), self.fixed_operand(b)) else {
-            return None;
-        };
+        let aa = self.fixed_operand(a)?;
+        let bb = self.fixed_operand(b)?;
         let n = aa.len().max(bb.len());
         if (aa.len() != 1 && aa.len() != n) || (bb.len() != 1 && bb.len() != n) {
             return None;
@@ -853,7 +881,16 @@ impl Emitter<'_> {
         axes: Axes,
     ) -> Option<Value> {
         let count = element_count(&ty)?;
-        if count > MAX_FOLDED_ELEMENTS {
+        // A fixed integer table can replace a stored selector vector of the
+        // same size. Never expand a large splat or replicate cells here.
+        if count > MAX_FOLDED_ELEMENTS
+            && !(operand.elem == ElemKind::Int
+                && self.constants.contains_key(&operand.ssa)
+                && self
+                    .constants
+                    .get(&indices.ssa)
+                    .is_some_and(|ids| ids.len() == count))
+        {
             return None;
         }
         let batch = self.batch_rank(operand);
@@ -904,6 +941,12 @@ impl Emitter<'_> {
             .map(|i| compare_scalars(dir, &aa.get(i % aa.len())?, &bb.get(i % bb.len())?))
             .collect::<Option<Vec<_>>>()?;
         self.folded_constant(values, a.ty.clone(), self.axes_of(a))
+    }
+
+    pub(crate) fn always_true(&self, value: &Value) -> bool {
+        self.constants.get(&value.ssa).is_some_and(|values| {
+            !values.is_empty() && values.iter().all(|v| matches!(v, Scalar::Bool(true)))
+        })
     }
 
     pub(super) fn fold_select(&mut self, c: &Value, a: &Value, b: &Value) -> Option<Value> {
@@ -964,15 +1007,37 @@ fn convert_scalar(value: Scalar, target: ElemKind, dtype: Dtype) -> Option<Scala
 
 /// Row-major coordinates of a flat index in a static shape.
 fn coordinates_of(ty: &MlirTy, index: usize) -> Option<Vec<usize>> {
+    let mut coordinates = vec![0; shape(ty).len()];
+    fill_coordinates(ty, index, &mut coordinates)?;
+    Some(coordinates)
+}
+
+/// Fixed views read one cell at a time. Avoid a heap allocation per cell for short shapes.
+#[inline]
+fn with_coordinates<T>(
+    ty: &MlirTy,
+    index: usize,
+    f: impl FnOnce(&mut [usize]) -> Option<T>,
+) -> Option<T> {
     let dims = shape(ty);
-    let mut coordinates = vec![0usize; dims.len()];
+    let mut small = [0; 4];
+    if let Some(coordinates) = small.get_mut(..dims.len()) {
+        fill_coordinates(ty, index, coordinates)?;
+        f(coordinates)
+    } else {
+        f(&mut coordinates_of(ty, index)?)
+    }
+}
+
+fn fill_coordinates(ty: &MlirTy, index: usize, coordinates: &mut [usize]) -> Option<()> {
+    let dims = shape(ty);
     let mut remaining = index;
     for (coordinate, size) in coordinates.iter_mut().zip(dims).rev() {
         let size = usize::try_from((*size)?).ok()?;
         *coordinate = remaining.checked_rem(size)?;
         remaining = remaining.checked_div(size)?;
     }
-    Some(coordinates)
+    Some(())
 }
 
 /// The flat row-major index of in-bounds coordinates in a static shape.
@@ -1091,6 +1156,8 @@ fn real_unary(op: &str, x: f64, dtype: Dtype) -> Option<f64> {
                 "stablehlo.ceil" => x.ceil(),
                 "stablehlo.log" => $log(x),
                 "stablehlo.exponential" => $exp(x),
+                // The sigmoid at the origin is exact in either dtype.
+                "stablehlo.logistic" if x == 0.0 => 0.5,
                 "stablehlo.sqrt" => $sqrt(x),
                 "stablehlo.log_plus_one" => $log1p(x),
                 "stablehlo.exponential_minus_one" => $expm1(x),
@@ -1401,6 +1468,9 @@ mod tests {
             let view = e.transpose(&real, &[1, 0]);
             let scalar = e.fold_extract(&view, &[2, 0], MlirTy::Scalar).unwrap();
             assert_eq!(e.constant_real(&scalar), Some(expected));
+            let wide = e.broadcast_in_dim(&source, &[2], MlirTy::Ranked(vec![Some(2); 5]));
+            assert_eq!(e.fixed_scalar_at(&wide, 4), Some(Scalar::Int(2)));
+            assert_eq!(e.fixed_scalar_at(&wide, 3), Some(Scalar::Int(16777217)));
             let huge = e.broadcast_in_dim(
                 &real,
                 &[0, 1],
@@ -1465,6 +1535,40 @@ mod tests {
                 .unwrap()
                 .iter()
                 .all(|x| x == Scalar::Real(0.))
+        );
+    }
+
+    #[test]
+    fn integer_folds_reject_large_expansions_and_intermediate_overflow() {
+        let module = Module::new();
+        let mut e = Emitter::new(&module, Dtype::F32);
+        let ty = MlirTy::Ranked(vec![Some(MAX_FOLDED_ELEMENTS as u64 + 1)]);
+        let zeros = e
+            .folded_constant(vec![Scalar::Int(0)], ty.clone(), Axes::default())
+            .unwrap();
+        let ids = [(zeros.clone(), Some(0))];
+        assert!(e.fold_scatter(&[2], &[0], &ids, &[], &zeros).is_none());
+        assert!(
+            e.fold_gather_cells(&zeros, &zeros, ty, Axes::default())
+                .is_none()
+        );
+
+        let ty = MlirTy::Ranked(vec![Some(3)]);
+        let ids = e
+            .folded_constant(vec![Scalar::Int(0)], ty.clone(), Axes::default())
+            .unwrap();
+        let values = e
+            .folded_constant(
+                [i64::from(i32::MAX), 1, -1].map(Scalar::Int).to_vec(),
+                ty,
+                Axes::default(),
+            )
+            .unwrap();
+        let zero = e.int_value_const(0);
+        assert!(e.fold_add_scan(&zero, &values).is_none());
+        assert!(
+            e.fold_scatter(&[1], &[0], &[(ids, Some(0))], &[], &values)
+                .is_none()
         );
     }
 

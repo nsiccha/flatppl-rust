@@ -9,6 +9,7 @@ use egglog::{Core, EGraph, Error, FullState, RawValues, Read, Value, Write};
 
 use crate::boundary::Choice;
 use crate::policy::load_program;
+use crate::stages::Bounds;
 use crate::{Dtype, Profile, RulePolicy, Stage, Target};
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -42,8 +43,12 @@ pub(super) struct Extraction {
 
 const CONSTRUCTORS: [&str; 8] = ["Leaf", "Boolean", "Integer", "Real", "U", "B", "T", "Q"];
 /// Facts declared by the portable lowered catalogue.
-const LOWERED_FACTS: [&str; 9] = [
+const LOWERED_FACTS: [&str; 13] = [
+    "log-offset",
+    "log-exp-sum",
+    "discrete-counts",
     "fixed-trials",
+    "fixed-tails",
     "type-id",
     "bool-value",
     "int-value",
@@ -64,20 +69,57 @@ struct Catalogue {
     profile: Profile,
     /// The portable rules of the lowered stage, on a determinized module.
     lowered: bool,
+    glm_only: bool,
     measures: bool,
     predicates_and_reductions: bool,
-    fixed_poisson: bool,
+    fixed_counts: bool,
 }
 
 impl Catalogue {
-    fn for_query(profile: Profile, stage: Stage, terms: &[Term], facts: &[Fact]) -> Self {
+    fn for_query(profile: Profile, stage: Stage, terms: &[Term], facts: &[Fact]) -> Option<Self> {
         let lowered = profile == Profile::Portable && stage == Stage::Lowered;
+        let mut glm_only = false;
+        if lowered {
+            if !facts.iter().any(|f| {
+                matches!(
+                    f.name,
+                    "fixed-trials" | "fixed-tails" | "log-offset" | "log-exp-sum"
+                )
+            }) && !terms
+                .iter()
+                .any(|t| crate::lowered::link_candidate(terms, t))
+            {
+                return None;
+            }
+        } else if !has_non_glm_candidates(terms, facts, profile) {
+            // A GLM starts with a matrix product. A single law rewritten to
+            // a fresh regression head cannot identify two written terms and
+            // thereby enable a second rewrite in the portable catalogue.
+            if !matches!(profile, Profile::Portable | Profile::Stan)
+                || !facts.iter().any(|f| f.name == "real-matrix")
+                || !terms
+                    .iter()
+                    .any(|t| matches!(t, Term::Call(op, _) if op == "mul"))
+            {
+                return None;
+            }
+            let mut laws = terms.iter().filter(|t| {
+                matches!(t, Term::Call(op, _) if matches!(op.as_str(),
+                    "broadcast.Normal" | "broadcast.Bernoulli" | "broadcast.Poisson"))
+            });
+            laws.next()?;
+            glm_only = profile == Profile::Portable
+                && laws.next().is_none()
+                && !terms
+                    .iter()
+                    .any(|t| matches!(t, Term::Call(op, _) if op.starts_with("regression.")));
+        }
         // Measure rules require original constructor fields or scoped scoring
         // witnesses. The predicate/reduction rules introduce no new heads
         // reachable from the remaining catalogues.
         let measures = !lowered
             && facts.iter().any(|fact| {
-                fact.name.starts_with("gaussian-")
+                (fact.name.starts_with("gaussian-") && !native_site(fact))
                     || fact.name.starts_with("conjugate-")
                     || fact.name.starts_with("measure-")
             });
@@ -87,20 +129,24 @@ impl Catalogue {
                     "land" | "lor" | "lxor" | "lnot" | "equal" | "unequal" | "ifelse"
                     | "logsumexp" | "logsumexp.pair" | "special-functions.log_ndtr"))
             });
-        Self {
+        Some(Self {
             profile,
             lowered,
+            glm_only: glm_only && !measures,
             measures,
             predicates_and_reductions,
-            fixed_poisson: facts
+            fixed_counts: facts
                 .iter()
-                .any(|fact| fact.name == "fixed-poisson-partition"),
-        }
+                .any(|fact| matches!(fact.name, "fixed-poisson-partition" | "fixed-tails")),
+        })
     }
 
     /// The ruleset a query of this catalogue runs. The CPU schedule of
     /// StableHLO holds every rule of its GPU schedule.
     fn schedule(self) -> &'static str {
+        if self.glm_only {
+            return "glm";
+        }
         if self.lowered {
             return "query-portable-lowered";
         }
@@ -112,6 +158,9 @@ impl Catalogue {
     }
 
     fn index(self) -> usize {
+        if self.glm_only {
+            return 17;
+        }
         if self.lowered {
             return 16;
         }
@@ -123,15 +172,15 @@ impl Catalogue {
         first
             + usize::from(self.measures)
             + 2 * usize::from(self.predicates_and_reductions)
-            + 8 * usize::from(self.fixed_poisson)
+            + 8 * usize::from(self.fixed_counts)
     }
 }
 
 thread_local! {
     // Egglog snapshots share their intern pools, so retire the template after
     // a bounded amount of input and derived data have passed through it.
-    static CATALOGUES: RefCell<[Option<(EGraph, usize)>; 17]> = const {
-        RefCell::new([const { None }; 17])
+    static CATALOGUES: RefCell<[Option<(EGraph, usize)>; 18]> = const {
+        RefCell::new([const { None }; 18])
     };
 }
 
@@ -169,11 +218,16 @@ fn build_catalogue(config: Catalogue, rules: &RulePolicy) -> EGraph {
         // The lowered stage reads lowered heads only. Source-stage rules
         // would match them too, so they stay out of its catalogue.
         load("links", include_str!("rules/links.egg"));
+        load("stable_logs", include_str!("rules/stable_logs.egg"));
         load("fixed_counts", include_str!("rules/fixed_counts.egg"));
         load(
             "lowered-schedule",
-            "(unstable-combined-ruleset query-portable-lowered analysis links fixed-counts)",
+            "(unstable-combined-ruleset query-portable-lowered analysis links stable-logs fixed-counts)",
         );
+        return graph;
+    }
+    if config.glm_only {
+        load("glm", include_str!("rules/glm.egg"));
         return graph;
     }
     load("portable", include_str!("rules/portable.egg"));
@@ -203,16 +257,21 @@ fn build_catalogue(config: Catalogue, rules: &RulePolicy) -> EGraph {
             load("sharing", include_str!("rules/sharing.egg"));
             load("hoisting", include_str!("rules/hoisting.egg"));
             load("stablehlo_links", include_str!("rules/stablehlo_links.egg"));
+            load("stable_logs", include_str!("rules/stable_logs.egg"));
             let mut schedule = String::from(
-                "(unstable-combined-ruleset query-gpu query-portable mathematical selector-facts sharing stablehlo-links",
+                "(unstable-combined-ruleset query-gpu query-portable mathematical selector-facts sharing stablehlo-links stable-logs",
             );
             if config.predicates_and_reductions {
                 load("statistical", include_str!("rules/statistical.egg"));
                 load("simplification", include_str!("rules/simplification.egg"));
                 schedule.push_str(" statistical simplification");
             }
+            if config.fixed_counts {
+                load("fixed_counts", include_str!("rules/fixed_counts.egg"));
+                schedule.push_str(" fixed-counts");
+            }
             schedule.push_str(")\n(unstable-combined-ruleset query-cpu query-gpu hoisting");
-            if config.fixed_poisson {
+            if config.fixed_counts {
                 load("fixed_poisson", include_str!("rules/fixed_poisson.egg"));
                 schedule.push_str(" fixed-poisson");
             }
@@ -231,22 +290,11 @@ pub(super) fn optimise(
     stage: Stage,
     rules: &RulePolicy,
 ) -> Option<Extraction> {
-    let lowered = profile == Profile::Portable && stage == Stage::Lowered;
     if rules.is_all_disabled() || roots.is_empty() || terms.len() + facts.len() > MAX_INPUT_ROWS {
         return None;
     }
-    let candidates = if lowered {
-        facts.iter().any(|f| f.name == "fixed-trials")
-            || terms
-                .iter()
-                .any(|t| crate::lowered::link_candidate(terms, t))
-    } else {
-        has_candidates(terms, facts, profile)
-    };
-    if !candidates {
-        return None;
-    }
-    optimise_query(terms, roots, facts, profile, stage, rules)
+    let config = Catalogue::for_query(profile, stage, terms, facts)?;
+    optimise_query(terms, roots, facts, config, rules)
         .ok()
         .flatten()
 }
@@ -319,15 +367,21 @@ fn saturate(graph: &mut EGraph, rules: &str, matches: &mut usize) -> Result<bool
     Ok(false)
 }
 
+// A native site has no effect without a separate folding or transport witness.
+fn native_site(fact: &Fact) -> bool {
+    matches!(
+        fact.name,
+        "gaussian-native-normal" | "gaussian-native-mvnormal"
+    )
+}
+
 fn optimise_query(
     terms: &mut Vec<Term>,
     roots: &[usize],
     facts: &[Fact],
-    profile: Profile,
-    stage: Stage,
+    config: Catalogue,
     policy: &RulePolicy,
 ) -> Result<Option<Extraction>, Error> {
-    let config = Catalogue::for_query(profile, stage, terms, facts);
     let mut graph = catalogue(config, terms.len() + facts.len(), policy);
     graph.update(|mut state| {
         let mut values = Vec::with_capacity(terms.len());
@@ -336,7 +390,14 @@ fn optimise_query(
             values.push(state.add(name, RawValues(args))?);
         }
         for fact in facts {
-            if config.lowered && !LOWERED_FACTS.contains(&fact.name) {
+            if config.lowered && !LOWERED_FACTS.contains(&fact.name)
+                || !config.measures && native_site(fact)
+                || config.glm_only
+                    && !matches!(
+                        fact.name,
+                        "real-matrix" | "shape-real" | "shape-real-vector"
+                    )
+            {
                 continue;
             }
             let args = encode_args(&mut state, &fact.args, &values)?;
@@ -347,7 +408,7 @@ fn optimise_query(
 
     // The emitter's GPU fusion can make a full negation and gather cheaper
     // than an independently materialized narrow map. Keep that schedule on GPU.
-    let rules = match profile {
+    let rules = match config.profile {
         Profile::StableHlo {
             target: Target::Gpu,
             ..
@@ -366,11 +427,12 @@ fn optimise_query(
     if !saturated? {
         return Ok(None);
     }
-    let choices = graph.read(|state| ExecutionDag::read(&state, terms, config))?;
+    let choices =
+        graph.read(|state| ExecutionDag::read(&state, terms, facts, config, policy.workload))?;
     Ok(choices.and_then(|dag| dag.improve(terms, roots, MAX_TRIAL_VISITS)))
 }
 
-fn has_candidates(terms: &[Term], facts: &[Fact], profile: Profile) -> bool {
+fn has_non_glm_candidates(terms: &[Term], facts: &[Fact], profile: Profile) -> bool {
     use FactArg::{Call, Expr, Int};
 
     let hlo = matches!(profile, Profile::StableHlo { .. });
@@ -396,10 +458,7 @@ fn has_candidates(terms: &[Term], facts: &[Fact], profile: Profile) -> bool {
     let mut empty_vectors = HashSet::new();
     let mut unit_counts = HashSet::new();
     let mut discardable = HashSet::new();
-    let mut has_design = false;
     for fact in facts {
-        // Every GLM rewrite starts with a real design matrix times a vector.
-        has_design |= fact.name == "real-matrix";
         match (fact.name, fact.args.as_slice()) {
             (name, _) if name.starts_with("conjugate-") => return true,
             (_, _) if crate::gaussian::has_candidate(fact, terms) => return true,
@@ -419,8 +478,10 @@ fn has_candidates(terms: &[Term], facts: &[Fact], profile: Profile) -> bool {
                 return true;
             }
             ("exclusive-gather-source" | "composed-selector", _) if hlo => return true,
+            ("baked-lookup" | "log-offset" | "log-exp-sum", _) if hlo => return true,
             ("commutable-negation", _) if cpu => return true,
             ("fixed-poisson-partition", _) if cpu => return true,
+            ("fixed-tails", _) if hlo => return true,
             ("real-vector", [Expr(id), Int(0)]) => {
                 singleton_vectors.insert(*id);
                 empty_vectors.insert(*id);
@@ -475,6 +536,9 @@ fn has_candidates(terms: &[Term], facts: &[Fact], profile: Profile) -> bool {
                 op(*m) == "normalize" || matches!(&terms[*m], Term::Call(head, args)
                     if head == "truncate" && args.first().is_some_and(|&base| op(base) == "truncate"))
             }
+            ("add" | "broadcast.add", [x, y]) if hlo && matches!(op(*x), "scatter" | "scatter0") => {
+                op(*x) == op(*y) && children(&terms[*x]).get(1..) == children(&terms[*y]).get(1..)
+            }
             ("reverse", [x]) => op(*x) == "reverse" || singleton_vectors.contains(x),
             ("lnot", [x]) => op(*x) == "lnot" || boolean(*x),
             ("transpose" | "adjoint", [x]) => {
@@ -496,11 +560,6 @@ fn has_candidates(terms: &[Term], facts: &[Fact], profile: Profile) -> bool {
             }
             ("ifelse", [c, a, b]) => a == b || boolean(*c) || (boolean(*a) && boolean(*b)),
             ("mul", [x, y]) if hlo || stan => is_transposed(*x, *y) || is_transposed(*y, *x),
-            ("broadcast.Normal" | "broadcast.Bernoulli" | "broadcast.Poisson", _)
-                if stan || profile == Profile::Portable =>
-            {
-                has_design
-            }
             _ if !hlo => false,
             ("tile", [_, counts]) => matches!(terms[*counts], Term::Integer(1)) || unit_counts.contains(counts),
             ("addaxes", [x, left, right]) => {
@@ -628,11 +687,46 @@ fn decode_term<'a, 'db: 'a>(
     Some(term)
 }
 
+/// Model repeated evaluation independently of the memory available to
+/// hold precomputed values. Use the minimum reuse of a repeated query.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Workload {
+    setup_weight: u64,
+    pub(super) evaluations: u64,
+    pub(super) storage_bytes: u64,
+}
+
+impl Workload {
+    fn cost(self, work: u64, fixed: bool) -> u128 {
+        let count = if fixed {
+            self.setup_weight
+        } else {
+            self.evaluations
+        };
+        u128::from(work) * u128::from(count)
+    }
+}
+
+pub(super) const REPEATED_QUERY: Workload = Workload {
+    setup_weight: 1,
+    evaluations: 2,
+    storage_bytes: 256 * 1024 * 1024,
+};
+
+struct Stages {
+    workload: Workload,
+    /// One actual enode per fixed class. An absent witness means live.
+    witness: Vec<usize>,
+    /// Only newly tabulated values consume the extra storage budget.
+    table_bytes: Vec<u64>,
+}
+
 /// Each e-class owns its alternatives. For projected originals, `original`
 /// records the exact alternative for each term, including shared structure.
 struct ExecutionDag {
     choices: Vec<Vec<Term>>,
     costs: Vec<Vec<u64>>,
+    stages: Option<Stages>,
     original: Vec<(usize, usize)>,
 }
 
@@ -640,7 +734,9 @@ impl ExecutionDag {
     fn read<'a, 'db: 'a>(
         state: &impl Read<'a, 'db>,
         terms: &[Term],
+        facts: &[Fact],
         config: Catalogue,
+        workload: Workload,
     ) -> Result<Option<Self>, Error> {
         let mut original_values = Vec::with_capacity(terms.len());
         for term in terms {
@@ -717,11 +813,37 @@ impl ExecutionDag {
             original.push((class, choice));
         }
         let costs = CostModel::read(state, &classes, config)?;
+        let unstable: HashSet<_> = facts
+            .iter()
+            .filter_map(|fact| match (fact.name, fact.args.as_slice()) {
+                ("log-offset" | "log-exp-sum", [FactArg::Expr(id), ..]) => Some(original[*id]),
+                _ => None,
+            })
+            .collect();
+        let mut lookups = HashSet::new();
+        let mut literals = HashMap::new();
+        if matches!(config.profile, Profile::StableHlo { .. }) {
+            for fact in facts {
+                use FactArg::{Expr, Int};
+                match (fact.name, fact.args.as_slice()) {
+                    ("baked-lookup", [Expr(read), _]) => {
+                        lookups.insert(original[*read]);
+                    }
+                    ("table-range", [Expr(id), Int(a), Int(b)]) => {
+                        literals.insert(
+                            original[*id],
+                            Bounds(f64::from_bits(*a as u64), f64::from_bits(*b as u64)),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
         let mut written = vec![Vec::new(); choices.len()];
         for &(class, choice) in &original {
             written[class].push(choice);
         }
-        let costs = choices
+        let prices = choices
             .iter()
             .enumerate()
             .map(|(class, row)| {
@@ -736,19 +858,87 @@ impl ExecutionDag {
                             data_boundary: costs.data_boundary[class],
                             written: written[class].contains(&choice),
                             linked_law: costs.linked[class]
-                                && matches!(term, Term::Call(head, _)
-                                    if crate::lowered::unstable_head(head)),
+                                && (unstable.contains(&(class, choice))
+                                    || matches!(term, Term::Call(head, _)
+                                    if crate::lowered::unstable_head(head))),
                         });
-                        costs.cost(class, term).saturating_add(extra)
+                        let work = if !lookups.is_empty()
+                            && (lookups.contains(&(class, choice))
+                                || matches!(term,Term::Call(op,_) if op.starts_with("table.")))
+                        {
+                            costs.elements[class]
+                        } else {
+                            costs.cost(class, term)
+                        };
+                        work.saturating_add(extra)
                     })
                     .collect()
             })
             .collect();
-        Ok(Some(Self {
+        let mut dag = Self {
             choices,
-            costs,
+            costs: prices,
+            stages: None,
             original,
-        }))
+        };
+        // Outside tabulation, a rewrite may reveal a literal or vector
+        // alternative in an otherwise live class (e.g. a select arm).
+        if let Profile::StableHlo { dtype, .. } = config.profile
+            && (!lookups.is_empty()
+                || dag.choices.iter().any(|row| {
+                    row.len() > 1
+                        && row.iter().any(|t| {
+                            matches!(t, Term::Real(_))
+                                || matches!(t,Term::Call(head,_) if head=="vector")
+                        })
+                }))
+        {
+            dag.analyse(dtype, &costs.elements, &literals, workload);
+        }
+        Ok(Some(dag))
+    }
+
+    /// The same child-first queue used for runtime extraction computes
+    /// fixed alternatives. Neither a cyclic equality nor a live input can
+    /// supply its own proof. Retain the winning choices for reconstruction.
+    fn analyse(
+        &mut self,
+        dtype: Dtype,
+        elements: &[u64],
+        literals: &HashMap<(usize, usize), Bounds>,
+        workload: Workload,
+    ) {
+        let mut bounds = vec![None; self.choices.len()];
+        let witness = self.tree_choices(self.costs.clone(), |class, choice| {
+            let term = &self.choices[class][choice];
+            let value = match term {
+                Term::Leaf(_) => literals.get(&(class, choice)).copied(),
+                _ => Bounds::of(term, &bounds, elements, elements[class], dtype),
+            };
+            bounds[class] = value;
+            value.is_some()
+        });
+        let bytes = if dtype == Dtype::F32 { 4 } else { 8 };
+        let table_bytes = self
+            .choices
+            .iter()
+            .enumerate()
+            .map(|(class, row)| {
+                if row
+                    .iter()
+                    .any(|term| matches!(term,Term::Call(op,_) if op.starts_with("table.")))
+                {
+                    elements[class].saturating_mul(bytes)
+                } else {
+                    0
+                }
+            })
+            .collect();
+        self.stages = Some(Stages {
+            workload,
+            witness,
+            table_bytes,
+        });
     }
 
     fn improve(
@@ -774,66 +964,97 @@ impl ExecutionDag {
         }
         let mut best = original_cost;
         let mut result = None;
-        for mut selected in [original, cheapest] {
-            let (mut cost, mut order) = self.plan(&selected, &roots)?;
+        let same_seed = original == cheapest;
+        for mut selected in [cheapest, original] {
+            let Some((mut cost, mut order)) = self.plan(&selected, &roots) else {
+                continue;
+            };
+            let mut has_alternative = false;
             // Visit only live classes. The next pass explores alternatives in
             // classes made live by a previous change.
-            loop {
+            'search: loop {
                 let mut improved = false;
                 for class in order.clone() {
-                    let mut previous = selected[class];
-                    for next in 0..self.choices[class].len() {
-                        if next == previous {
+                    let initial = selected[class];
+                    for (next, term) in self.choices[class].iter().enumerate() {
+                        // Costs are nonnegative. Keep equality possible here
+                        // so the original seed can still win a whole-plan tie.
+                        if next == initial
+                            || u128::from(self.costs[class][next]) > cost
+                            || children(term).contains(&class)
+                        {
                             continue;
                         }
-                        budget = budget.checked_sub(self.choices.len())?;
-                        selected[class] = next;
+                        has_alternative = true;
+                        // Keep the last finite plan and still consider the other seed.
+                        let Some(remaining) = budget.checked_sub(self.choices.len()) else {
+                            break 'search;
+                        };
+                        budget = remaining;
+                        let previous = std::mem::replace(&mut selected[class], next);
                         if let Some((trial_cost, trial_order)) = self.plan(&selected, &roots)
                             && trial_cost < cost
                         {
-                            previous = next;
                             cost = trial_cost;
                             order = trial_order;
                             improved = true;
+                        } else {
+                            selected[class] = previous;
                         }
                     }
-                    selected[class] = previous;
                 }
                 if !improved {
                     break;
                 }
             }
-            if cost < best {
+            // Prefer the original seed on ties, but require a strict saving.
+            if cost < original_cost && cost <= best {
                 best = cost;
                 result = Some((selected, order));
             }
+            // A different DAG of equal or lower cost must differ at a live class.
+            if same_seed || !has_alternative {
+                break;
+            }
         }
         let (selected, order) = result?;
-        let mut interned: HashMap<_, _> = terms
-            .iter()
-            .enumerate()
-            .map(|(id, term)| (term.clone(), id))
-            .collect();
+        // Projection interns terms child first. Reuse an existing ID exactly
+        // when both the choice and its original operands survive.
         let mut written = vec![None; self.choices.len()];
-        for (id, &(class, _)) in self.original.iter().enumerate() {
+        let mut ids = vec![usize::MAX; self.choices.len()];
+        for (id, &(class, choice)) in self.original.iter().enumerate() {
             written[class].get_or_insert(id);
+            if selected[class] == choice
+                && children(&terms[id])
+                    .iter()
+                    .all(|&arg| ids[self.original[arg].0] == arg)
+            {
+                ids[class] = id;
+            }
         }
         let mut sources = HashMap::new();
-        let mut ids = vec![0; self.choices.len()];
         for class in order {
+            if ids[class] != usize::MAX {
+                continue;
+            }
             let term = match &self.choices[class][selected[class]] {
                 Term::Call(name, args) => {
-                    Term::Call(name.clone(), args.iter().map(|&arg| ids[arg]).collect())
+                    // A joint call exposes a computation internal to its lowering
+                    // as its last child. Price that child once across roots, but
+                    // only rebuild it when another consumer actually reads it.
+                    let (name, args) = match name.strip_prefix("joint.") {
+                        Some(head) => (head, args.split_last()?.1),
+                        None => (name.as_str(), args.as_slice()),
+                    };
+                    Term::Call(name.into(), args.iter().map(|&arg| ids[arg]).collect())
                 }
                 term => term.clone(),
             };
-            ids[class] = *interned.entry(term.clone()).or_insert_with(|| {
-                terms.push(term);
-                if let Some(source) = written[class] {
-                    sources.insert(terms.len() - 1, source);
-                }
-                terms.len() - 1
-            });
+            ids[class] = terms.len();
+            terms.push(term);
+            if let Some(source) = written[class] {
+                sources.insert(ids[class], source);
+            }
         }
         Some(Extraction {
             roots: roots.into_iter().map(|class| ids[class]).collect(),
@@ -841,17 +1062,36 @@ impl ExecutionDag {
         })
     }
 
-    fn original_cost(&self, terms: &[Term], roots: &[usize]) -> u64 {
-        let mut seen = vec![false; terms.len()];
+    fn original_cost(&self, terms: &[Term], roots: &[usize]) -> u128 {
+        let mut seen = vec![0; terms.len()];
         let mut pending = roots.to_vec();
-        let mut cost = 0u64;
+        let mut cost = 0u128;
         while let Some(id) = pending.pop() {
-            if std::mem::replace(&mut seen[id], true) {
+            if std::mem::replace(&mut seen[id], 1) != 0 {
                 continue;
             }
-            let (class, choice) = self.original[id];
-            cost = cost.saturating_add(self.costs[class][choice]);
+            if self.stages.is_none() {
+                let (class, choice) = self.original[id];
+                cost += u128::from(self.costs[class][choice]);
+            }
             pending.extend(children(&terms[id]));
+        }
+        let Some(stages) = &self.stages else {
+            return cost;
+        };
+        // Written terms are numbered child first.
+        for (id, &(class, choice)) in self.original.iter().enumerate() {
+            if seen[id] == 0 {
+                continue;
+            }
+            if stages.witness[class] == choice && children(&terms[id]).iter().all(|&x| seen[x] == 2)
+            {
+                seen[id] = 2;
+            }
+            let work = stages
+                .workload
+                .cost(self.costs[class][choice], seen[id] == 2);
+            cost = cost.saturating_add(work);
         }
         cost
     }
@@ -860,9 +1100,39 @@ impl ExecutionDag {
     /// only once all its child classes have been finalized. Real sharing is
     /// measured later and can change which choices survive.
     fn cheapest_tree_choices(&self) -> Vec<usize> {
+        let mut costs = self.costs.clone();
+        if let Some(stages) = &self.stages {
+            // Explore sharing even if no individual read pays for setup.
+            for (class, &bytes) in stages.table_bytes.iter().enumerate() {
+                if bytes > 0 && stages.witness[class] != usize::MAX {
+                    costs[class][stages.witness[class]] = 0;
+                }
+            }
+        }
+        let mut seed = self.tree_choices(costs, |class, choice| {
+            self.stages.as_ref().is_none_or(|s| {
+                s.table_bytes[class] == 0
+                    || (s.table_bytes[class] <= s.workload.storage_bytes
+                        && s.witness[class] == choice)
+            })
+        });
+        if let Some(stages) = &self.stages {
+            for (selected, &witness) in seed.iter_mut().zip(&stages.witness) {
+                if witness != usize::MAX {
+                    *selected = witness;
+                }
+            }
+        }
+        seed
+    }
+
+    fn tree_choices(
+        &self,
+        mut costs: Vec<Vec<u64>>,
+        mut accept: impl FnMut(usize, usize) -> bool,
+    ) -> Vec<usize> {
         let mut parents = vec![Vec::new(); self.choices.len()];
         let mut remaining = vec![Vec::new(); self.choices.len()];
-        let mut costs = self.costs.clone();
         let mut ready = BinaryHeap::new();
         for (class, row) in self.choices.iter().enumerate() {
             for (choice, term) in row.iter().enumerate() {
@@ -878,7 +1148,7 @@ impl ExecutionDag {
         }
         let mut selected = vec![usize::MAX; self.choices.len()];
         while let Some(Reverse((cost, class, choice))) = ready.pop() {
-            if selected[class] != usize::MAX {
+            if selected[class] != usize::MAX || !accept(class, choice) {
                 continue;
             }
             selected[class] = choice;
@@ -898,25 +1168,55 @@ impl ExecutionDag {
     /// Return the cost of the union of cones, and its child-first order.
     /// Terms such as `reverse(reverse(x))` can introduce cyclic e-classes,
     /// so a trial representative must first yield an acyclic query plan.
-    fn plan(&self, selected: &[usize], roots: &[usize]) -> Option<(u64, Vec<usize>)> {
-        let mut seen = vec![0; selected.len()];
+    fn plan(&self, selected: &[usize], roots: &[usize]) -> Option<(u128, Vec<usize>)> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Visit {
+            Unseen,
+            Visiting,
+            Live,
+            Fixed,
+        }
+        let mut seen = vec![Visit::Unseen; selected.len()];
         let mut stack: Vec<_> = roots.iter().map(|&root| (root, false)).collect();
         let mut order = Vec::new();
-        let mut cost = 0u64;
+        let mut cost = 0u128;
+        let mut storage = 0u64;
         while let Some((class, finish)) = stack.pop() {
             if finish {
-                seen[class] = 2;
+                let choice = selected[class];
+                let work = self.costs[class][choice];
+                seen[class] = Visit::Live;
+                if let Some(stages) = &self.stages {
+                    let bytes = stages.table_bytes[class];
+                    if stages.witness[class] == choice
+                        && children(&self.choices[class][choice])
+                            .iter()
+                            .all(|&x| seen[x] == Visit::Fixed)
+                    {
+                        seen[class] = Visit::Fixed;
+                        storage = storage.checked_add(bytes)?;
+                        if storage > stages.workload.storage_bytes {
+                            return None;
+                        }
+                    } else if bytes != 0 {
+                        // Synthetic tables must actually use their witness.
+                        return None;
+                    }
+                    cost = cost
+                        .saturating_add(stages.workload.cost(work, seen[class] == Visit::Fixed));
+                } else {
+                    cost += u128::from(work);
+                }
                 order.push(class);
                 continue;
             }
             match seen[class] {
-                2 => continue,
-                1 => return None,
-                _ => seen[class] = 1,
+                Visit::Live | Visit::Fixed => continue,
+                Visit::Visiting => return None,
+                Visit::Unseen => seen[class] = Visit::Visiting,
             }
             let row = selected[class];
             let term = self.choices[class].get(row)?;
-            cost = cost.saturating_add(self.costs[class][row]);
             stack.push((class, true));
             stack.extend(children(term).iter().rev().map(|&arg| (arg, false)));
         }
@@ -1047,13 +1347,19 @@ impl CostModel {
                 element_bytes,
             });
         }
+        state.constructor_enodes("lookup-lanes", |row| {
+            if let Some(&class) = classes.get(&row.children[0]) {
+                let lanes = state.value_to_base::<i64>(row.children[1]).max(1) as u64;
+                elements[class] = elements[class].saturating_mul(lanes);
+            }
+        })?;
         state.constructor_enodes("fixed-selector", |row| {
             if let Some(&class) = classes.get(&row.children[1]) {
                 let width = state.value_to_base::<i64>(row.children[2]);
                 selectors[class] = selectors[class].max(width.max(0) as u64);
             }
         })?;
-        if config.fixed_poisson {
+        if config.fixed_counts {
             poisson_rows.resize(classes.len(), 0);
             state.constructor_enodes("fixed-poisson-partition", |row| {
                 for (child, width) in [(0, 3), (2, 4)] {
@@ -1121,6 +1427,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_glm_can_make_two_written_branches_equal() {
+        use crate::types::fact;
+        use FactArg::Int;
+
+        let mut terms = vec![
+            Term::Leaf(0),
+            Term::Leaf(1),
+            Term::Leaf(2),
+            Term::Call("mul".into(), vec![0, 1]),
+            Term::Call("broadcast.Normal".into(), vec![3, 2]),
+            Term::Real(0),
+            Term::Call("regression.NormalGLM".into(), vec![0, 5, 1, 2]),
+            Term::Leaf(7),
+            Term::Call("ifelse".into(), vec![7, 4, 6]),
+        ];
+        let facts = [
+            fact("real-matrix", 0, [Int(3), Int(2)]),
+            fact("shape-real-vector", 1, [Int(2)]),
+            fact("shape-real", 2, []),
+            fact("shape-real-vector", 3, [Int(3)]),
+            fact("type-id", 4, [Int(1)]),
+            fact("bool-value", 7, []),
+            fact("portable-discardable", 7, []),
+            fact("type-id", 8, [Int(1)]),
+        ];
+        let result = optimise(
+            &mut terms,
+            &[8],
+            &facts,
+            Profile::Portable,
+            Stage::Source,
+            &RulePolicy::default(),
+        )
+        .expect("the GLM exposes identical branches");
+        assert_eq!(result.roots, [6]);
+    }
+
+    #[test]
     fn a_four_operand_term_survives_extraction() {
         let mut terms = vec![
             Term::Leaf(0),
@@ -1129,6 +1473,7 @@ mod tests {
             Term::Leaf(3),
             Term::Call("four".into(), vec![0, 1, 2, 3]),
             Term::Call("identity".into(), vec![4]),
+            Term::Call("outer".into(), vec![5]),
         ];
         let ty = |id| Fact {
             name: "type-id",
@@ -1137,15 +1482,19 @@ mod tests {
         let rules = RulePolicy::default();
         let extraction = optimise(
             &mut terms,
-            &[5],
+            &[5, 6],
             &[ty(4), ty(5)],
             Profile::Portable,
             Stage::Source,
             &rules,
         )
         .expect("identity removed");
-        assert_eq!(extraction.roots, [4]);
+        assert_eq!(extraction.roots[0], 4);
         assert_eq!(terms[4], Term::Call("four".into(), vec![0, 1, 2, 3]));
+        assert_eq!(
+            terms[extraction.roots[1]],
+            Term::Call("outer".into(), vec![4])
+        );
     }
 
     #[test]
@@ -1172,15 +1521,91 @@ mod tests {
     }
 
     #[test]
+    fn setup_and_runtime_have_independent_work_and_storage_limits() {
+        let mut terms = vec![
+            Term::Leaf(0),
+            Term::Leaf(1),
+            Term::Call("get".into(), vec![0, 1]),
+            Term::Call("broadcast.log".into(), vec![2]),
+            Term::Call("table.log".into(), vec![0]),
+        ];
+        let mut dag = ExecutionDag {
+            choices: terms.iter().cloned().map(|term| vec![term]).collect(),
+            costs: vec![vec![0], vec![0], vec![1], vec![3, 1], vec![4]],
+            stages: None,
+            original: (0..terms.len()).map(|i| (i, 0)).collect(),
+        };
+        dag.choices[3].push(Term::Call("get".into(), vec![4, 1]));
+        let literals = HashMap::from([((0, 0), Bounds(0.5, 1.0))]);
+        for (setup_weight, evaluations, storage_bytes, dtype, wins) in [
+            (1, 1, 16, Dtype::F32, false),
+            (2, 2, 16, Dtype::F32, false),
+            (1, 2, 16, Dtype::F32, true),
+            (1, 2, 15, Dtype::F32, false),
+            (1, 2, 16, Dtype::F64, false),
+            (1, 2, 32, Dtype::F64, true),
+        ] {
+            dag.analyse(
+                dtype,
+                &[4, 3, 3, 3, 4],
+                &literals,
+                Workload {
+                    setup_weight,
+                    evaluations,
+                    storage_bytes,
+                },
+            );
+            assert_eq!(
+                dag.improve(&mut terms.clone(), &[3], MAX_TRIAL_VISITS)
+                    .is_some(),
+                wins
+            );
+        }
+        // The second root shares the table and must fit the exact budget.
+        assert_eq!(dag.plan(&[0, 0, 0, 1, 0], &[3, 4]).unwrap().0, 6);
+        // A live alternative of the certified table, or a cycle without
+        // a fixed seed, cannot justify precomputation.
+        dag.choices[0].push(Term::Leaf(2));
+        dag.costs[0].push(0);
+        assert!(dag.plan(&[1, 0, 0, 1, 0], &[3]).is_none());
+        dag.choices[0].push(Term::Call("neg".into(), vec![0]));
+        dag.costs[0].push(0);
+        dag.analyse(
+            Dtype::F32,
+            &[4, 3, 3, 3, 4],
+            &HashMap::new(),
+            REPEATED_QUERY,
+        );
+        assert!(dag.improve(&mut terms, &[3], MAX_TRIAL_VISITS).is_none());
+    }
+
+    #[test]
     fn equal_cost_retains_the_original() {
         let mut terms = vec![Term::Leaf(0)];
         let dag = ExecutionDag {
             choices: vec![vec![Term::Leaf(0), Term::Integer(0)]],
             costs: vec![vec![0, 0]],
+            stages: None,
             original: vec![(0, 0)],
         };
         assert!(dag.improve(&mut terms, &[0], MAX_TRIAL_VISITS).is_none());
         assert_eq!(terms, [Term::Leaf(0)]);
+    }
+
+    #[test]
+    fn sharing_tied_roots_prefers_the_first_written_term() {
+        let x = Term::Leaf(0);
+        let z = Term::Call("z".into(), vec![0]);
+        let a = Term::Call("a".into(), vec![0]);
+        let mut terms = vec![x.clone(), z.clone(), a.clone()];
+        let dag = ExecutionDag {
+            choices: vec![vec![x], vec![a, z]],
+            costs: vec![vec![0], vec![1, 1]],
+            stages: None,
+            original: vec![(0, 0), (1, 1), (1, 0)],
+        };
+        let result = dag.improve(&mut terms, &[1, 2], MAX_TRIAL_VISITS).unwrap();
+        assert_eq!(result.roots, [1, 1]);
     }
 
     #[test]
@@ -1193,6 +1618,7 @@ mod tests {
         let mut dag = ExecutionDag {
             choices: vec![vec![input], vec![full], vec![late, early.clone()]],
             costs: vec![vec![0], vec![10], vec![2, 5]],
+            stages: None,
             original: vec![(0, 0), (1, 0), (2, 0)],
         };
         let mut single = original.clone();
@@ -1216,17 +1642,31 @@ mod tests {
             .roots;
         assert_eq!(shared[winners[0]], early);
         assert_eq!(winners[1], 1);
+
+        // The tree chooses early, but reusing the second output costs less.
+        let reuse = Term::Call("reuse".into(), vec![1]);
+        dag.choices[2].push(reuse.clone());
+        dag.costs[2] = vec![2, 5, 1];
+        let mut shared = original;
+        let winners = dag
+            .improve(&mut shared, &[2, 1], 2 * dag.choices.len())
+            .unwrap()
+            .roots;
+        assert_eq!(shared[winners[0]], reuse);
+        assert_eq!(winners[1], 1);
     }
 
     #[test]
     fn a_cycle_and_an_exhausted_budget_preserve_a_finite_plan() {
         let input = Term::Leaf(0);
         let costly = Term::Call("costly".into(), vec![0]);
-        let cycle = Term::Call("cycle".into(), vec![1]);
+        let cycle = Term::Call("cycle".into(), vec![2]);
+        let back = Term::Call("back".into(), vec![1]);
         let original = vec![input.clone(), costly.clone()];
         let mut dag = ExecutionDag {
-            choices: vec![vec![input], vec![costly, cycle]],
-            costs: vec![vec![0], vec![2, 0]],
+            choices: vec![vec![input], vec![costly, cycle], vec![back]],
+            costs: vec![vec![0], vec![2, 0], vec![0]],
+            stages: None,
             original: vec![(0, 0), (1, 0)],
         };
         let mut terms = original.clone();
@@ -1235,12 +1675,7 @@ mod tests {
 
         dag.choices[1].push(Term::Integer(1));
         dag.costs[1].push(1);
-        assert!(dag.improve(&mut terms, &[1], 1).is_none());
-        assert_eq!(terms, original);
-        let winner = dag
-            .improve(&mut terms, &[1], MAX_TRIAL_VISITS)
-            .unwrap()
-            .roots;
+        let winner = dag.improve(&mut terms, &[1], 0).unwrap().roots;
         assert_eq!(terms[winner[0]], Term::Integer(1));
     }
 }

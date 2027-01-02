@@ -1,7 +1,27 @@
 use flatppl_core::Module;
-use flatppl_core::{NodeId, Symbol};
+use flatppl_core::{Idx, Node, NodeId, RefNs, Symbol};
 use flatppl_model_analysis as analysis;
 use std::collections::HashSet;
+
+/// A reification or derivative can also supply a named expression in place of its RHS.
+pub(crate) fn input_names(m: &Module) -> HashSet<Symbol> {
+    let mut inputs = crate::canon::promoted_input_names(m);
+    for i in 0..m.node_count() {
+        let id = NodeId::from_usize(i);
+        if let Node::Call(c) = m.node(id)
+            && let Some(boundary) = &c.inputs
+            && let Some(entries) = flatppl_core::calling::reified_inputs(m, id, boundary)
+        {
+            inputs.extend(
+                entries
+                    .iter()
+                    .filter(|(_, r)| r.ns == RefNs::SelfMod)
+                    .flat_map(|(_, r)| m.alias_chain(r.name)),
+            );
+        }
+    }
+    inputs
+}
 
 /// Follow a statically selected tuple slot, record field or vector cell without
 /// reading through a promoted input. Analysis and lowering use the same projections.

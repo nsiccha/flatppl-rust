@@ -32,6 +32,20 @@ fn real_rounding_and_conjugation_emit_differentiable_real_queries() {
 }
 
 #[test]
+fn atan2_broadcast_reduces_to_a_differentiable_scalar() {
+    // d/dp sum(atan2.(p, [1,2])) at p=1 is 1/2 + 2/5.
+    for args in ["p, [1.0,2.0]", "[1.0,2.0], p"] {
+        let module = lower(&format!(
+            "p=elementof(reals)\ninputs=p\noutputs=sum(atan2.({args}))"
+        ));
+        for differentiate in [gradient, jvp, vjp] {
+            let d = differentiate(&module, &["p"]).unwrap();
+            lower(&flatppl_syntax::print(&d));
+        }
+    }
+}
+
+#[test]
 fn power_exponent_slope_reads_log_one_at_a_zero_base() {
     let module =
         lower("x = elementof(reals)\ny = elementof(reals)\ninputs = (x, y)\noutputs = pow(x, y)\n");
@@ -204,6 +218,10 @@ outputs = aggregate(sum, [], lanes[.i, .j] * w[.i, .j])
 #[test]
 fn logit_pullbacks_skip_rounded_probabilities() {
     for source in [
+        "eta = elementof(reals)\ninputs = eta\noutputs = log(invlogit(eta))",
+        "eta = elementof(reals)\np = invlogit(eta)\ninputs = eta\noutputs = log(1.0 - p)",
+        "eta = elementof(cartpow(reals, 4))\ninputs = eta\noutputs = sum(log.(1 .- invlogit.(eta)))",
+        "eta = elementof(cartpow(reals, 4))\ninputs = eta\noutputs = sum(log.(invlogit.(eta)))",
         "
 eta = elementof(reals)
 p = invlogit(eta)
@@ -227,6 +245,17 @@ outputs = logdensityof(Binomial(10, invlogit(eta)), 3)
 eta = elementof(cartpow(reals, 2))
 inputs = eta
 outputs = logdensityof(Binomial.([4, 7], invlogit.(eta)), [2, 7])
+",
+        "
+eta = elementof(cartpow(reals, 3))
+inputs = eta
+outputs = logdensityof(Categorical0.(softmax.([eta, eta])), [0, 2])
+",
+        "
+eta = elementof(cartpow(reals, 3))
+rows = softmax.([eta, eta, eta])
+inputs = eta
+outputs = logdensityof(Categorical.(rows[[2, 1]]), [3, 1])
 ",
     ] {
         let model = lower(source);

@@ -35,6 +35,17 @@ pub(crate) struct PositiveDefiniteFactor {
 const MAX_STATIC_FACTOR: usize = 64;
 
 impl Emitter<'_> {
+    pub(crate) fn check_measure_guard(&mut self, id: NodeId, valid: &Value) {
+        if self.m.is_measure_guard(id)
+            && !self
+                .constants
+                .get(&valid.ssa)
+                .is_some_and(|values| values.iter().all(|v| matches!(v, Scalar::Bool(true))))
+        {
+            self.record_parameter_validity(valid);
+        }
+    }
+
     pub(crate) fn record_parameter_validity(&mut self, valid: &Value) {
         if self.check_parameters {
             self.record_runtime_error(valid, PARAMETER_DOMAIN_STATUS);
@@ -335,10 +346,9 @@ impl Emitter<'_> {
 
     /// The element of a one-element `vector(x)`, the wrapper a batched kernel
     /// input puts around a parameter shared by every cell.
-    fn sole_element(&self, id: NodeId) -> NodeId {
-        let field = self.resolve_ref_one(id);
-        match self.m.node(field) {
-            Node::Call(c)
+    pub(crate) fn sole_element(&self, id: NodeId) -> NodeId {
+        match self.definition(id) {
+            Some(Node::Call(c))
                 if matches!(c.head, CallHead::Builtin(s) if self.resolve(s) == "vector")
                     && c.args.len() == 1
                     && c.named.is_empty() =>
@@ -350,15 +360,8 @@ impl Emitter<'_> {
     }
 
     /// The value set a computation guarantees for `id`, without reading inputs.
-    fn proven_set(&self, mut id: NodeId) -> Option<ParamSet> {
-        for _ in 0..self.m.binding_count() + 1 {
-            let next = self.resolve_ref_one(id);
-            if next == id {
-                break;
-            }
-            id = next;
-        }
-        let Node::Call(call) = self.m.node(id) else {
+    fn proven_set(&self, id: NodeId) -> Option<ParamSet> {
+        let Node::Call(call) = self.definition(id)? else {
             return None;
         };
         let CallHead::Builtin(head) = call.head else {

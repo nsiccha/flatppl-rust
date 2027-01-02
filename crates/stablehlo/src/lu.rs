@@ -390,10 +390,8 @@ impl Emitter<'_> {
         } else {
             (self.matmat(p, &b.0), self.matmat(p, &b.1))
         };
-        let yes = self.bool_value_const(true);
-        let no = self.bool_value_const(false);
-        let y = self.matrix_factor_solve(id, &l, &rhs, &yes, &yes)?;
-        let (re, im) = self.matrix_factor_solve(id, &u, &y, &no, &no)?;
+        let y = self.matrix_factor_solve(id, &l, &rhs, true, true)?;
+        let (re, im) = self.matrix_factor_solve(id, &u, &y, false, false)?;
         Ok(self.join_complex(&re, &im))
     }
 

@@ -21,8 +21,11 @@ use crate::RealPrecision;
 pub(crate) mod categorical;
 pub use categorical::repeated_pairs;
 mod circular;
+mod common;
 mod correlation;
 mod events;
+mod exponential_family;
+mod finite_sums;
 mod fixed_qr;
 mod grouped;
 mod grouped_counts;
@@ -31,6 +34,8 @@ mod grouped_poisson;
 mod grouped_positive;
 mod grouped_predictors;
 mod histogram;
+mod logistic;
+mod mergeable;
 mod metric;
 mod multivariate;
 mod packing;
@@ -40,10 +45,12 @@ mod repeated;
 mod report;
 mod runtime_partition;
 mod scalar;
+mod separable;
 mod sorted;
 mod structural;
 mod vectorize;
 use flatppl_core::graph::{build_call, build_record};
+pub use mergeable::prepare_mergeable_likelihood;
 pub use metric::{
     GaussianProjection, gaussian_blocks, gaussian_projection, geometric_projection,
     likelihood_projection,
@@ -203,7 +210,7 @@ fn relative_log(x: Expr, center: Expr) -> Expr {
         [
             near,
             map("log1p", [safe]),
-            map("sub", [map("log", [x]), op("log", [center])]),
+            map("sub", [map("log", [x]), map("log", [center])]),
         ],
     )
 }
@@ -353,10 +360,7 @@ fn materialize(m: &mut Module, expr: Expr) -> NodeId {
             }));
             let data = materialize(m, *data);
             let mut operands = vec![function, data];
-            for value in held {
-                let value = materialize(m, value);
-                operands.push(build_call(m, "vector", &[value]));
-            }
+            operands.extend(held.into_iter().map(|value| materialize(m, value)));
             build_call(m, "broadcast", &operands)
         }
     }
@@ -433,6 +437,27 @@ fn resolve(m: &Module, mut id: NodeId, boundary: &HashSet<Symbol>) -> NodeId {
         id = m.binding(bid).rhs;
     }
     id
+}
+
+fn selected_component(m: &Module, id: NodeId, inputs: &HashSet<Symbol>) -> Option<NodeId> {
+    let (base, part) = query::component(m, id)?;
+    let Node::Call(call) = m.node(resolve(m, base, inputs)) else {
+        return None;
+    };
+    match (call.head, part) {
+        (
+            CallHead::Builtin(BuiltinId::Record | BuiltinId::Table),
+            query::Component::Field(name),
+        ) => call
+            .named
+            .iter()
+            .find(|field| m.resolve(field.name) == name)
+            .map(|field| field.value),
+        (CallHead::Builtin(BuiltinId::Tuple), query::Component::Index(index)) => {
+            call.args.get(index).copied()
+        }
+        _ => None,
+    }
 }
 
 /// Resolve a field of a constructed record or table, including nested projections.
@@ -604,6 +629,18 @@ pub(crate) fn data_only_cached(
                 .iter()
                 .map(|&child| (child, locals.clone(), true))
                 .collect(),
+            // A standard linear algebra function has no runtime captures.
+            // Its explicit arguments still pass through the dependency check.
+            Node::Ref(Ref {
+                ns: RefNs::Module(_),
+                ..
+            }) if matches!(
+                graph::callee_member(m, id),
+                Some(flatppl_core::MemberId::ExtLinearAlgebra(_))
+            ) =>
+            {
+                vec![]
+            }
             Node::Ref(_) | Node::Axis(_) | Node::Hole => {
                 cache.insert(key, false);
                 continue;
@@ -664,6 +701,29 @@ fn per_cell_inner(
 ) -> Option<Factor> {
     let sum = call(m, id, "sum")?;
     let [arg] = *sum.args else { return None };
+    let factor = broadcast_factor(m, arg, boundary, scalar_captures, |_, _| None)?;
+    // An additional operand can repeat a singleton observation. Only
+    // collapse rows when each observation contributes exactly once.
+    if let (
+        Some(Type::Array { shape: rows, .. }),
+        Some(Type::Array {
+            shape: observed, ..
+        }),
+    ) = (m.type_of(arg), m.type_of(factor.observed))
+        && rows != observed
+    {
+        return None;
+    }
+    Some(factor)
+}
+
+fn broadcast_factor(
+    m: &Module,
+    arg: NodeId,
+    boundary: &HashSet<Symbol>,
+    scalar_captures: bool,
+    mut lift: impl FnMut(NodeId, &dyn Fn(NodeId) -> Option<NodeId>) -> Option<NodeId>,
+) -> Option<Factor> {
     let broadcast = call(m, resolve(m, arg, boundary), "broadcast")?;
     let args = broadcast.args.as_ref();
     if let [head, kernel, input, observed] = args
@@ -686,13 +746,6 @@ fn per_cell_inner(
     if inputs.len() != operands.len() {
         return None;
     }
-    let body = call(m, *body, "builtin_logdensityof")?;
-    let [kernel, record, point] = *body.args else {
-        return None;
-    };
-    let Node::Const(constructor) = m.node(kernel) else {
-        return None;
-    };
     let operand = |id| {
         let Node::Ref(r) = m.node(id) else {
             return None;
@@ -702,19 +755,53 @@ fn per_cell_inner(
             .position(|(_, input)| input == r)
             .map(|at| operands[at])
     };
+    let mut parameter = |id| {
+        operand(id)
+            .or_else(|| {
+                (scalar_captures
+                    && matches!(m.type_of(id), Some(Type::Scalar(_)))
+                    && data_only(m, id, boundary, boundary))
+                .then_some(id)
+            })
+            .or_else(|| lift(id, &operand))
+    };
+    // Broadcasting both the constructor and its density can leave a
+    // one-cell inner sum. Only scalar outer cells can erase that axis.
+    if scalar_captures && let Some(sum) = call(m, *body, "sum") {
+        let nested = call(m, resolve(m, *sum.args.first()?, boundary), "broadcast")?;
+        // Even an unused argument can supply the iteration axis.
+        for &arg in nested.args.get(1..)? {
+            match m.type_of(parameter(arg)?)? {
+                Type::Scalar(_) => {}
+                Type::Array { elem, .. } if matches!(**elem, Type::Scalar(_)) => {}
+                _ => return None,
+            }
+        }
+        let inner = per_cell(m, *body, boundary)?;
+        let observed = operand(inner.observed)?;
+        let parameters = inner
+            .parameters
+            .into_iter()
+            .map(|(name, id)| Some((name, parameter(id)?)))
+            .collect::<Option<_>>()?;
+        return Some(Factor {
+            constructor: inner.constructor,
+            parameters,
+            observed,
+        });
+    }
+    let body = call(m, *body, "builtin_logdensityof")?;
+    let [kernel, record, point] = *body.args else {
+        return None;
+    };
+    let Node::Const(constructor) = m.node(kernel) else {
+        return None;
+    };
     let record = call(m, record, "record")?;
     let parameters = record
         .named
         .iter()
-        .map(|a| {
-            let value = operand(a.value).or_else(|| {
-                (scalar_captures
-                    && matches!(m.type_of(a.value), Some(Type::Scalar(_)))
-                    && data_only(m, a.value, boundary, boundary))
-                .then_some(a.value)
-            })?;
-            Some((a.name, value))
-        })
+        .map(|a| Some((a.name, parameter(a.value)?)))
         .collect::<Option<Vec<_>>>()?;
     Some(Factor {
         constructor: *constructor,
@@ -731,6 +818,7 @@ struct Reducer {
     boundary: HashSet<Symbol>,
     allowed: HashSet<Symbol>,
     summaries: Vec<Symbol>,
+    common: common::CommonInputs,
     cache: HashMap<(Vec<DataKey>, &'static str), NodeId>,
     count: usize,
     next_serial: usize,
@@ -749,6 +837,7 @@ struct Reducer {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReductionPolicy {
     Disabled,
+    Mergeable,
     Portable,
     BrowserRegression,
     BeforeAd,
@@ -756,7 +845,7 @@ enum ReductionPolicy {
     SharedNormalScale,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum DataKey {
     Input(Symbol),
     Node(NodeId),
@@ -776,6 +865,7 @@ impl Reducer {
             boundary,
             allowed,
             summaries: Vec::new(),
+            common: common::CommonInputs::default(),
             cache: HashMap::new(),
             count: 0,
             next_serial: 0,
@@ -838,7 +928,12 @@ impl Reducer {
     ) -> Expr {
         let key = data
             .iter()
-            .map(|&data| self.data_key(m, data))
+            .map(|&data| match self.data_key(m, data) {
+                DataKey::Node(id) if self.preparing => {
+                    DataKey::Node(self.common.representative(m, id))
+                }
+                key => key,
+            })
             .collect::<Vec<_>>();
         if let Some(&id) = self.cache.get(&(key.clone(), kind)) {
             return Expr::Node(id);
@@ -884,6 +979,9 @@ impl Reducer {
     }
 
     fn reduce(&mut self, m: &mut Module, id: NodeId) -> Option<NodeId> {
+        if self.policy == ReductionPolicy::Mergeable {
+            return mergeable::reduce(self, m, id);
+        }
         if self.browser() {
             return self.reduce_regression(m, id);
         }
@@ -895,6 +993,11 @@ impl Reducer {
             };
             self.count += 1;
             return Some(materialize(m, score));
+        }
+        if let Some(result) = finite_sums::reduce(self, m, id) {
+            self.rule = Some(("finite sum", None));
+            self.count += 1;
+            return Some(materialize(m, result));
         }
         if let Some(result) = sorted::reduce(self, m, id) {
             self.rule = Some(("sorted Laplace distances", None));
@@ -924,8 +1027,20 @@ impl Reducer {
             self.count += 1;
             return Some(materialize(m, result));
         }
+        if let Some(result) = poisson::exposure(self, m, id) {
+            self.rule = Some(("Poisson exposure", None));
+            self.count += 1;
+            return Some(materialize(m, result));
+        }
         if let Some(result) = repeated::reduce(self, m, id) {
             return Some(result);
+        }
+        if self.preparing
+            && let Some(score) = logistic::reduce(self, m, id)
+        {
+            self.rule = Some(("signed logistic design", None));
+            self.count += 1;
+            return Some(materialize(m, score));
         }
         if let Some(result) = circular::reduce(self, m, id) {
             self.rule = Some(("circular statistics", None));
@@ -948,6 +1063,20 @@ impl Reducer {
         if let Some(result) = self.reduce_moments(m, id) {
             self.rule = Some(("scalar moments", None));
             return Some(result);
+        }
+        if self.preparing
+            && let Some(result) = exponential_family::reduce(self, m, id)
+        {
+            self.rule = Some(("exponential family statistics", None));
+            self.count += 1;
+            return Some(materialize(m, result));
+        }
+        if self.preparing
+            && let Some(result) = separable::reduce(self, m, id)
+        {
+            self.rule = Some(("separable sum", None));
+            self.count += 1;
+            return Some(materialize(m, result));
         }
         if let Some(result) = events::reduce(self, m, id) {
             return Some(result);
@@ -979,7 +1108,8 @@ impl Reducer {
     }
 
     fn reduce_moments(&mut self, m: &mut Module, id: NodeId) -> Option<NodeId> {
-        let f = per_cell(m, id, &self.boundary)?;
+        // A broadcast can bind the varying parameters and capture fixed scalars.
+        let f = per_cell_with_invariants(m, id, &self.boundary)?;
         self.reduce_moment_factor(m, &f)
     }
 
@@ -994,7 +1124,7 @@ impl Reducer {
         let [Dim::Static(size)] = shape.as_ref() else {
             return None;
         };
-        if *size < 2 || !matches!(*elem, Type::Scalar(_)) {
+        if !self.enough_rows(*size) || !matches!(*elem, Type::Scalar(_)) {
             return None;
         }
         let name = m.resolve(f.constructor).to_string();
@@ -1036,7 +1166,7 @@ impl Reducer {
             .map(|(_, id)| *id);
         let observed = f.observed;
         let x = Expr::Node(observed);
-        let n = num(*size as f64);
+        let n = self.observation_count(m, observed, *size);
         let real = matches!(*elem, Type::Scalar(ScalarType::Real));
         let scalar_support = match m.valueset_of(observed) {
             Some(ValueSet::CartPow(set, _)) => Some(set.as_ref()),
@@ -1063,9 +1193,26 @@ impl Reducer {
             "Normal" | "LogNormal" if real => {
                 let mu = mu?;
                 let sigma = sigma?;
-                if fixed
-                    .as_ref()
-                    .is_some_and(|v| v.iter().any(|x| !x.is_finite()))
+                // Centering must not hide overflow in x - mu before division.
+                let overflow = |x: f64| !(f32::MAX + x.abs() as f32).is_finite();
+                if let Some(values) = &fixed {
+                    if values
+                        .iter()
+                        .any(|&x| !x.is_finite() || name == "Normal" && overflow(x))
+                    {
+                        return None;
+                    }
+                } else if name == "Normal"
+                    // Negative literals can be calls to neg.
+                    && let Some(data) = call(
+                        m,
+                        resolve_record_field(m, observed, &self.boundary),
+                        "vector",
+                    )
+                    && data.args.iter().any(|&id| {
+                        matches!(histogram::fixed_scalar(m, id, self), Some(Scalar::Real(x))
+                            if overflow(x))
+                    })
                 {
                     return None;
                 }
@@ -1179,7 +1326,7 @@ impl Reducer {
                 let cross = op(
                     "mul",
                     [
-                        op("mul", [num(2.0), n.clone()]),
+                        n.clone(),
                         op(
                             "mul",
                             [z, op("divide", [residual_sum.clone(), sigma.clone()])],
@@ -1188,13 +1335,9 @@ impl Reducer {
                 );
                 let cross = op("ifelse", [op("iszero", [residual_sum]), num(0.0), cross]);
                 let spread = op("mul", [op("divide", [scale, sigma]), spread]);
-                let correction = op(
-                    "mul",
-                    [
-                        num(0.5),
-                        op("add", [cross, op("mul", [spread.clone(), spread])]),
-                    ],
-                );
+                // The half sum can fit even when the sum of squares overflows.
+                let half_spread = op("mul", [num(0.5), spread.clone()]);
+                let correction = op("add", [cross, op("mul", [half_spread, spread])]);
                 let score = if name == "Normal" {
                     op(
                         "sub",
@@ -1240,30 +1383,45 @@ impl Reducer {
                     score
                 }
             }
-            "Gamma" if real && positive => {
+            "Gamma" if real && (positive || (self.preparing && fixed.is_none())) => {
                 let shape = shape_parameter?;
                 let rate = rate?;
-                let first = op("get", [x.clone(), Expr::Integer(1)]);
-                let center = self.summary(
-                    m,
-                    observed,
-                    "positive_center",
-                    op(
-                        "add",
+                // Guard before taking logs. The scalar Gamma below still
+                // checks both live parameters on unsupported observations.
+                let (x, valid) = if positive {
+                    (x, None)
+                } else {
+                    let ok = map(
+                        "land",
                         [
-                            first.clone(),
-                            op(
-                                "sum",
-                                [map("divide", [map("sub", [x.clone(), first]), n.clone()])],
-                            ),
+                            map("isfinite", [x.clone()]),
+                            map("gt", [x.clone(), num(0.)]),
                         ],
-                    ),
-                );
+                    );
+                    let all =
+                        self.summary(m, observed, "all_positive_finite", op("lall", [ok.clone()]));
+                    let safe = multivariate::shared(m, map("ifelse", [ok, x, num(1.)]));
+                    (safe, Some(all))
+                };
+                // The mean of ratios is at most one. Scaling by the largest
+                // observation avoids both overflow and cancellation against
+                // a large first observation.
+                let scale = multivariate::shared(m, op("maximum", [x.clone()]));
+                let ratios = map("divide", [x.clone(), scale.clone()]);
+                let fraction = op("divide", [op("sum", [ratios]), n.clone()]);
+                let center =
+                    self.summary(m, observed, "positive_center", op("mul", [scale, fraction]));
                 let residual = self.summary(
                     m,
                     observed,
-                    "positive_residual_sum",
-                    op("sum", [map("sub", [x.clone(), center.clone()])]),
+                    "positive_residual_mean",
+                    op(
+                        "sum",
+                        [map(
+                            "divide",
+                            [map("sub", [x.clone(), center.clone()]), n.clone()],
+                        )],
+                    ),
                 );
                 let logs = self.summary(
                     m,
@@ -1271,19 +1429,19 @@ impl Reducer {
                     "positive_relative_log_sum",
                     op("sum", [relative_log(x, center.clone())]),
                 );
-                op(
+                let anchor = self.anchor(m, f, &parameters, center);
+                let linear = op("mul", [op("sub", [shape, num(1.)]), logs]);
+                let value = op(
                     "sub",
                     [
-                        op(
-                            "add",
-                            [
-                                op("mul", [n, self.anchor(m, f, &parameters, center)]),
-                                op("mul", [op("sub", [shape, num(1.0)]), logs]),
-                            ],
-                        ),
-                        op("mul", [rate, residual]),
+                        op("add", [op("mul", [n.clone(), anchor]), linear]),
+                        op("mul", [n, op("mul", [rate, residual])]),
                     ],
-                )
+                );
+                match valid {
+                    Some(valid) => op("ifelse", [valid, value, op("neg", [Expr::Constant("inf")])]),
+                    None => value,
+                }
             }
             "Beta" if real && interior => {
                 let alpha = alpha?;
@@ -1324,19 +1482,21 @@ impl Reducer {
             "Exponential" if real => {
                 let minimum = self.summary(m, observed, "minimum", op("minimum", [x.clone()]));
                 let valid = op("ge", [minimum.clone(), num(0.0)]);
-                let total = self.summary(
+                // The total may overflow even when the mean and log likelihood fit.
+                let mean = self.summary(
                     m,
                     observed,
-                    "nonnegative_sum",
-                    op("ifelse", [valid.clone(), op("sum", [x]), num(0.0)]),
+                    "nonnegative_mean",
+                    op(
+                        "ifelse",
+                        [
+                            valid.clone(),
+                            op("sum", [map("divide", [x, n.clone()])]),
+                            num(0.0),
+                        ],
+                    ),
                 );
-                let score = op(
-                    "sub",
-                    [
-                        op("mul", [n, self.anchor(m, f, &parameters, num(0.0))]),
-                        op("mul", [rate?, total]),
-                    ],
-                );
+                let score = op("mul", [n, self.anchor(m, f, &parameters, mean)]);
                 op(
                     "ifelse",
                     [
@@ -1449,6 +1609,11 @@ impl Reducer {
                         Expr::Integer(i64::from(*size)),
                     ],
                 );
+                let supported = if self.policy == ReductionPolicy::Mergeable {
+                    self.summary(m, observed, "bernoulli_valid", supported)
+                } else {
+                    supported
+                };
                 let outside = self.anchor(m, f, &parameters, Expr::Integer(2));
                 let p = p?;
                 let p_name = parameters[0].0;
@@ -1596,11 +1761,28 @@ impl Reducer {
         root: NodeId,
         mapped: &mut HashMap<NodeId, NodeId>,
     ) -> NodeId {
+        // Only calls have children or can match a reduction. Keep individual
+        // data values out of the memo table and respect input boundaries.
+        if !matches!(m.node(root), Node::Call(c) if c.inputs.is_none()) {
+            return root;
+        }
         if let Some(&id) = mapped.get(&root) {
             return id;
         }
-        if matches!(m.node(root), Node::Call(c) if c.inputs.is_some()) {
-            return root;
+        // A projection may discard a whole factor. Preparing that factor
+        // would also evaluate its unused index and parameter checks.
+        if self.preparing
+            && let Some(part) = selected_component(m, root, &self.boundary)
+        {
+            // Keep fixed data columns as projections. Their field paths
+            // supply the design and range proofs for regression.
+            let selected = if self.fixed(m, root) {
+                root
+            } else {
+                self.walk(m, part, mapped)
+            };
+            mapped.insert(root, selected);
+            return selected;
         }
         let children = m.node(root).children();
         let replacements: Vec<_> = children
@@ -1684,7 +1866,7 @@ fn reduce(
     precision: Option<RealPrecision>,
     report: Option<&mut ReductionReport>,
     policy: ReductionPolicy,
-) -> (usize, Vec<Symbol>, HashMap<NodeId, NodeId>) {
+) -> Reducer {
     let boundary = query::promoted_input_names(m);
     let summaries: Vec<_> = summary_bindings(m)
         .filter(|_| policy != ReductionPolicy::Disabled)
@@ -1714,20 +1896,28 @@ fn reduce(
         // within this transaction, including all occupied grouped buckets.
         reducer.data_proofs.get_mut().clear();
         reducer.fixed_proofs.get_mut().clear();
-        let rhs = reducer.walk(m, rhs, &mut mapped);
+        let mut rhs = reducer.walk(m, rhs, &mut mapped);
+        if reducer.binding == "outputs"
+            && matches!(
+                policy,
+                ReductionPolicy::Portable | ReductionPolicy::SharedNormalScale
+            )
+            && let Some(score) = repeated::score(&reducer, m, rhs)
+        {
+            rhs = score;
+            reducer.count += 1;
+        }
         m.set_binding_rhs(bid, rhs);
     }
     if reducer.count > 0 || folded {
         let _ = flatppl_infer::infer(m);
     }
     if let Some(report) = report {
-        report.decisions.extend(reducer.report.unwrap().decisions);
+        report
+            .decisions
+            .extend(reducer.report.take().unwrap().decisions);
     }
-    (
-        reducer.count,
-        reducer.summaries,
-        reducer.shared_normal_scale,
-    )
+    reducer
 }
 
 /// Combine fixed counts before source AD constructs one adjoint per observation.
@@ -1766,7 +1956,7 @@ pub fn sufficient_statistics_for_target(
     } else {
         ReductionPolicy::Portable
     };
-    reduce(m, allowed, None, report, policy).0
+    reduce(m, allowed, None, report, policy).count
 }
 
 /// Split a FlatPDL query into preparation and scoring without changing ordinary
@@ -1853,34 +2043,26 @@ fn try_prepare_likelihood(
         node: output,
         reason: reason.into(),
     };
-    let input_nodes = signature(m, "inputs");
-    let input_names: HashSet<_> = input_nodes
-        .iter()
-        .filter_map(|id| match m.node(*id) {
-            Node::Ref(r) if r.ns == RefNs::SelfMod => Some(m.resolve(r.name).to_string()),
-            _ => None,
-        })
-        .collect();
-    if data_inputs.iter().any(|name| !input_names.contains(name))
-        || data_inputs.iter().collect::<HashSet<_>>().len() != data_inputs.len()
-    {
-        return Err(refuse(
-            "data inputs must name distinct declared query inputs",
-        ));
-    }
-    let mut score = m.clone();
-    let roots = [score.intern("inputs"), score.intern("outputs")];
-    graph::retain_reachable(&mut score, &roots);
-    let declared: Vec<_> = data_inputs.iter().map(|name| score.intern(name)).collect();
-    let allowed: HashSet<_> = declared
-        .into_iter()
-        .flat_map(|name| score.alias_chain(name))
-        .collect();
-    let (_, added, shared_normal_scale) =
-        reduce(&mut score, allowed.clone(), Some(precision), report, policy);
+    let (mut score, allowed) = preparation_inputs(m, output, data_inputs)?;
+    let Reducer {
+        summaries: added,
+        shared_normal_scale,
+        ..
+    } = reduce(&mut score, allowed.clone(), Some(precision), report, policy);
     let boundary = query::promoted_input_names(&score);
-    let fixed = fixed_qr::prepare(&mut score, &boundary);
-    let mut candidates = summary_bindings(&score).peekable();
+    let mut proofs = HashMap::new();
+    let fixed = fixed_qr::prepare(&mut score, &boundary, &allowed, &mut proofs);
+    // Only a second split can expose design factors. Newly created ones
+    // are internal to the current preparation, never extra score arguments.
+    let design = score.bindings().filter_map(|(_, b)| {
+        (b.synthetic
+            && score.resolve(b.name).starts_with(regression::DESIGN)
+            && m.binding_by_name(b.name)
+                .is_some_and(|id| m.binding(id).synthetic)
+            && !boundary.contains(&b.name))
+        .then_some((b.name, b.rhs))
+    });
+    let mut candidates = summary_bindings(&score).chain(design).peekable();
     if candidates.peek().is_none() {
         return Ok(None);
     }
@@ -1889,7 +2071,6 @@ fn try_prepare_likelihood(
     let score_output = binding(&score, "outputs").unwrap();
     let reached = score_references(&score, score_output, &boundary);
     let added: HashSet<_> = added.into_iter().collect();
-    let mut proofs = HashMap::new();
     let mut summaries = Vec::new();
     for (name, rhs) in candidates.filter(|(name, _)| reached.contains(name)) {
         if fixed.contains(&name) || data_only_cached(&score, rhs, &allowed, &boundary, &mut proofs)
@@ -1908,6 +2089,55 @@ fn try_prepare_likelihood(
         (packed.summaries, packed.projections)
     } else {
         (summaries, Vec::new())
+    };
+    split_summaries(score, allowed, summaries, projections, shared_normal_scale).map(Some)
+}
+
+fn preparation_inputs(
+    m: &Module,
+    output: NodeId,
+    data_inputs: &[String],
+) -> Result<(Module, HashSet<Symbol>), PreparationError> {
+    let input_nodes = signature(m, "inputs");
+    let input_names: HashSet<_> = input_nodes
+        .iter()
+        .filter_map(|id| match m.node(*id) {
+            Node::Ref(r) if r.ns == RefNs::SelfMod => Some(m.resolve(r.name).to_string()),
+            _ => None,
+        })
+        .collect();
+    if data_inputs.iter().any(|name| !input_names.contains(name))
+        || data_inputs.iter().collect::<HashSet<_>>().len() != data_inputs.len()
+    {
+        return Err(PreparationError {
+            node: output,
+            reason: "data inputs must name distinct declared query inputs".into(),
+        });
+    }
+    let mut score = m.clone();
+    let roots = [score.intern("inputs"), score.intern("outputs")];
+    graph::retain_reachable(&mut score, &roots);
+    let declared: Vec<_> = data_inputs.iter().map(|name| score.intern(name)).collect();
+    let allowed: HashSet<_> = declared
+        .into_iter()
+        .flat_map(|name| score.alias_chain(name))
+        .collect();
+    Ok((score, allowed))
+}
+
+fn split_summaries(
+    mut score: Module,
+    allowed: HashSet<Symbol>,
+    summaries: Vec<Symbol>,
+    projections: Vec<(Symbol, NodeId)>,
+    shared_normal_scale: HashMap<NodeId, NodeId>,
+) -> Result<PreparedLikelihood, PreparationError> {
+    let input_nodes = signature(&score, "inputs");
+    let boundary = query::promoted_input_names(&score);
+    let score_output = binding(&score, "outputs").unwrap();
+    let refuse = |reason: &str| PreparationError {
+        node: score_output,
+        reason: reason.into(),
     };
     let mut preparation = score.clone();
     let outputs: Vec<_> = summaries
@@ -1965,26 +2195,32 @@ fn try_prepare_likelihood(
     for module in [&mut preparation, &mut score] {
         let roots = [module.intern("inputs"), module.intern("outputs")];
         graph::retain_reachable(module, &roots);
-        let diagnostics = flatppl_infer::infer(module);
-        if diagnostics
-            .iter()
-            .any(|d| matches!(d.severity, flatppl_infer::Severity::Error))
-        {
-            return Err(refuse(&format!(
-                "summary inference failed: {diagnostics:?}"
-            )));
-        }
+        infer_summary_query(module, score_output)?;
     }
     let summaries = summaries
         .iter()
         .map(|name| score.resolve(*name).to_string())
         .collect();
-    Ok(Some(PreparedLikelihood {
+    Ok(PreparedLikelihood {
         preparation,
         score,
         summaries,
         shared_normal_scale,
-    }))
+    })
+}
+
+fn infer_summary_query(module: &mut Module, node: NodeId) -> Result<(), PreparationError> {
+    let diagnostics = flatppl_infer::infer(module);
+    if diagnostics
+        .iter()
+        .any(|d| matches!(d.severity, flatppl_infer::Severity::Error))
+    {
+        return Err(PreparationError {
+            node,
+            reason: format!("summary inference failed: {diagnostics:?}"),
+        });
+    }
+    Ok(())
 }
 
 fn summary_set(m: &mut Module, ty: &Type) -> Option<NodeId> {

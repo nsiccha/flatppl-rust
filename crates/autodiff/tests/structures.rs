@@ -13,6 +13,35 @@ fn lower(source: &str) -> Module {
 }
 
 #[test]
+fn stacked_row_scales_share_a_pullback_with_a_column_per_factor() {
+    let rows = (1..=16)
+        .map(|i| match i % 3 {
+            0 => format!("x .* s[{i}] .* x"),
+            1 => format!("y .* a .* s[{i}]"),
+            _ => format!("x .* s[{i}]"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let module = lower(&format!(
+        "
+x = elementof(cartpow(reals, 3))
+y = elementof(cartpow(reals, 3))
+a = elementof(reals)
+s = elementof(cartpow(reals, 16))
+inputs = (x, y, a, s)
+outputs = sum(rowstack([{rows}]))
+"
+    ));
+    for transform in [gradient, jvp, vjp] {
+        let derivative = transform(&module, &["x", "y", "a", "s"]).unwrap();
+        let text = flatppl_syntax::print(&derivative);
+        assert!(text.contains("addaxes("), "{text}");
+        let reparsed = lower(&text);
+        flatppl_determinizer::is_flatpdl(&reparsed).unwrap();
+    }
+}
+
+#[test]
 fn slices_stacks_and_accumulates_repeated_matrix_gathers() {
     let module = lower(
         "

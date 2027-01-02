@@ -7,6 +7,8 @@
 //! An array of arrays (§03 "Vectors of vectors are not interpreted as matrices")
 //! lowers to the same tensor as a matrix, so its nesting is read from the inferred type.
 
+use std::collections::{BTreeMap, HashSet};
+
 use flatppl_core::{BuiltinId, ConstRef};
 use flatppl_core::{CallHead, Node, NodeId, Scalar, Type};
 
@@ -217,6 +219,156 @@ pub(crate) fn lower_onehot(
     Ok(e.convert(&hit, ElemKind::Real))
 }
 
+/// At high update density, avoid a full mask per update and batch lane.
+pub(crate) fn point_sum(e: &mut Emitter, id: NodeId) -> Option<Result<Value, EmitError>> {
+    use flatppl_core::{Dim, ScalarType};
+
+    if e.restrict_enzyme_compatible() {
+        return None;
+    }
+    let Type::Array { shape, elem } = e.type_of(id)? else {
+        return None;
+    };
+    let [Dim::Static(n)] = **shape else {
+        return None;
+    };
+    let n = n as usize;
+    if n == 0 || **elem != Type::Scalar(ScalarType::Real) {
+        return None;
+    }
+    let mut terms = Vec::new();
+    let has_zero = point_terms(e, id, n, &mut HashSet::new(), &mut terms)?;
+    // Each binary sum has one fewer join than updates.
+    let updates = terms.len().div_ceil(2);
+    if updates < 64 || updates < n.div_ceil(2) {
+        return None;
+    }
+    if updates < n || updates < 128 {
+        // Short sums usually fuse better as masks. Direct reads can become a
+        // gather. Clustered writes still pay after egglog combines neighbours
+        // because most additions run on scalars instead of whole vectors.
+        let direct = updates >= n
+            && (e.target() != crate::Target::Gpu || e.host_batch || has_zero)
+            && terms.iter().flatten().all(|&(_, v)| {
+                matches!(e.unbound_node(v), Some(Node::Call(c))
+                    if matches!(c.head.builtin(), Some(BuiltinId::Get | BuiltinId::Get0)))
+            });
+        if !direct {
+            let cells: HashSet<_> = terms.iter().flatten().map(|&(i, _)| i).collect();
+            if cells.len() > updates / 3 {
+                return None;
+            }
+        }
+    }
+    // Merge only overlapping cells. The postorder traversal keeps the
+    // original grouping of additions even when several reads share a cell.
+    let mut stack = Vec::new();
+    for term in terms {
+        if let Some((index, value)) = term {
+            let v = match e.lower_node(value) {
+                Ok(v) if v.elem == ElemKind::Real && v.ty == MlirTy::Scalar => v,
+                Ok(_) => return None,
+                Err(err) => return Some(Err(err)),
+            };
+            stack.push(BTreeMap::from([(index, v)]));
+        } else {
+            let rhs = stack.pop()?;
+            let lhs = stack.last_mut()?;
+            for (i, b) in rhs {
+                lhs.entry(i).and_modify(|a| *a = e.add(a, &b)).or_insert(b);
+            }
+        }
+    }
+    let values = stack.pop()?;
+    let add_zero = has_zero || values.len() > 1;
+    let contiguous = values.keys().next_back()? + 1 - values.keys().next()? == values.len();
+    let zero = e.scalar(0.0);
+    let mut entries = vec![zero.clone(); n];
+    for (index, value) in values {
+        entries[index] = value;
+    }
+    let result = match e.gather_point_sums(&entries) {
+        Some(sums) => sums,
+        // On one GPU lane, gaps between runs make the fused concatenation
+        // more expensive than independent masks.
+        None if e.target() == crate::Target::Gpu && !e.host_batch && !contiguous => return None,
+        None => e.vector(&entries),
+    };
+    // A zero initializer or a contribution to a different cell adds +0.
+    // Preserve its effect on negative zero without materializing every mask.
+    Some(Ok(if add_zero {
+        let is_zero = e.compare("EQ", &result, &zero);
+        e.select(&is_zero, &zero, &result)
+    } else {
+        result
+    }))
+}
+
+/// Each point contributes one (index, scalar) pair. None joins two sums.
+/// Return whether a literal zero vector also contributed to the sum.
+fn point_terms(
+    e: &Emitter,
+    id: NodeId,
+    n: usize,
+    seen: &mut HashSet<NodeId>,
+    terms: &mut Vec<Option<(usize, NodeId)>>,
+) -> Option<bool> {
+    if e.bound_tensor(id).is_some() {
+        return None;
+    }
+    let Node::Call(call) = e.node(id) else {
+        return None;
+    };
+    match (call.head.builtin()?, call.args.as_ref()) {
+        // The normal memoized lowering handles shared subtrees.
+        (BuiltinId::Add, &[a, b]) => {
+            // A pullback can start from an explicit zero cotangent.
+            for (zero, rest) in [(a, b), (b, a)] {
+                if let Some(Node::Call(c)) = e.unbound_node(zero)
+                    && c.head.builtin() == Some(BuiltinId::Fill)
+                    && let &[v, len] = c.args.as_ref()
+                    && matches!(e.unbound_node(v), Some(Node::Lit(Scalar::Real(r))) if r.to_bits() == 0)
+                    && matches!(e.unbound_node(len), Some(Node::Lit(Scalar::Int(l))) if *l == n as i64)
+                {
+                    point_terms(e, rest, n, seen, terms)?;
+                    return Some(true);
+                }
+            }
+            // Reject ordinary chains of vector additions before walking
+            // every prefix of the chain.
+            if ![a, b].iter().all(|&child| {
+                matches!(e.node(child), Node::Call(c) if matches!(c.head.builtin(),
+                    Some(BuiltinId::Add | BuiltinId::Scatter | BuiltinId::Scatter0)))
+            }) || !seen.insert(id)
+            {
+                return None;
+            }
+            let left = point_terms(e, a, n, seen, terms)?;
+            let right = point_terms(e, b, n, seen, terms)?;
+            terms.push(None);
+            Some(left || right)
+        }
+        (op @ (BuiltinId::Scatter | BuiltinId::Scatter0), &[value, size, index]) => {
+            // Egglog may share the same literal across sums. A memo entry
+            // still denotes a fixed index when its tensor is a known scalar.
+            let fixed = |v| match e.unbound_node(v) {
+                Some(Node::Lit(Scalar::Int(i))) => Some(*i),
+                _ => e.bound_tensor(v).and_then(|value| e.constant_int(&value)),
+            };
+            let size = fixed(size)?;
+            let i = fixed(index)?;
+            let index =
+                usize::try_from(i.checked_sub(i64::from(op == BuiltinId::Scatter))?).ok()?;
+            if size != n as i64 || index >= n {
+                return None;
+            }
+            terms.push(Some((index, value)));
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
 /// `scatter(values, size, selectors...)`: add each value at its selected position
 /// of a zero array. An index or index vector selects coordinates of its axis. An
 /// `all` axis is a whole window of `values`.
@@ -284,9 +436,12 @@ pub(crate) fn lower_scatter(
         }
         let index = crate::ops::lower_selector(e, selector)?;
         // The fixed indices of the whole axis, in order, select it as `all` does.
-        if e.batch_rank(&index) == 0
-            && e.constant_integer_vector(&index)
-                .is_some_and(|v| v.iter().copied().eq(base..base + n as i64))
+        let fixed = (e.batch_rank(&index) == 0)
+            .then(|| e.constant_integer_vector(&index))
+            .flatten();
+        if fixed
+            .as_deref()
+            .is_some_and(|v| v.iter().copied().eq(base..base + n as i64))
         {
             window.push(expected.len());
             expected.push(n);
@@ -313,6 +468,13 @@ pub(crate) fn lower_scatter(
                 id,
                 format!("`{head}`: a selector index must be an integer"),
             ));
+        }
+        if size.len() == 1
+            && along.is_some()
+            && let Some(result) =
+                e.repeated_scatter(id, n, base, &index, fixed.as_deref(), &values)?
+        {
+            return Ok(result);
         }
         let index = e.checked_index(id, &index, n, base)?;
         let index = if base == 0 {
@@ -392,8 +554,19 @@ pub(crate) fn lower_scatter(
     // One update per call is a select under a coordinate mask: elementwise, no scatter.
     if point.is_empty() {
         let shape = tensor(&size);
-        let zero = e.scatter_zero(values.elem);
-        let zero = e.broadcast_in_dim(&zero, &[], shape.clone());
+        let scalar = e.scatter_zero(values.elem);
+        let zero = e.broadcast_in_dim(&scalar, &[], shape.clone());
+        // Keep a fixed one-point update as scalar components in short GPU
+        // recurrences. The next step can use them without a vector mask.
+        if let Some(width) = e.step_update_width(&zero)
+            && let [(index, None)] = coordinates.as_slice()
+            && let Some(i) = e.constant_int(index)
+            && (0..width as i64).contains(&i)
+        {
+            let mut rows = vec![scalar; width as usize];
+            rows[i as usize] = values;
+            return Ok(e.vector(&rows));
+        }
         let mask = e.one_point_mask(&size, &selected, &coordinates, &zero);
         let others: Vec<u64> = (0..size.len() as u64)
             .filter(|axis| !selected.contains(&(*axis as usize)))

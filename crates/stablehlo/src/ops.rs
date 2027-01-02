@@ -116,7 +116,17 @@ pub(crate) fn lower_builtin(
         "div" => binary(e, id, args, Emitter::floor_div),
         "mod" => binary(e, id, args, Emitter::floor_mod),
         "neg" => unary(e, id, args, Emitter::neg),
-        "log" => unary(e, id, args, Emitter::log),
+        "log" => {
+            let [value] = args_exact(id, args)?;
+            // Complex logarithms already took the principal-branch path above.
+            // Cancel before folding exp, which can lose even a fixed operand.
+            if let Some(x) = exp_argument(e, value) {
+                let x = e.lower_node(x)?;
+                return Ok(e.convert(&x, ElemKind::Real));
+            }
+            let value = e.lower_node(value)?;
+            Ok(e.log(&value))
+        }
         "exp" => unary(e, id, args, Emitter::exp),
         "sqrt" => unary(e, id, args, Emitter::sqrt),
         "cos" => unary(e, id, args, Emitter::cos),
@@ -439,6 +449,26 @@ pub(crate) fn args_exact<const N: usize>(
 ) -> Result<[NodeId; N], EmitError> {
     <[NodeId; N]>::try_from(args)
         .map_err(|_| EmitError::at(id, format!("expected {N} argument(s), got {}", args.len())))
+}
+
+// Both scalar and dotted exp preserve their operand's shape. Follow a
+// shared definition only up to the query input or callback boundary.
+fn exp_argument(e: &Emitter, value: NodeId) -> Option<NodeId> {
+    let Node::Call(call) = e.definition(value)? else {
+        return None;
+    };
+    if call.inputs.is_some() || !call.named.is_empty() {
+        return None;
+    }
+    match (call.head.builtin(), call.args.as_ref()) {
+        (Some(BuiltinId::Exp), [x]) => Some(*x),
+        (Some(BuiltinId::Broadcast), [f, x])
+            if e.const_ref(*f) == Some(ConstRef::Builtin(BuiltinId::Exp)) =>
+        {
+            Some(*x)
+        }
+        _ => None,
+    }
 }
 
 fn unary<'m>(
@@ -1724,6 +1754,17 @@ pub(crate) fn lower_bare_arith<'m>(
     {
         return result;
     }
+    if head == "add"
+        && let Some(result) = crate::arrays::point_sum(e, id)
+    {
+        return result;
+    }
+    if head == "sub"
+        && e.sufficient_statistics
+        && let Some(score) = crate::registry::relative_score(e, a, b)?
+    {
+        return Ok(score);
+    }
     let (sa, sb) = (arith_shape(e, a), arith_shape(e, b));
     let shape = |n: NodeId| match e.type_of(n) {
         Some(t) => format!("{t:?}"),
@@ -1960,6 +2001,7 @@ fn lower_ifelse(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, E
         return choice;
     }
     let c = lower_predicate(e, c, "ifelse condition")?;
+    e.check_measure_guard(id, &c);
     // The two BRANCHES must share an orientation: selecting between a row and a
     // column is not defined, and neither the `broadcast_pair` below nor
     // `Emitter::select` can see the difference (both are `tensor<nxf32>`).
@@ -2814,7 +2856,8 @@ fn lower_pi(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, EmitE
 /// (StableHLO's elementwise ops require identical operand shapes — no
 /// implicit scalar broadcast).
 ///
-/// The shift is `floor(max(v))`, not `max(v)`, for reverse-mode AD. The
+/// Enzyme uses `floor(max(v))` as the shift. A source derivative uses the
+/// maximum itself to share the shifted weights with the pullback. The
 /// value and gradient do not depend on the shift, but the adjoint of a
 /// max-reduce must recover which element attained the max, so Enzyme-JAX
 /// keeps an argmax on the tape. `floor` has a zero derivative, so no adjoint
@@ -2828,7 +2871,7 @@ fn lower_pi(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value, EmitE
 /// shape, not inside the per-element loop. A `NaN` max fails the test and
 /// propagates.
 ///
-/// The terms pass through `optimization_barrier`, so XLA computes them once
+/// In the Enzyme path the terms pass through `optimization_barrier`, so XLA computes them once
 /// for both reductions. Without it, any op between the max-reduce and its
 /// broadcast lets XLA CPU recompute the terms inside each reduce fusion,
 /// which doubled the forward cost of a Poisson mixture.
@@ -2850,7 +2893,69 @@ fn lower_logsumexp(e: &mut Emitter, id: NodeId, args: &[NodeId]) -> Result<Value
         // Ranked terms: the reduce below contracts the stacked axis together with
         // the elements' own axes, which the scalar identity cannot express.
     }
+    // Keep an explicit row of batched terms in columns. Its pullback
+    // uses the same shift and exponentials. Packing just the forward
+    // pass into a matrix would recompute both reductions.
+    if e.source_derivative
+        && let Node::Call(call) = e.node(e.resolve_ref_one(v))
+        && matches!(call.head, CallHead::Builtin(sym) if e.resolve(sym) == "vector")
+        && call.args.len() > 2
+    {
+        let ids = call.args.clone();
+        let terms = ids
+            .into_iter()
+            .map(|t| e.lower_node(t))
+            .collect::<Result<Vec<_>, _>>()?;
+        if terms.iter().any(|t| e.batch_rank(t) != 0)
+            && terms
+                .iter()
+                .all(|t| e.cell_ty(t) == MlirTy::Scalar && t.elem == ElemKind::Real)
+        {
+            let high = terms.iter().cloned().reduce(|a, b| e.max(&a, &b)).unwrap();
+            let magnitude = e.abs(&high);
+            let inf = e.inf(MlirTy::Scalar);
+            let saturated = e.compare("EQ", &magnitude, &inf);
+            let mut sum = e.scalar(0.0);
+            for t in terms {
+                let gap = e.sub(&t, &high);
+                let x = e.exp(&gap);
+                sum = e.add(&sum, &x);
+            }
+            let correction = e.log(&sum);
+            let result = e.add(&high, &correction);
+            return Ok(e.select(&saturated, &high, &result));
+        }
+    }
     let v = e.lower_node(v)?;
+    if let Some((_, total)) = e.unshifted_weights(&v) {
+        return Ok(e.log(&total));
+    }
+    // The source pullback uses exp(v - maximum(v)) / sum(exp(...)).
+    // Use that exact shift to share the maximum, numerator and denominator.
+    // Enzyme never differentiates a source derivative.
+    if e.source_derivative {
+        let m = e.reduce_max(&v);
+        let m_full = broadcast_to(e, id, &m, &v)?;
+        let shifted = e.sub(&v, &m_full);
+        let weights = e.exp(&shifted);
+        let sum = e.reduce_sum(&weights);
+        let log_sum = e.log(&sum);
+        let result = e.add(&log_sum, &m);
+        let magnitude = e.abs(&m);
+        let inf = e.inf(MlirTy::Scalar);
+        let saturated = e.compare("EQ", &magnitude, &inf);
+        // A CPU max reduction can return its identity on a NaN row. In
+        // that case propagate the NaN from the shifted sum as before.
+        let saturated = if e.target() == crate::Target::Cpu {
+            let valid = e.compare("EQ", &v, &v);
+            let valid = e.reduce_all(&valid);
+            // Keep the guard pure so adjacent normalizers can pack together.
+            e.binary("stablehlo.and", &saturated, &valid)
+        } else {
+            saturated
+        };
+        return Ok(e.select(&saturated, &m, &result));
+    }
     let v = e.unary("stablehlo.optimization_barrier", &v);
     let m = e.reduce_max(&v);
     let shift = e.floor(&m);

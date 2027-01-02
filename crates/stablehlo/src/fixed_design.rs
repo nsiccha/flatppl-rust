@@ -1,8 +1,10 @@
-//! Count Bernoulli and Binomial outcomes whose emitted logits agree for every scoring input.
+//! Share pointwise work and count binary outcomes on repeated fixed data.
 
 use super::constants::{MAX_FOLDED_ELEMENTS, element_count};
 use super::*;
 use std::collections::HashSet;
+
+const LOGIT_BLOCK: u64 = 32;
 
 #[derive(Default)]
 struct Design {
@@ -13,6 +15,39 @@ struct Design {
 }
 
 impl Design {
+    /// Visit each row with its group number, returning the first row of each
+    /// group. Require enough reuse to pay for the gather and its adjoint.
+    fn partition(
+        &self,
+        rows: usize,
+        min_reuse: usize,
+        mut visit: impl FnMut(usize, usize) -> Option<()>,
+    ) -> Option<Vec<Scalar>> {
+        if self.columns.is_empty() {
+            return None;
+        }
+        let mut indices = Vec::new();
+        let mut groups = HashMap::new();
+        let mut key = Vec::with_capacity(self.columns.len());
+        for i in 0..rows {
+            key.clear();
+            key.extend(self.columns.iter().map(|col| col[i]));
+            let group = if let Some(&group) = groups.get(&key) {
+                group
+            } else {
+                let group = indices.len();
+                if group >= rows / min_reuse {
+                    return None;
+                }
+                groups.insert(key.clone(), group);
+                indices.push(Scalar::Int(i as i64));
+                group
+            };
+            visit(i, group)?;
+        }
+        Some(indices)
+    }
+
     fn fixed_rows(&mut self, e: &Emitter, value: &Value, rows: usize, width: usize) -> Option<()> {
         if self.columns.len().checked_add(width)?.checked_mul(rows)? > MAX_FOLDED_ELEMENTS {
             return None;
@@ -83,6 +118,44 @@ impl Design {
 }
 
 impl Emitter<'_> {
+    /// Evaluate an expensive scalar operation on one representative per
+    /// fixed design row. Preserve all output cells in their original order.
+    pub(super) fn repeated_unary(&mut self, op: &str, x: &Value) -> Option<Value> {
+        let n = element_count(&x.ty)?;
+        if x.elem != ElemKind::Real
+            || !(64..=MAX_FOLDED_ELEMENTS).contains(&n)
+            || self.batch_rank(x) != 0
+        {
+            return None;
+        }
+        let mut design = Design::default();
+        design.visit(self, x, n)?;
+        let mut restore = Vec::new();
+        let indices = design.partition(n, 4, |_, j| {
+            restore.push(Scalar::Int(j as i64));
+            Some(())
+        })?;
+        let axes = Axes {
+            batch: 0,
+            layers: vec![1],
+        };
+        let ty = MlirTy::Ranked(vec![Some(indices.len() as u64)]);
+        let indices = self.folded_constant(indices, ty, axes.clone())?;
+        let ty = MlirTy::Ranked(vec![Some(n as u64)]);
+        let restore = self.folded_constant(restore, ty.clone(), axes.clone())?;
+        let reps = self
+            .design_rows(x, &indices, &mut HashMap::new())
+            .unwrap_or_else(|| {
+                let flat = self.reshape_axes(x, ty, axes);
+                self.gather(&flat, &indices, 0)
+            });
+        let values = self.unary(op, &reps);
+        // Keep XLA from recomputing the map in each lane of the gather.
+        let values = self.unary("stablehlo.optimization_barrier", &values);
+        let flat = self.gather(&values, &restore, 0);
+        Some(self.reshape_axes(&flat, x.ty.clone(), self.axes_of(x)))
+    }
+
     /// A binary law on a fixed design and response. `parameter` is the
     /// linear predictor of a link density (`logit`), or a probability whose
     /// logit the emitter recovers.
@@ -101,7 +174,10 @@ impl Emitter<'_> {
         }
         let observed_type = self.type_of(observed)?;
         let (ty, _) = crate::types::mlir_type_of_ty(observed, observed_type, self.dtype).ok()?;
-        if !matches!(element_count(&ty), Some(2..=MAX_FOLDED_ELEMENTS)) {
+        let rows = element_count(&ty)?;
+        let group = (2..=MAX_FOLDED_ELEMENTS).contains(&rows);
+        let block = trials.is_none() && self.block_binary_rows(&ty, rows as u64);
+        if !group && !block {
             return None;
         }
         // A bound argument has no fixed cells. This also catches the usual
@@ -130,7 +206,7 @@ impl Emitter<'_> {
             }
             None => None,
         };
-        trial.fold_design_scans = true;
+        trial.fold_design_scans = group;
         let p = trial.lower_node(parameter).ok()?;
         trial.fold_design_scans = false;
         if p.ty != y.ty || trial.batch_rank(&p) != 0 {
@@ -141,9 +217,72 @@ impl Emitter<'_> {
         } else {
             trial.invlogit_operand(&p)?
         };
-        let result = trial.count_binary_rows(&z, &y, trials.as_ref())?;
+        let result = if group && let Some(score) = trial.count_binary_rows(&z, &y, trials.as_ref())
+        {
+            score
+        } else if block {
+            trial.block_bernoulli_logits(&z, &y, rows as u64)?
+        } else {
+            return None;
+        };
         *self = trial;
         Some(result)
+    }
+
+    // Padding a flattened matrix forces a copy before the reduction.
+    // Block a matrix only when the factors fit without padding.
+    pub(crate) fn block_binary_rows(&self, ty: &MlirTy, rows: u64) -> bool {
+        self.target == crate::Target::Cpu
+            && matches!(self.dtype, Dtype::F64)
+            && !self.host_batch
+            && (shape(ty).len() == 1 || rows.is_multiple_of(4))
+            && rows >= LOGIT_BLOCK
+    }
+
+    /// Combine up to 32 factors (1 + exp(-|z|)) before taking a logarithm. Carry
+    /// the excess above one to preserve small tails. Each product is at most
+    /// 2^32, and zero padding contributes a factor of one.
+    pub(crate) fn block_bernoulli_logits(
+        &mut self,
+        z: &Value,
+        y: &Value,
+        rows: u64,
+    ) -> Option<Value> {
+        let one = self.scalar(1.0);
+        let zero = self.scalar(0.0);
+        let success = self.compare("EQ", y, &one);
+        let failure = self.compare("EQ", y, &zero);
+        let supported = self.or(&success, &failure);
+        if !self.always_true(&supported) {
+            return None;
+        }
+        let magnitude = self.abs(z);
+        let log_odds = self.neg(&magnitude);
+        let offset = crate::registry::bernoulli_offset(self, z, &success, &log_odds);
+        let linear = self.reduce_sum(&offset);
+        let mut excess = self.exp(&log_odds);
+        let mut height = LOGIT_BLOCK;
+        if shape(&excess.ty).len() > 1 {
+            height = height.min(1 << rows.trailing_zeros());
+            excess = self.reshape(&excess, MlirTy::Ranked(vec![Some(rows)]));
+        }
+        let width = rows.div_ceil(height);
+        if !rows.is_multiple_of(height) {
+            excess = self.pad_zeros(&excess, &[0], &[width * height - rows]);
+        }
+        excess = self.reshape(&excess, MlirTy::Ranked(vec![Some(height), Some(width)]));
+        while height > 1 {
+            height /= 2;
+            let a = self.slice(&excess, &[0, 0], &[height, width], &[1, 1]);
+            let b = self.slice(&excess, &[height, 0], &[height * 2, width], &[1, 1]);
+            let sum = self.add(&a, &b);
+            let product = self.mul(&a, &b);
+            excess = self.add(&sum, &product);
+        }
+        let excess = self.reshape(&excess, MlirTy::Ranked(vec![Some(width)]));
+        let logs = self.log1p(&excess);
+        let common = self.reduce_sum(&logs);
+        Some(self.sub(&linear, &common))
     }
 
     /// Select fixed rows before applying a shared GLM coefficient vector.
@@ -209,17 +348,39 @@ impl Emitter<'_> {
         if let Some(hit) = cache.get(&value.ssa) {
             return Some(hit.clone());
         }
-        if shape(&value.ty).len() != 1 || self.batch_rank(value) != 0 {
+        if self.batch_rank(value) != 0 {
             return None;
         }
         let ty = indices.ty.clone();
         let axes = self.axes_of(indices);
         let reduced = if self.constants.contains_key(&value.ssa) {
-            self.fold_gather_cells(value, indices, ty, axes)?
+            let flat = if shape(&value.ty).len() == 1 {
+                value.clone()
+            } else {
+                let len = element_count(&value.ty)? as u64;
+                self.reshape_axes(value, MlirTy::Ranked(vec![Some(len)]), axes.clone())
+            };
+            self.fold_gather_cells(&flat, indices, ty, axes)?
         } else {
             match self.pointwise.get(&value.ssa)?.op.clone() {
                 Pointwise::Broadcast(a, dims) if a.ty == MlirTy::Scalar => {
                     self.expand_axes(&a, &dims, ty, axes)
+                }
+                Pointwise::Dot(matrix, coeff, 1, 0, 0) => {
+                    let dims = MlirTy::Ranked(vec![shape(&indices.ty)[0], shape(&matrix.ty)[1]]);
+                    let selected =
+                        self.fold_gather_cells(&matrix, indices, dims, self.axes_of(&matrix))?;
+                    self.matvec(&selected, &coeff)
+                }
+                Pointwise::Unary(op, a) => {
+                    let a = self.design_rows(&a, indices, cache)?;
+                    self.unary(&op, &a)
+                }
+                Pointwise::Select(c, a, b) => {
+                    let c = self.design_rows(&c, indices, cache)?;
+                    let a = self.design_rows(&a, indices, cache)?;
+                    let b = self.design_rows(&b, indices, cache)?;
+                    self.select(&c, &a, &b)
                 }
                 Pointwise::Binary(op, a, b) => {
                     let a = self.design_rows(&a, indices, cache)?;
@@ -240,15 +401,9 @@ impl Emitter<'_> {
         rows: usize,
         trials: Option<&Value>,
     ) -> Option<(Value, Value, Value, f64)> {
-        if design.columns.is_empty() {
-            return None;
-        }
-        let mut groups = HashMap::new();
-        let mut indices = Vec::new();
         let mut counts: Vec<[u32; 2]> = Vec::new();
-        let mut key = Vec::with_capacity(design.columns.len());
         let mut constant = 0.;
-        for i in 0..rows {
+        let indices = design.partition(rows, 2, |i, group| {
             let y = self.fixed_scalar_at(y, i)?;
             let (n, k) = if let Some(trials) = trials {
                 // A product of Binomial laws keeps the original coefficients.
@@ -269,25 +424,13 @@ impl Emitter<'_> {
                 };
                 (1, hit)
             };
-            key.clear();
-            key.extend(design.columns.iter().map(|c| c[i]));
-            let group = if let Some(&group) = groups.get(&key) {
-                group
-            } else {
-                let group = indices.len();
-                groups.insert(key.clone(), group);
-                indices.push(Scalar::Int(i as i64));
+            if group == counts.len() {
                 counts.push([0; 2]);
-                group
-            };
-            // A gather and its reverse scatter have a cost. Require at least
-            // two observations per representative on average.
-            if indices.len() > rows / 2 {
-                return None;
             }
             counts[group][0] += n - k;
             counts[group][1] += k;
-        }
+            Some(())
+        })?;
         let ty = MlirTy::Ranked(vec![Some(indices.len() as u64)]);
         let axes = Axes {
             batch: 0,

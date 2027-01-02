@@ -1,6 +1,6 @@
-//! Opt-out policy for the embedded Egglog catalogues.
+//! Rule selection and extraction costs for the embedded Egglog catalogues.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
@@ -47,6 +47,7 @@ const PROGRAMS: &[(&str, &str)] = &[
         "stablehlo_links.egg",
         include_str!("rules/stablehlo_links.egg"),
     ),
+    ("stable_logs.egg", include_str!("rules/stable_logs.egg")),
     ("stan.egg", include_str!("rules/stan.egg")),
     ("statistical.egg", include_str!("rules/statistical.egg")),
 ];
@@ -244,9 +245,23 @@ impl fmt::Display for RuleSelector {
     }
 }
 
-/// An emission-local opt-out policy. Its default keeps all eligible rules.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct RulePolicy(Policy);
+/// Emission-local rule selection and expected reuse of fixed work.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RulePolicy {
+    disabled: Policy,
+    pub(super) workload: crate::engine::Workload,
+    pub(super) input_batches: BTreeMap<String, Vec<u64>>,
+}
+
+impl Default for RulePolicy {
+    fn default() -> Self {
+        Self {
+            disabled: Policy::Default,
+            workload: crate::engine::REPEATED_QUERY,
+            input_batches: BTreeMap::new(),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 enum Policy {
@@ -309,25 +324,57 @@ impl RulePolicy {
         {
             Self::default()
         } else {
-            Self(Policy::Filtered(Arc::new(disabled)))
+            Self {
+                disabled: Policy::Filtered(Arc::new(disabled)),
+                ..Self::default()
+            }
         }
     }
 
     pub const fn all_disabled() -> Self {
-        Self(Policy::AllDisabled)
+        Self {
+            disabled: Policy::AllDisabled,
+            workload: crate::engine::REPEATED_QUERY,
+            input_batches: BTreeMap::new(),
+        }
+    }
+
+    /// Set the expected number of evaluations per setup, with a minimum of one.
+    /// The default assumes the smallest repeated workload, two evaluations.
+    pub fn with_evaluations(mut self, count: u64) -> Self {
+        self.workload.evaluations = count.max(1);
+        self
+    }
+
+    /// Expected calls sharing one setup, before accounting for mapped indices.
+    pub fn evaluations(&self) -> u64 {
+        self.workload.evaluations
+    }
+
+    /// Host ABI batch extents, with singleton dimensions for shared axes.
+    #[doc(hidden)]
+    pub fn set_input_batch(&mut self, name: &str, shape: Vec<u64>) {
+        self.input_batches.insert(name.into(), shape);
+    }
+
+    /// Limit the total bytes in new precomputed lookup tables per extraction.
+    pub fn with_table_budget(mut self, bytes: u64) -> Self {
+        self.workload.storage_bytes = bytes;
+        self
     }
 
     pub const fn is_all_disabled(&self) -> bool {
-        matches!(self.0, Policy::AllDisabled)
+        matches!(self.disabled, Policy::AllDisabled)
     }
 
+    /// Whether the rule catalogue is unchanged. Costs affect extraction only.
     pub const fn is_default(&self) -> bool {
-        matches!(self.0, Policy::Default)
+        matches!(self.disabled, Policy::Default)
     }
 
     /// Whether an authored rule is disabled directly or by its ruleset.
     pub fn disables_rule(&self, name: &str) -> bool {
-        match &self.0 {
+        match &self.disabled {
             Policy::Default => false,
             Policy::Filtered(disabled) => {
                 disabled.rules.contains(name)
@@ -340,7 +387,7 @@ impl RulePolicy {
     }
 
     fn disables_rule_in_set(&self, name: &str, ruleset: &str) -> bool {
-        match &self.0 {
+        match &self.disabled {
             Policy::Default => false,
             Policy::Filtered(disabled) => {
                 disabled.rules.contains(name) || disabled.rulesets.contains(ruleset)
@@ -350,7 +397,7 @@ impl RulePolicy {
     }
 
     pub fn disables_ruleset(&self, name: &str) -> bool {
-        match &self.0 {
+        match &self.disabled {
             Policy::Default => false,
             Policy::Filtered(disabled) => disabled.rulesets.contains(name),
             Policy::AllDisabled => true,
@@ -362,7 +409,7 @@ impl RulePolicy {
     }
 
     pub fn disables_pass(&self, name: &str) -> bool {
-        match &self.0 {
+        match &self.disabled {
             Policy::Default => false,
             Policy::Filtered(disabled) => disabled.passes.contains(name),
             Policy::AllDisabled => true,
@@ -370,7 +417,7 @@ impl RulePolicy {
     }
 
     pub fn disables_stage(&self, stage: crate::Stage) -> bool {
-        match &self.0 {
+        match &self.disabled {
             Policy::Default => false,
             Policy::Filtered(disabled) => disabled.stages.contains(stage_name(stage)),
             Policy::AllDisabled => true,

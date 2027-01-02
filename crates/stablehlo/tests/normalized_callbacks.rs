@@ -465,3 +465,36 @@ fn log_shift_rescales_the_absolute_tolerance_in_one_and_two_dimensions() {
         );
     }
 }
+
+#[test]
+fn ordering_iid_draws_preserves_the_runtime_parameter_and_rng() {
+    for law in [
+        "normalize(superpose(weighted(0.5, Normal(0.0, 1.0)), weighted(0.5, Normal(0.0, a))))",
+        "pushfwd(fn(exp(_)), Normal(0.0, a))",
+        "Uniform(interval(0.0, a))",
+    ] {
+        for set in ["reals", "posreals"] {
+            let model = format!(
+                "a = elementof({set})\nrng = elementof(rngstates)\nM = iid({law}, 3)\ninputs = (rng, a)\n"
+            );
+            let sample = |measure| {
+                emit(
+                    &format!("{model}c, r = rand({measure}, rng)\noutputs = (c, r)"),
+                    &Mode::Sample,
+                )
+            };
+            let unordered = sample("M");
+            for measure in [
+                "normalize(truncate(M, ordered(3)))",
+                "tilt(M, Lebesgue(ordered(3)))",
+            ] {
+                let ordered = sample(measure);
+                assert!(ordered.contains("stablehlo.sort"), "{ordered}");
+                assert_eq!(
+                    ordered.matches("stablehlo.rng_bit_generator").count(),
+                    unordered.matches("stablehlo.rng_bit_generator").count()
+                );
+            }
+        }
+    }
+}

@@ -5,8 +5,7 @@ use std::collections::HashSet;
 
 use flatppl_core::graph::{call, expect_call, rebuild_with_children};
 use flatppl_core::{
-    BuiltinId as B, ConstRef, DistId, Idx, Module, Node, NodeId, RefNs, Scalar, ScalarType, Symbol,
-    Type,
+    BuiltinId as B, ConstRef, DistId, Module, Node, NodeId, Scalar, ScalarType, Symbol, Type,
 };
 
 use crate::density::builtin_op;
@@ -59,25 +58,8 @@ pub(crate) struct Stabilize {
 
 impl Stabilize {
     pub(crate) fn new(m: &Module) -> Self {
-        let mut inputs = crate::canon::promoted_input_names(m);
-        // A reification or derivative may also cut the graph at a named
-        // expression. Its supplied value need not equal the original RHS.
-        for i in 0..m.node_count() {
-            let id = NodeId::from_usize(i);
-            if let Node::Call(c) = m.node(id)
-                && let Some(boundary) = &c.inputs
-                && let Some(entries) = flatppl_core::calling::reified_inputs(m, id, boundary)
-            {
-                inputs.extend(
-                    entries
-                        .iter()
-                        .filter(|(_, r)| r.ns == RefNs::SelfMod)
-                        .map(|(_, r)| r.name),
-                );
-            }
-        }
         Self {
-            inputs,
+            inputs: crate::query_analysis::input_names(m),
             pending: HashSet::new(),
         }
     }

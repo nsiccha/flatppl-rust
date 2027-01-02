@@ -10,8 +10,8 @@
 //!
 //! §04 defines the operation pointwise: `aggregate` "evaluates `expr` at every
 //! combination of values of its named axes and reduces the resulting scalars by
-//! `f_reduction` along the axes that do not appear in `output_axes`". FlatPPL is
-//! loop-free, and so is StableHLO, so the enumeration is realized as a SHAPE:
+//! `f_reduction` along the axes that do not appear in `output_axes`". Unless a
+//! direct reduction applies, a tensor shape represents that enumeration.
 //!
 //! 1. every distinct axis name in the body gets one dimension of a common
 //!    **frame**, the `output_axes` first (in their declared order) and the
@@ -191,6 +191,12 @@ pub(crate) fn lower_aggregate(
     collect_sites(e, body, &mut sites, &mut HashSet::new(), false)?;
 
     let frame = build_frame(e, id, &output_axes, &sites)?;
+    if reduction == Reduction::Sum
+        && e.target() == crate::Target::Cpu
+        && let Some(counts) = count_thresholds(e, id, body, &sites, &frame)
+    {
+        return Ok(counts);
+    }
 
     let mut bindings = Vec::with_capacity(sites.len());
     for site in &sites {
@@ -201,6 +207,120 @@ pub(crate) fn lower_aggregate(
     let cell = e.lower_with_bindings(body, bindings)?;
     let cell = require_frame_shaped(e, id, &cell, &frame)?;
     reduce(e, id, reduction, &cell, &frame)
+}
+
+/// A fixed ordered grid makes the matching thresholds a prefix or suffix.
+/// One binary search per point avoids the CPU's full comparison matrix.
+fn count_thresholds(
+    e: &mut Emitter,
+    id: NodeId,
+    body: NodeId,
+    sites: &[Site],
+    frame: &Frame,
+) -> Option<Value> {
+    let ([a, b], &[m, n]) = (sites, frame.lens.as_slice()) else {
+        return None;
+    };
+    // Keep short reductions and small, foldable frames on the ordinary path.
+    const SMALL_FRAME: u64 = 4_096;
+    if frame.n_out != 1
+        || e.node_kind(id) != ElemKind::Int
+        || !e.int_fits(i64::try_from(n).ok()?)
+        || n < 64
+        || m.checked_mul(n)? <= SMALL_FRAME
+    {
+        return None;
+    }
+    let ([Sel::Axis(axis)], [Sel::Axis(_)]) = (&a.sels[..], &b.sels[..]) else {
+        return None;
+    };
+    let Node::Call(call) = e.node(body) else {
+        return None;
+    };
+    let CallHead::Builtin(op) = call.head else {
+        return None;
+    };
+    if !call.named.is_empty() || call.args.as_ref() != [a.get_id, b.get_id] {
+        return None;
+    }
+    let thresholds_first = axis.name == frame.axes[1];
+    let direction = match (op.name(), thresholds_first) {
+        ("le", true) | ("ge", false) => "LE",
+        ("lt", true) | ("gt", false) => "LT",
+        ("ge", true) | ("le", false) => "GE",
+        ("gt", true) | ("lt", false) => "GT",
+        _ => return None,
+    };
+    let (thresholds, points) = if thresholds_first { (a, b) } else { (b, a) };
+    let mut edges = e.lower_node(thresholds.container).ok()?;
+    let x = e.lower_node(points.container).ok()?;
+    if e.batch_rank(&edges) != 0
+        || matches!(&x.ty, MlirTy::Ranked(dims) if dims.contains(&None))
+        || !matches!(edges.elem, ElemKind::Int | ElemKind::Real)
+        || !matches!(x.elem, ElemKind::Int | ElemKind::Real)
+        || !e.fixed_nondecreasing(&edges)
+    {
+        return None;
+    }
+    // Reverse the grid for a suffix. Complementing the opposite predicate
+    // would give a full count for a NaN point, which matches no threshold.
+    if matches!(direction, "GT" | "GE") {
+        edges = e.reverse(&edges, &[0]);
+    }
+    // Each point selects one scalar from the same vector, including under
+    // a mapped call. Keep the thresholds outside the callable batch.
+    let axes = e.axes_of(&x);
+    let x = e.axes_view(
+        &x,
+        Axes {
+            batch: 0,
+            layers: vec![axes.batch + 1],
+        },
+    );
+    // Try extending the prefix by each power of two, starting at the largest.
+    let zero = e.int_value_const(0);
+    let one = e.int_value_const(1);
+    let two = e.int_value_const(2);
+    let last = e.int_value_const(n as i64 - 1);
+    let advance = |e: &mut Emitter, count: &Value, step: &Value| {
+        let offset = e.sub(step, &one);
+        let index = e.add(count, &offset);
+        let index = e.min(&index, &last);
+        let threshold = e.gather_cells(&edges, &index, 0);
+        let inside = e.compare(direction, &threshold, &x);
+        let next = e.add(&index, &one);
+        e.select(&inside, &next, count)
+    };
+    // Let mapped comparisons stay in a single CPU fusion. A constant result
+    // can still fold even when the comparison frame is too big.
+    if axes.batch != 0 || (m <= SMALL_FRAME && e.stored_constant_finite(&x).is_some()) {
+        let mut count = zero;
+        for bit in (0..=n.ilog2()).rev() {
+            let step = e.int_value_const(1_i64 << bit);
+            count = advance(e, &count, &step);
+        }
+        return Some(e.axes_view(&count, axes));
+    }
+    // Pair steps to halve loop-carried copies without duplicating a deep
+    // chain of gathers in the CPU backend.
+    let mut count = e.broadcast_in_dim(&zero, &[], x.ty.clone());
+    let bits = u64::from(n.ilog2()) + 1;
+    if bits % 2 == 1 {
+        let step = e.int_value_const(1_i64 << (bits - 1));
+        count = advance(e, &count, &step);
+    }
+    let pairs = bits / 2;
+    let first = e.int_value_const(1_i64 << (2 * pairs - 1));
+    let result = e.matrix_loop(pairs, 0, &[count], |e, index, state| {
+        let shift = e.mul(index, &two);
+        let step = e.binary("stablehlo.shift_right_logical", &first, &shift);
+        let count = advance(e, &state[0], &step);
+        let half = e.binary("stablehlo.shift_right_logical", &step, &one);
+        vec![advance(e, &count, &half)]
+    });
+    let count = e.axes_view(&result[0], axes);
+    e.set_range(&count, (0, n as i64));
+    Some(count)
 }
 
 /// A sum of updates gated by equality with a leading axis position is a

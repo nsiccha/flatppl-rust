@@ -89,12 +89,25 @@ pub(super) fn pack<'m>(
         .collect::<HashSet<_>>();
     let mut schedule = Vec::new();
     let mut segment = 0;
+    let mut has_scatter = false;
     for line in &lines {
         let (ssa, rhs) = line.trim().split_once(" = ")?;
         if !ssa.strip_prefix('%')?.bytes().all(|c| c.is_ascii_digit()) {
             return None;
         }
-        let inputs = ssa_uses(rhs).map(|(_, name)| name).collect::<Vec<_>>();
+        // Only the three scatter operands are free. The cell addition
+        // defines and consumes its own block arguments on the same line.
+        let operands = if rhs.starts_with("\"stablehlo.scatter\"(")
+            && matches!(
+                source.pointwise.get(ssa).map(|p| &p.op),
+                Some(Pointwise::ScatterAdd { .. })
+            ) {
+            has_scatter = true;
+            rhs.split_once(')')?.0
+        } else {
+            rhs
+        };
+        let inputs = ssa_uses(operands).map(|(_, name)| name).collect::<Vec<_>>();
         let mut depth = 0;
         for input in &inputs {
             if let Some(op) = instructions.get(input) {
@@ -242,7 +255,14 @@ pub(super) fn pack<'m>(
     let packed = packer.out.live_lines(&packer.out.body, &refs);
     // Small cones can cost more views than they save in arithmetic. Preserve
     // their original text as well as avoiding extra work for the backend.
-    (packed.len() < lines.len()).then_some((packer.out, returns))
+    // Near ties introduce more packet views across a scatter without
+    // removing enough arithmetic to pay for them.
+    let margin = if has_scatter {
+        lines.len().div_ceil(20)
+    } else {
+        1
+    };
+    (packed.len() + margin <= lines.len()).then_some((packer.out, returns))
 }
 
 impl Packer<'_, '_> {
@@ -482,8 +502,11 @@ impl Packer<'_, '_> {
                 | Pointwise::Reshape(_)
                 | Pointwise::Slice(..)
                 | Pointwise::Transpose(..)
+                | Pointwise::Reverse(..)
+                | Pointwise::PadZeros(..)
                 | Pointwise::Gather(..)
                 | Pointwise::DynamicGather(..)
+                | Pointwise::ScatterAdd { .. }
                 | Pointwise::Dot(..)
                 | Pointwise::Concat(..)
                 | Pointwise::Cholesky(_)

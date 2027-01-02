@@ -28,6 +28,7 @@ mod record;
 mod recurrence;
 mod rule_program;
 mod rules;
+mod scaled_rows;
 mod scan;
 mod source;
 mod spectral;
@@ -37,6 +38,7 @@ mod tensor;
 mod transforms;
 mod tuple;
 mod vector_scan;
+mod weighted_sum;
 
 pub use expansion::expand_graph_requests;
 pub use expressions::{has_graph_requests, lower_graph_requests, lower_graph_requests_with};
@@ -320,6 +322,20 @@ fn run(
     {
         flatppl_determinizer::compact_count_scores(module.to_mut());
     }
+    // Stabilize the primal before differentiating it. Rewriting the score
+    // afterwards would leave exp(x)/(1+exp(x)) in the pullback.
+    if !wrt.is_empty() {
+        static LOGS: std::sync::LazyLock<flatppl_optimise::RulePolicy> =
+            std::sync::LazyLock::new(|| {
+                flatppl_optimise::RulePolicy::new(&[], &["links", "fixed-counts"])
+                    .expect("lowered rulesets")
+            });
+        if let Some(stable) =
+            flatppl_optimise::optimise_lowered_with_statistics(&module, None, &LOGS, false)
+        {
+            module = Cow::Owned(stable);
+        }
+    }
     let mut query = Query::read(&mut module, wrt, mode)?;
     let legalized = if wrt.is_empty() {
         None
@@ -558,9 +574,18 @@ fn reverse_values(
         }
         let scope = plan.integrals.get(&step.node);
         let aggregate = plan.aggregates.get(&step.node);
+        let weighted = plan
+            .weighted_sums
+            .get(&step.node)
+            .map(|sum| sum.prepare(emitter));
         let batched_regression = plan.batched_regressions.contains(&step.node);
         if scope.is_none() && aggregate.is_none() && !batched_regression {
             step.check_types(plan.module)?;
+        }
+        if let Some(sum) = &weighted
+            && sum.pullback_rows(emitter, plan, step, bar, &mut contributions)?
+        {
+            continue;
         }
         let integral = scope
             .map(|scope| Ok::<_, Error>((scope, scope.integrand_adjoints(emitter, rules, mode)?)))
@@ -589,6 +614,8 @@ fn reverse_values(
                 scope.pullback(emitter, rules, slot, bar)?
             } else if batched_regression {
                 batched_regression::pullback(emitter, rules, step, slot, bar)?
+            } else if let Some(sum) = &weighted {
+                sum.product(emitter, slot, bar, false)?
             } else if step.operator == Some(BuiltinId::Tuple) {
                 tuple::project(&mut emitter.module, bar, slot)
             } else {
@@ -739,6 +766,10 @@ fn forward_values(
             tangents.insert(Key::Node(step.node), tangent);
             continue;
         }
+        let weighted = plan
+            .weighted_sums
+            .get(&step.node)
+            .map(|sum| sum.prepare(emitter));
         let terms: Vec<_> = step
             .targets
             .iter()
@@ -749,6 +780,9 @@ fn forward_values(
                     .map(|&tangent| (slot, tangent))
             })
             .map(|(slot, tangent)| {
+                if let Some(sum) = &weighted {
+                    return sum.product(emitter, slot, tangent, true);
+                }
                 let template = step.rule(rules, Mode::Jvp, slot)?;
                 let term = template.instantiate(emitter, step, slot, tangent)?;
                 // A term of the output's shape already spans every output cell.
@@ -1148,6 +1182,7 @@ struct Plan<'a> {
     integrals: HashMap<NodeId, integral::Scope<'a>>,
     aggregates: HashMap<NodeId, aggregate::Scope<'a>>,
     batched_regressions: HashSet<NodeId>,
+    weighted_sums: HashMap<NodeId, weighted_sum::WeightedSum>,
 }
 
 impl<'a> Plan<'a> {
@@ -1165,6 +1200,7 @@ impl<'a> Plan<'a> {
             integrals: HashMap::new(),
             aggregates: HashMap::new(),
             batched_regressions: HashSet::new(),
+            weighted_sums: HashMap::new(),
         }
     }
 
@@ -1189,7 +1225,8 @@ impl<'a> Plan<'a> {
             if matches!(
                 step.op,
                 scan::OP | companion_scan::OP | batched_regression::CALLBACK
-            ) {
+            ) || self.weighted_sums.contains_key(&step.node)
+            {
                 continue;
             }
             if let Some(scope) = self.integrals.get(&step.node) {
@@ -1517,6 +1554,12 @@ impl<'a> Plan<'a> {
             array_transforms::operands(self.module, self.query, head, &call.args, node)
         {
             (rule, args, false)
+        } else if matches!(head, Some(BuiltinId::Logsumexp | BuiltinId::Broadcast))
+            && let Some(sum) = weighted_sum::WeightedSum::read(self.module, self.query, node)
+        {
+            let args = sum.args();
+            self.weighted_sums.insert(node, sum);
+            ("weighted logsumexp", args, false)
         } else if let Some((rule, arg)) = self.unary_chain(node, head, call, broadcast_operands)? {
             (rule, vec![arg], head == Some(BuiltinId::Broadcast))
         } else if head == Some(BuiltinId::Aggregate)
@@ -1687,13 +1730,26 @@ impl<'a> Plan<'a> {
         let Key::Node(value) = self.query.key(self.module, value)? else {
             return Ok(None);
         };
-        let Some((op, &[arg], _)) = pointwise_call(self.module, value) else {
+        let Some((op, args, _)) = pointwise_call(self.module, value) else {
             return Ok(None);
         };
-        let rule = match (outer, op) {
-            (BuiltinId::Real, BuiltinId::Floor | BuiltinId::Ceil) => "real floor or ceil",
-            (BuiltinId::Real, BuiltinId::Round) => "real round",
-            (BuiltinId::Log, BuiltinId::Exp) => "identity",
+        let (rule, arg) = match (outer, op, args) {
+            (BuiltinId::Real, BuiltinId::Floor | BuiltinId::Ceil, &[x]) => {
+                ("real floor or ceil", x)
+            }
+            (BuiltinId::Real, BuiltinId::Round, &[x]) => ("real round", x),
+            (BuiltinId::Log, BuiltinId::Exp, &[x]) => ("identity", x),
+            (BuiltinId::Log, BuiltinId::Invlogit, &[x]) => ("log invlogit", x),
+            (BuiltinId::Log, BuiltinId::Sub, &[one, p])
+                if matches!(
+                    self.module.node(one),
+                    Node::Lit(Scalar::Real(1.0) | Scalar::Int(1))
+                ) && let Key::Node(p) = self.query.key(self.module, p)?
+                    && let Some((BuiltinId::Invlogit, &[x], _)) =
+                        pointwise_call(self.module, p) =>
+            {
+                ("log complement invlogit", x)
+            }
             _ => return Ok(None),
         };
         let Some(shape) = tensor::real_shape(self.module, arg) else {
@@ -1915,13 +1971,11 @@ fn density_args(
         tag if !batched => batched_regression::rule(tag)?,
         _ => return None,
     };
-    // The tag's own rule reads its support; a rewritten or regression rule does not.
-    let own = (
-        rule,
-        (!matches!(tag, CatalogueId::Member(MemberId::Regression(_)))).then_some(tag),
-    );
     let with_law = |(found, args): (&'static str, Vec<NodeId>)| {
-        let law = if found == own.0 { own.1 } else { None };
+        // ContinuedPoisson keeps its real support in log-rate coordinates.
+        let law = ((found == rule || found == "ContinuedPoisson log-rate log density")
+            && !matches!(tag, CatalogueId::Member(MemberId::Regression(_))))
+        .then_some(tag);
         (found, args, law)
     };
     if let Some(operands) = mapped {
@@ -1998,6 +2052,9 @@ fn density_args(
             && matches!(tensor::real_shape(module, probabilities), Some([_]))
         {
             args[0] = probabilities;
+            if let Some(stable) = linked_density_args(module, query, rule, &args, observation) {
+                return Some(with_law(stable));
+            }
         } else if matches!(tensor::real_shape(module, args[0]), Some([_, _]))
             || tensor::nested_vector(module, args[0]).is_some()
         {
@@ -2006,6 +2063,9 @@ fn density_args(
             } else {
                 "rowwise Categorical0 log density"
             };
+            if let Some(stable) = linked_density_args(module, query, rule, &args, observation) {
+                return Some(with_law(stable));
+            }
             args.push(observation);
             return Some(with_law((rule, args)));
         } else {
@@ -2046,19 +2106,40 @@ fn linked_density_args(
         "Bernoulli log density" => ("Bernoulli logit log density", BuiltinId::Invlogit),
         "Binomial log density" => ("Binomial logit log density", BuiltinId::Invlogit),
         "Poisson log density" => ("Poisson log-rate log density", BuiltinId::Exp),
+        "ContinuedPoisson log density" => ("ContinuedPoisson log-rate log density", BuiltinId::Exp),
         "Categorical log density" => ("Categorical logit log density", BuiltinId::Softmax),
         "Categorical0 log density" => ("Categorical0 logit log density", BuiltinId::Softmax),
+        "iid Categorical log density" => ("iid Categorical logit log density", BuiltinId::Softmax),
+        "iid Categorical0 log density" => {
+            ("iid Categorical0 logit log density", BuiltinId::Softmax)
+        }
+        "rowwise Categorical log density" => {
+            ("rowwise Categorical logit log density", BuiltinId::Softmax)
+        }
+        "rowwise Categorical0 log density" => {
+            ("rowwise Categorical0 logit log density", BuiltinId::Softmax)
+        }
+        "Multinomial log density" => ("Multinomial logit log density", BuiltinId::Softmax),
         _ => return None,
     };
     // A selected probability or rate remains an independent variable.
     let (&parameter, rest) = args.split_last()?;
-    let Key::Node(parameter) = query.key(module, parameter).ok()? else {
-        return None;
+    let resolve = |node| match query.key(module, node).ok()? {
+        Key::Node(id) => Some(id),
+        _ => None,
     };
+    let mut parameter = resolve(parameter)?;
+    // iid wraps a shared scalar parameter in a one-cell vector.
+    if link != BuiltinId::Softmax
+        && let Some((BuiltinId::Vector, &[cell], false)) = pointwise_call(module, parameter)
+        && matches!(tensor::real_axes(module, cell), Some([]))
+    {
+        parameter = resolve(cell)?;
+    }
     let (op, &[eta], mapped) = pointwise_call(module, parameter)? else {
         return None;
     };
-    if op != link || (mapped && op == BuiltinId::Softmax) {
+    if op != link || (op == BuiltinId::Softmax && mapped != rule.starts_with("rowwise ")) {
         return None;
     }
     let mut operands = rest.to_vec();
@@ -2147,6 +2228,7 @@ fn multivariate_density(op: &str) -> bool {
             | "LKJCholesky log density"
             | "InverseWishart log density"
             | "Multinomial log density"
+            | "Multinomial logit log density"
             | "Categorical log density"
             | "Categorical0 log density"
             | "Categorical logit log density"
@@ -2206,8 +2288,12 @@ fn structural(op: &str) -> bool {
             | "iid Dirichlet log density"
             | "iid Categorical log density"
             | "iid Categorical0 log density"
+            | "iid Categorical logit log density"
+            | "iid Categorical0 logit log density"
             | "rowwise Categorical log density"
             | "rowwise Categorical0 log density"
+            | "rowwise Categorical logit log density"
+            | "rowwise Categorical0 logit log density"
     ) || math::structural(op)
         || linalg::structural(op)
         || spectral::structural(op)
@@ -2483,6 +2569,8 @@ impl<'a> Step<'a> {
                                 | "get0"
                                 | "rowwise Categorical log density"
                                 | "rowwise Categorical0 log density"
+                                | "rowwise Categorical logit log density"
+                                | "rowwise Categorical0 logit log density"
                         ) && slot == 0
                             && nested_vector(arg)
                         || self.op == "iid Dirichlet log density" && slot == 1 && nested_vector(arg)
@@ -2690,7 +2778,7 @@ impl Emitter {
         if let Some(&name) = self.names.get(&id) {
             return self.reference(name);
         }
-        if self.inline {
+        if self.inline || tensor::singleton_number(&self.module, id).is_some() {
             return id;
         }
         let id_ref = self.define("_ad_value", id);
@@ -2723,7 +2811,10 @@ impl Emitter {
     }
 
     fn name_adjoint(&mut self, name: &str, value: NodeId) -> NodeId {
-        if !self.inline && matches!(self.module.node(value), Node::Call(_)) {
+        if !self.inline
+            && matches!(self.module.node(value), Node::Call(_))
+            && !tensor::unit_vector(&self.module, value)
+        {
             self.define(name, value)
         } else {
             value

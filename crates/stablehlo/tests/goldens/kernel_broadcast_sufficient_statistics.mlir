@@ -11,8 +11,8 @@ module {
     %28 = stablehlo.constant dense<"0x8E3F6BBF"> : tensor<f32>
     %29 = stablehlo.add %28, %27 : tensor<f32>
     %30 = stablehlo.multiply %7, %29 : tensor<f32>
-    %45 = stablehlo.constant dense<"0xFFFF7F3E"> : tensor<f32>
-    %46 = stablehlo.subtract %30, %45 : tensor<f32>
-    return %46 : tensor<f32>
+    %44 = stablehlo.constant dense<"0xFFFF7F3E"> : tensor<f32>
+    %45 = stablehlo.subtract %30, %44 : tensor<f32>
+    return %45 : tensor<f32>
   }
 }

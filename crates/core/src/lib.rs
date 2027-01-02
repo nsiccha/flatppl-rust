@@ -78,6 +78,10 @@ pub const SORT_VECTOR: &str = "%sort_vector";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RestrictedSample {
     NormalInterval,
+    CauchyHalfLine,
+    LaplaceHalfLine,
+    LogisticHalfLine,
+    StudentTHalfLine,
     PositivePoisson,
     PositiveNegativeBinomial,
     HurdlePoisson,
@@ -88,6 +92,10 @@ impl RestrictedSample {
     pub fn from_tag(tag: &str) -> Option<Self> {
         [
             Self::NormalInterval,
+            Self::CauchyHalfLine,
+            Self::LaplaceHalfLine,
+            Self::LogisticHalfLine,
+            Self::StudentTHalfLine,
             Self::PositivePoisson,
             Self::PositiveNegativeBinomial,
             Self::HurdlePoisson,
@@ -100,6 +108,10 @@ impl RestrictedSample {
     pub fn tag(self) -> &'static str {
         match self {
             Self::NormalInterval => "%sample_normal_interval",
+            Self::CauchyHalfLine => "%sample_cauchy_half_line",
+            Self::LaplaceHalfLine => "%sample_laplace_half_line",
+            Self::LogisticHalfLine => "%sample_logistic_half_line",
+            Self::StudentTHalfLine => "%sample_student_t_half_line",
             Self::PositivePoisson => "%sample_positive_poisson",
             Self::PositiveNegativeBinomial => "%sample_positive_negative_binomial",
             Self::HurdlePoisson => "%sample_hurdle_poisson",
@@ -110,6 +122,10 @@ impl RestrictedSample {
     pub fn constructor(self) -> &'static str {
         match self {
             Self::NormalInterval => "Normal",
+            Self::CauchyHalfLine => "Cauchy",
+            Self::LaplaceHalfLine => "Laplace",
+            Self::LogisticHalfLine => "Logistic",
+            Self::StudentTHalfLine => "StudentT",
             Self::PositivePoisson | Self::HurdlePoisson => "Poisson",
             Self::PositiveNegativeBinomial | Self::HurdleNegativeBinomial => "NegativeBinomial",
         }

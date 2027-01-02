@@ -423,6 +423,12 @@ pub(crate) fn lower_cumulative(
     if n == 0 {
         return Ok(xs);
     }
+    if which == Cumulative::Sum && xs.elem == ElemKind::Int {
+        let zero = e.int_value_const(0);
+        if let Some(result) = e.fold_add_scan(&zero, &xs) {
+            return Ok(result);
+        }
+    }
     if e.refuse_for_enzyme() && which == Cumulative::Prod && xs.elem == ElemKind::Complex {
         return Err(EmitError::at(
             id,

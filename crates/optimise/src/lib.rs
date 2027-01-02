@@ -16,6 +16,7 @@ mod outputs;
 mod policy;
 mod project;
 mod selectors;
+mod stages;
 mod types;
 
 pub use categorical_counts::{SimplexRowCheck, plan_simplex_rows, plan_simplex_rows_with_rules};
@@ -27,8 +28,8 @@ pub use matrix_projection::{
     plan_matrix_projection_with_rules, plan_selected_product,
 };
 pub use ordered_scan::{
-    ordered_scan_width, ordered_scan_width_with_rules, plan_ordered_scan_index,
-    plan_ordered_scan_index_with_rules,
+    ordered_scalar_width_with_rules, ordered_scan_width, ordered_scan_width_with_rules,
+    ordered_vector_width_with_rules, plan_ordered_scan_index, plan_ordered_scan_index_with_rules,
 };
 pub use policy::{
     RuleInfo, RulePolicy, RuleSelector, UnknownRuleSelector, available_passes, available_rules,
@@ -139,7 +140,28 @@ pub fn optimise_fixed_counts(module: &Module) -> Option<Module> {
     if !lowered::has_counts(module) {
         return None;
     }
-    let rules = RulePolicy::new(&[], &["links"]).expect("known lowered ruleset");
+    let rules = RulePolicy::new(&[], &["links", "stable-logs"]).expect("known lowered ruleset");
+    lowered_query(module, None, &rules, true)
+}
+
+/// Compact only the shared negative-binomial coefficient before CPU source
+/// differentiation. Other counts and link scores retain their own pullbacks.
+pub fn optimise_count_tails(module: &Module, rules: &RulePolicy) -> Option<Module> {
+    const TAILS: &str = "fixed-counts.negative-binomial";
+    if (module.symbol("NegativeBinomial").is_none() && module.symbol("NegativeBinomial2").is_none())
+        || rules.disables_stage(Stage::Lowered)
+        || rules.disables_rule(TAILS)
+        || !lowered::has_counts(module)
+    {
+        return None;
+    }
+    let other_counts: Vec<_> = available_rules()
+        .iter()
+        .filter(|rule| rule.ruleset == "fixed-counts" && rule.name != TAILS)
+        .map(|rule| rule.name)
+        .collect();
+    let rules = RulePolicy::new(&other_counts, &["links", "stable-logs"])
+        .expect("known lowered count rules");
     lowered_query(module, None, &rules, true)
 }
 

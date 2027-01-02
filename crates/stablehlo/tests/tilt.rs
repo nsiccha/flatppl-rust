@@ -137,6 +137,60 @@ fn normalized_ordered_restriction_is_a_posterior_prior() {
     }
 }
 
+#[test]
+fn supplied_variate_samples_as_a_fixed_point() {
+    let source = "m ~ Normal(0.0,1.0)\nz ~ Normal(m,1.0)\nx ~ lawof(z)\nK=kernelof(x,z=z)\n\
+                  rng=elementof(rngstates)\nd,r=rand(K(0.5),rng)\ninputs=rng\noutputs=(d,r)";
+    let ir = emit_mode(source, flatppl_stablehlo::Mode::Sample);
+    assert!(!ir.contains("rng_bit_generator"));
+    assert!(ir.contains("dense<0.5>"), "{ir}");
+}
+
+#[test]
+fn ordered_draws_use_the_proven_scale_of_the_element_law() {
+    for (prelude, scale, inputs) in [
+        ("p = elementof(posreals)", "p + 1.0", "(rng, p)"),
+        ("p = elementof(interval(0.5, 2.0))", "p", "(rng, p)"),
+        ("p = elementof(interval(-2.0,-0.5))", "p", "(rng, p)"),
+        ("p = elementof(posreals)", "p^2", "(rng, p)"),
+        ("p = elementof(posreals)", "log1p(p)", "(rng, p)"),
+        ("p = elementof(reals)", "softmax([p, 0.0])[1]", "(rng, p)"),
+        ("a = [0.5, 1.0]", "sum(a)", "rng"),
+        ("p = elementof(reals)", "softplus(p)", "(rng, p)"),
+    ] {
+        let source = format!(
+            "{prelude}\nrng = elementof(rngstates)\n\
+            c, r = rand(tilt(iid(locscale(Normal(0.0,1.0), 0.0, {scale}),3), Lebesgue(ordered(3))), rng)\n\
+            inputs = {inputs}\noutputs = (c, r)"
+        );
+        let ir = emit_mode(&source, flatppl_stablehlo::Mode::Sample);
+        assert_eq!(ir.matches("\"stablehlo.sort\"").count(), 1);
+    }
+    for scale in ["exp(log(a))", "exp(-1.0/a)", "softplus(log(a))"] {
+        let source = format!(
+            "a = elementof(nonnegreals)\nrng = elementof(rngstates)\n\
+            d = iid(locscale(Normal(0.0,1.0),0.0,{scale}),3)\n\
+            c, r = rand(normalize(truncate(d, ordered(3))), rng)\n\
+            inputs = (rng,a)\noutputs = (c,r)"
+        );
+        let ir = emit_mode(&source, flatppl_stablehlo::Mode::Sample);
+        assert!(
+            ir.contains("stablehlo.sort") && ir.contains("stablehlo.select"),
+            "{ir}"
+        );
+    }
+    let source = "th ~ Exponential(1.0)\n\
+        c ~ tilt(iid(locscale(Normal(0.0, 1.0), 0.0, th + 0.1), 3), Lebesgue(ordered(3)))\n\
+        rng = elementof(rngstates)\nd, r = rand(lawof(record(th = th, c = c)), rng)\n\
+        inputs = rng\noutputs = (d.th, d.c, r)";
+    assert_eq!(
+        emit_mode(source, flatppl_stablehlo::Mode::Sample)
+            .matches("\"stablehlo.sort\"")
+            .count(),
+        1
+    );
+}
+
 /// The conditional Gaussian density is -1.6912035042980555 at
 /// mu=[1,-2,0.5], sigma=[1,2,0.5], x=[0.3,-0.5,0.2].
 #[test]
@@ -289,6 +343,24 @@ fn closed_ordered_sampling_uses_one_sort_and_one_rng_draw() {
         error.construct, "FreeBareName",
         "the internal sort must not pass ordinary FlatPDL conformance"
     );
+}
+
+#[test]
+fn ordered_samples_check_the_element_law_before_returning_the_sorted_vector() {
+    for law in ["Normal(0.0, a)", "Exponential(a)", "Beta(a, 1.0)"] {
+        let source = format!(
+            "a = elementof(reals)\nrng = elementof(rngstates)\n\
+             c, r = rand(tilt(iid({law},3),Lebesgue(ordered(3))),rng)\n\
+             inputs = (rng,a)\noutputs = (c,r)"
+        );
+        let ir = emit_mode(&source, flatppl_stablehlo::Mode::Sample);
+        assert!(ir.contains("dense<0x7FC00000>"), "{law}");
+        assert!(
+            ir.lines()
+                .any(|line| line.contains("stablehlo.select") && line.contains("tensor<3xf32>")),
+            "{law}"
+        );
+    }
 }
 
 /// A captured scale is drawn once before its vector, including when the vector

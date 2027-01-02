@@ -1,6 +1,6 @@
 //! Reuse primitive predictor evaluations for repeated fixed pointwise rows.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{
     Cells, Expr, Factor, Reducer, call, map, materialize, op, per_cell, resolve,
@@ -18,6 +18,7 @@ pub(super) enum Atom {
 enum Plan {
     Scalar(NodeId),
     Column(usize),
+    MatVec(std::ops::Range<usize>, NodeId),
     Apply(&'static str, Vec<usize>),
     Gather(&'static str, NodeId, usize),
 }
@@ -28,12 +29,48 @@ struct Column {
     real: bool,
 }
 
-pub(super) fn literal_atom(value: &Scalar) -> Option<Atom> {
+fn literal_atom(value: &Scalar) -> Option<Atom> {
     match value {
         Scalar::Int(value) => Some(Atom::Integer(*value)),
         Scalar::Real(value) if value.is_finite() => Some(Atom::Real(value.to_bits())),
         Scalar::Bool(value) => Some(Atom::Boolean(*value)),
         _ => None,
+    }
+}
+
+impl Cells {
+    pub(super) fn atom(&self, m: &Module, r: &Reducer, i: usize) -> Option<Atom> {
+        match self {
+            Self::Nodes(nodes) => atom(m, r, *nodes.get(i)?, 0),
+            Self::Packed(values) => literal_atom(&values.get(i)?),
+        }
+    }
+
+    pub(super) fn atoms(&self, m: &Module, r: &Reducer) -> Option<Vec<Atom>> {
+        (0..self.len()).map(|i| self.atom(m, r, i)).collect()
+    }
+}
+
+impl Column {
+    fn new(m: &Module, r: &Reducer, values: Cells, real: bool) -> Option<Self> {
+        let keys = values.atoms(m, r)?;
+        Some(Self { values, keys, real })
+    }
+
+    fn select(&self, m: &mut Module, rows: &[usize]) -> Expr {
+        match &self.values {
+            Cells::Nodes(nodes) => op(
+                "vector",
+                rows.iter().map(|&i| match self.keys[i] {
+                    Atom::Integer(value) if self.real => Expr::Number(value as f64),
+                    Atom::Boolean(value) if self.real => Expr::Number(f64::from(value)),
+                    _ => Expr::Node(nodes[i]),
+                }),
+            ),
+            Cells::Packed(packed) => {
+                Expr::Node(select_packed(m, packed, rows, self.real).expect("rows of the column"))
+            }
+        }
     }
 }
 
@@ -61,7 +98,7 @@ struct Predictor {
     plans: Vec<Plan>,
     columns: Vec<Column>,
     visited: HashMap<NodeId, usize>,
-    projected_field: bool,
+    prefer_regression: bool,
     has_gather_or_nonlinearity: bool,
 }
 
@@ -74,38 +111,133 @@ fn pointwise(name: &str) -> Option<&'static str> {
         "neg" => "neg",
         "exp" => "exp",
         "invlogit" => "invlogit",
+        "softplus" => "softplus",
+        "tanh" => "tanh",
         "log" => "log",
         "log1p" => "log1p",
         "sqrt" => "sqrt",
         "abs" => "abs",
+        "abs2" => "abs2",
         "pow" => "pow",
         _ => return None,
     })
 }
 
 impl Predictor {
-    fn partition(&self, count: usize, max_groups: usize) -> Option<(Vec<usize>, Vec<i64>)> {
-        let mut lookup = HashMap::new();
-        let mut rows = Vec::new();
-        let mut indices = Vec::with_capacity(count);
-        let mut key = Vec::with_capacity(self.columns.len());
-        for i in 0..count {
-            key.clear();
-            key.extend(self.columns.iter().map(|c| c.keys[i]));
-            let at = if let Some(&at) = lookup.get(&key) {
-                at
-            } else {
-                let at = rows.len();
-                lookup.insert(key.clone(), at);
-                rows.push(i);
-                at
-            };
-            if rows.len() > max_groups {
-                return None;
-            }
-            indices.push(at as i64 + 1);
+    // Include every design column in the same key as the other predictors.
+    // Keep literal nodes intact: a rounded finiteness proof cannot establish
+    // row equality when the score may subsequently be compiled in f64.
+    fn matrix_product(
+        &mut self,
+        m: &Module,
+        r: &Reducer,
+        args: &[NodeId],
+        count: u32,
+    ) -> Option<Plan> {
+        let &[x, beta] = args else { return None };
+        let Type::Array { shape, elem } = m.type_of(x)? else {
+            return None;
+        };
+        let &[Dim::Static(n), Dim::Static(p)] = shape.as_ref() else {
+            return None;
+        };
+        if n != count
+            || super::multivariate::real_shape(m.type_of(beta)?)? != [p as usize]
+            || !matches!(**elem, Type::Scalar(ScalarType::Integer | ScalarType::Real))
+        {
+            return None;
         }
+        let x = resolve_record_field(m, x, &r.boundary);
+        let read = |id| Some(&*call(m, resolve_record_field(m, id, &r.boundary), "vector")?.args);
+        let columns = match super::operation(m, x)? {
+            ("rowstack", &[rows]) => {
+                let rows = read(rows)?
+                    .iter()
+                    .map(|&v| Cells::of(m, resolve_record_field(m, v, &r.boundary)))
+                    .collect::<Option<Vec<_>>>()?;
+                if rows.iter().any(|row| row.len() != p as usize) {
+                    return None;
+                }
+                (0..p as usize)
+                    .map(|j| match rows.first()? {
+                        Cells::Nodes(_) => rows
+                            .iter()
+                            .map(|row| match row {
+                                Cells::Nodes(v) => Some(v[j]),
+                                _ => None,
+                            })
+                            .collect::<Option<_>>()
+                            .map(Cells::Nodes),
+                        Cells::Packed(_) => {
+                            let values = rows
+                                .iter()
+                                .map(|row| match row {
+                                    Cells::Packed(v) => v.get(j),
+                                    _ => None,
+                                })
+                                .collect::<Option<Vec<_>>>()?;
+                            flatppl_core::Packed::from_scalars(&values).map(Cells::Packed)
+                        }
+                    })
+                    .collect::<Option<Vec<_>>>()?
+            }
+            ("colstack", &[cols]) => read(cols)?
+                .iter()
+                .map(|&col| Cells::of(m, resolve_record_field(m, col, &r.boundary)))
+                .collect::<Option<Vec<_>>>()?,
+            ("array", _) => super::events::fixed_matrix(m, r, x)?.columns()?,
+            _ => return None,
+        };
+        if columns.len() != p as usize || columns.iter().any(|c| c.len() != count as usize) {
+            return None;
+        }
+        let start = self.columns.len();
+        let real = **elem == Type::Scalar(ScalarType::Real);
+        for col in columns {
+            self.columns.push(Column::new(m, r, col, real)?);
+        }
+        self.prefer_regression = true;
+        Some(Plan::MatVec(start..self.columns.len(), beta))
+    }
+
+    fn partition(&self, count: usize, max_groups: usize) -> Option<(Vec<usize>, Vec<i64>)> {
+        let mut indices = Vec::with_capacity(count);
+        let rows = self.group(count, max_groups, |at| indices.push(at as i64 + 1))?;
         Some((rows, indices))
+    }
+
+    fn group(
+        &self,
+        count: usize,
+        max_groups: usize,
+        mut observe: impl FnMut(usize),
+    ) -> Option<Vec<usize>> {
+        let mut single = HashMap::new();
+        let mut tuples = HashMap::new();
+        let mut rows = Vec::new();
+        let mut key = Vec::new();
+        for i in 0..count {
+            let at = if let [column] = self.columns.as_slice() {
+                *single.entry(column.keys[i]).or_insert(rows.len())
+            } else {
+                key.clear();
+                key.extend(self.columns.iter().map(|c| c.keys[i]));
+                if let Some(&at) = tuples.get(&key) {
+                    at
+                } else {
+                    tuples.insert(key.clone(), rows.len());
+                    rows.len()
+                }
+            };
+            if at == rows.len() {
+                if at == max_groups {
+                    return None;
+                }
+                rows.push(i);
+            }
+            observe(at);
+        }
+        Some(rows)
     }
 
     fn visit(
@@ -118,7 +250,7 @@ impl Predictor {
     ) -> Option<usize> {
         let root = resolve(m, id, &r.boundary);
         let id = resolve_record_field(m, root, &r.boundary);
-        self.projected_field |= root != id;
+        self.prefer_regression |= root != id;
         if let Some(&plan) = self.visited.get(&id) {
             return Some(plan);
         }
@@ -137,23 +269,12 @@ impl Predictor {
             if shape.as_ref() != [Dim::Static(count)] || values.len() != count as usize {
                 return None;
             }
-            let keys = match &values {
-                Cells::Nodes(nodes) => nodes
-                    .iter()
-                    .map(|&value| atom(m, r, value, 0))
-                    .collect::<Option<Vec<_>>>()?,
-                Cells::Packed(p) => p
-                    .iter()
-                    .map(|value| literal_atom(&value))
-                    .collect::<Option<Vec<_>>>()?,
-            };
             let column = self.columns.len();
-            self.columns.push(Column {
-                values,
-                keys,
-                real: **elem == Type::Scalar(ScalarType::Real),
-            });
+            let real = **elem == Type::Scalar(ScalarType::Real);
+            self.columns.push(Column::new(m, r, values, real)?);
             Plan::Column(column)
+        } else if let Some(c) = call(m, id, "mul") {
+            self.matrix_product(m, r, &c.args, count)?
         } else if let Some((array, indices, origin)) = super::grouped::gather_parts(m, id, r) {
             let Type::Array { shape, elem } = m.type_of(array)? else {
                 return None;
@@ -175,12 +296,17 @@ impl Predictor {
             self.has_gather_or_nonlinearity = true;
             Plan::Gather(if origin == 0 { "get0" } else { "get" }, array, selector)
         } else {
-            let c = call(m, id, "broadcast")?;
-            let (head, args) = c.args.split_first()?;
-            let Node::Const(head) = m.node(*head) else {
+            let Node::Call(c) = m.node(id) else {
                 return None;
             };
-            let operation = pointwise(m.resolve(*head))?;
+            if !c.named.is_empty() || c.inputs.is_some() {
+                return None;
+            }
+            let (head, args) = super::operation(m, id)?;
+            if !matches!(head, "add" | "sub" | "neg") && call(m, id, "broadcast").is_none() {
+                return None;
+            }
+            let operation = pointwise(head)?;
             let scalar_product =
                 operation == "mul" && args.iter().any(|&v| r.scalar(m, v).is_some());
             if !matches!(operation, "add" | "sub" | "neg") && !scalar_product && !r.data_only(m, id)
@@ -212,19 +338,15 @@ impl Predictor {
         let value = match &self.plans[at] {
             Plan::Scalar(id) => *id,
             Plan::Column(column) => {
-                let column = &self.columns[*column];
-                match &column.values {
-                    Cells::Nodes(nodes) => {
-                        let values = rows.iter().map(|&i| match column.keys[i] {
-                            Atom::Integer(value) if column.real => Expr::Number(value as f64),
-                            _ => Expr::Node(nodes[i]),
-                        });
-                        materialize(m, op("vector", values))
-                    }
-                    Cells::Packed(packed) => {
-                        select_packed(m, packed, rows, column.real).expect("rows of the column")
-                    }
-                }
+                let selected = self.columns[*column].select(m, rows);
+                materialize(m, selected)
+            }
+            Plan::MatVec(columns, beta) => {
+                let compact = self.columns[columns.clone()]
+                    .iter()
+                    .map(|c| c.select(m, rows));
+                let design = op("colstack", [op("vector", compact)]);
+                materialize(m, op("mul", [design, Expr::Node(*beta)]))
             }
             Plan::Apply(name, args) => {
                 let args = args
@@ -242,6 +364,133 @@ impl Predictor {
         cache[at] = Some(value);
         value
     }
+}
+
+// Only change sums that feed the result additively. A comparison or an
+// integer conversion could observe the different floating point order.
+pub(super) fn score(r: &Reducer, m: &mut Module, root: NodeId) -> Option<NodeId> {
+    let mut changes = HashMap::new();
+    let result = additive(r, m, root, &mut changes)?;
+
+    // Leave shared sums alone. Rewriting just one use in s - abs(s)
+    // would evaluate the same sum in two different orders.
+    if changes.len() == 1 {
+        return Some(result);
+    }
+    let inputs: HashSet<_> = changes
+        .iter()
+        .filter_map(|(&id, change)| {
+            change.as_ref()?;
+            let sum = call(m, id, "sum")?;
+            Some(resolve(m, sum.args[0], &r.boundary))
+        })
+        .collect();
+    let mut seen = HashSet::new();
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        let id = resolve(m, node, &r.boundary);
+        if let Node::Call(call) = m.node(id) {
+            if seen.insert(id) {
+                pending.extend(call.args.iter().copied());
+                pending.extend(call.named.iter().map(|arg| arg.value));
+            } else if inputs.contains(&id) || changes.get(&id).is_some_and(Option::is_some) {
+                return None;
+            }
+        }
+    }
+    Some(result)
+}
+
+fn additive(
+    r: &Reducer,
+    m: &mut Module,
+    node: NodeId,
+    changes: &mut HashMap<NodeId, Option<NodeId>>,
+) -> Option<NodeId> {
+    let id = resolve(m, node, &r.boundary);
+    if let Some(&result) = changes.get(&id) {
+        return result;
+    }
+    let Node::Call(c) = m.node(id) else {
+        return None;
+    };
+    if c.inputs.is_some() || !c.named.is_empty() {
+        return None;
+    }
+    let (name, args) = super::operation(m, id)?;
+    let result = if matches!((name, args), ("add" | "sub", [_, _]) | ("neg", [_]))
+        && call(m, id, "broadcast").is_none()
+    {
+        let args = args.to_vec();
+        let terms = args
+            .iter()
+            .map(|&x| additive(r, m, x, changes).unwrap_or(x))
+            .collect::<Vec<_>>();
+        (terms != args).then(|| flatppl_core::graph::rebuild_with_children(m, id, &terms))
+    } else if let Some(sum) = call(m, id, "sum")
+        && let [values] = *sum.args
+    {
+        reduce_sum(r, m, values)
+    } else {
+        return None;
+    };
+    changes.insert(id, result);
+    result
+}
+
+fn reduce_sum(r: &Reducer, m: &mut Module, values: NodeId) -> Option<NodeId> {
+    let values = resolve(m, values, &r.boundary);
+    let Type::Array { shape, elem } = m.type_of(values)? else {
+        return None;
+    };
+    let [Dim::Static(n)] = **shape else {
+        return None;
+    };
+    if n < 4 || **elem != Type::Scalar(ScalarType::Real) {
+        return None;
+    }
+    // Sum nonnegative terms to avoid amplifying cancellation between groups.
+    let (head, args) = super::operation(m, values)?;
+    let square = matches!((head, args), ("pow", [_, exponent])
+        if matches!(m.node(*exponent), Node::Lit(Scalar::Int(2) | Scalar::Real(2.0))));
+    if !matches!(
+        head,
+        "exp" | "invlogit" | "softplus" | "abs" | "abs2" | "sqrt"
+    ) && !square
+    {
+        return None;
+    }
+    let mut predictor = Predictor::default();
+    let plan = predictor.visit(m, r, values, n, 0)?;
+    if predictor.columns.is_empty() || !predictor.has_gather_or_nonlinearity {
+        return None;
+    }
+    let mut counts = Vec::new();
+    let rows = predictor.group(n as usize, (n as usize / 4).min(4096), |at| {
+        if at == counts.len() {
+            counts.push(0u32);
+        }
+        counts[at] += 1;
+    })?;
+    // A frequency also multiplies the derivative of each distinct term.
+    // Avoid overflowing a fixed covariate before opposite signs can cancel.
+    for (&i, &count) in rows.iter().zip(&counts) {
+        if predictor.columns.iter().any(|column| {
+            matches!(column.keys[i], Atom::Real(x)
+                if !(f64::from_bits(x) as f32 * count as f32).is_finite())
+        }) {
+            return None;
+        }
+    }
+    let compact = predictor.rebuild(m, plan, &rows, &mut vec![None; predictor.plans.len()]);
+    let weights = op(
+        "vector",
+        counts.into_iter().map(|n| Expr::Number(f64::from(n))),
+    );
+    Some(materialize(
+        m,
+        op("sum", [map("mul", [weights, Expr::Node(compact)])]),
+    ))
 }
 
 // Pool counts for repeated predictor rows before differentiating the link.
@@ -392,7 +641,7 @@ pub(super) fn reduce(r: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Node
     // Ordinary lowering precedes fixed-data preparation. Leave new scalar
     // coefficient designs intact until preparation can try regression first.
     if m.resolve(f.constructor) == "Normal"
-        && (predictor.projected_field || rows.len() > 64)
+        && (predictor.prefer_regression || rows.len() > 64)
         && !predictor.has_gather_or_nonlinearity
     {
         if !r.preparing {

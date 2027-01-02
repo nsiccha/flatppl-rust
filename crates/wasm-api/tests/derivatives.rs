@@ -186,6 +186,17 @@ fn assert_true(response: &Value, path: &str, sources: Value, edges: Value) {
 }
 
 #[test]
+fn weighted_scores_keep_the_selected_probability() {
+    let response = expand(json!({"source": concat!(
+        "x = elementof(reals)\ninputs = x\np = invlogit(x)\n",
+        "y = logdensityof(weighted(p, Poisson(0.8)), 1)\n",
+        "outputs = gradient(y, p).p\n",
+    )}));
+    let source = response["source"].as_str().unwrap();
+    assert!(source.contains("outputs = 1.0 / p"), "{source}");
+}
+
+#[test]
 fn inline_product_projection_avoids_a_record_materialization() {
     let response = expand(
         json!({"source":"x=elementof(reals)\ny=x*x\noutputs=gradient(y,x).x\ng=gradient(y,x)\nfield=g.x\n"}),

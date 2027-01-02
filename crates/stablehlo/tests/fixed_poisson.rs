@@ -28,6 +28,22 @@ fn lower(source: &str, opts: &EmitOptions) -> String {
 }
 
 #[test]
+fn log_rate_reuses_the_exponential_across_the_count_threshold() {
+    let source = "eta = external(cartpow(reals, 4))\ninputs = eta\n\
+        outputs = sum(builtin_logdensityof.(Poisson, broadcast(record, rate = exp.(eta)), [0, 63, 64, 700]))\n";
+    for dtype in [Dtype::F32, Dtype::F64] {
+        let ir = lower(
+            source,
+            &EmitOptions {
+                dtype,
+                ..Default::default()
+            },
+        );
+        assert_eq!(ir.matches("stablehlo.exponential ").count(), 1, "{ir}");
+    }
+}
+
+#[test]
 fn grouped_poisson_preserves_a_lazy_native_fallback() {
     let source = query("", "", 64);
     for dtype in [Dtype::F32, Dtype::F64] {
@@ -50,6 +66,23 @@ fn grouped_poisson_preserves_a_lazy_native_fallback() {
 }
 
 #[test]
+fn a_late_large_count_restores_earlier_rows_at_the_same_site() {
+    for (native_rows, grouped) in [(3, true), (4, false)] {
+        // Thirteen summaries leave room for three native rows out of 64.
+        let mut sites = (0..64).map(|i| i % 13 + 1).collect::<Vec<_>>();
+        sites[64 - native_rows..].fill(14);
+        let mut obs = vec![1; 64];
+        obs[63] = 64;
+        let source = format!(
+            "eta = external(cartpow(reals, 14))\nsites = {sites:?}\ninputs = eta\n\
+             outputs = sum(builtin_logdensityof.(Poisson, broadcast(record, rate = exp.(eta[sites])), {obs:?}))\n"
+        );
+        let ir = lower(&source, &EmitOptions::default());
+        assert_eq!(ir.contains("stablehlo.case"), grouped);
+    }
+}
+
+#[test]
 fn grouped_poisson_checks_only_used_sites_of_a_wide_source() {
     let source = query("", "", 64).replace("cartpow(reals, 3)", "cartpow(reals, 32768)");
     let mlir = lower(&source, &EmitOptions::default());
@@ -60,6 +93,48 @@ fn grouped_poisson_checks_only_used_sites_of_a_wide_source() {
         .unwrap();
     assert!(guard.contains("tensor<3xf32>"), "{guard}");
     assert!(!guard.contains("%arg0"), "{guard}");
+}
+
+#[test]
+fn crossed_poisson_requires_uniform_cells_and_fixed_data() {
+    let rows: Vec<_> = (0..192).map(|i| i % 8 + 1).collect();
+    let columns: Vec<_> = (0..192).map(|i| i / 8 % 12).collect();
+    let observed: Vec<_> = (0..192).map(|i| i % 7).collect();
+    let query = |columns: &[usize], observed: &[usize], inputs: &str| {
+        format!(
+            "a = external(cartpow(reals, 8))\nb = external(cartpow(reals, 12))\n\
+             g = {rows:?}\nh = {columns:?}\ny = {observed:?}\ninputs = (a, b{inputs})\n\
+             eta = a[g] .+ get0(b, h)\n\
+             outputs = sum(builtin_logdensityof.(Poisson, broadcast(record, rate = exp.(eta)), y))\n"
+        )
+    };
+    let opts = EmitOptions::default();
+    let source = query(&columns, &observed, "");
+    let mlir = lower(&source, &opts);
+    let (_, case) = mlir
+        .split_once("\"stablehlo.case\"")
+        .expect("guarded score");
+    let (_, compact) = case.split_once("}, {").unwrap();
+    assert!(compact.contains("tensor<8xf32>") && compact.contains("tensor<12xf32>"));
+    assert!(!compact.contains("tensor<192xf32>"));
+    assert!(lower(&source.replace(".+", "+"), &opts).contains("stablehlo.case"));
+
+    // Swapping two labels preserves both marginal frequencies.
+    let mut uneven = columns.clone();
+    uneven.swap(0, 9);
+    let mut large = observed.clone();
+    large[0] = 64;
+    let missing: Vec<_> = columns.iter().map(|j| j % 11).collect();
+    for source in [
+        query(&uneven, &observed, ""),
+        query(&missing, &observed, ""),
+        query(&columns, &large, ""),
+        query(&columns, &observed, ", h"),
+        query(&columns, &observed, ", y"),
+        source.replace("outputs = sum(", "outputs = (eta, sum(") + ")",
+    ] {
+        assert!(!lower(&source, &opts).contains("stablehlo.case"));
+    }
 }
 
 #[test]

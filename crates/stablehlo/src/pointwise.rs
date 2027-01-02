@@ -32,9 +32,18 @@ pub(super) enum Pointwise {
     Reshape(Value),
     Slice(Value, Vec<u64>, Vec<u64>, Vec<u64>),
     Transpose(Value, Vec<u64>),
+    Reverse(Value, Vec<u64>),
+    PadZeros(Value, Vec<u64>, Vec<u64>),
     // In-bounds, zero-based selections, including equivalent vector concatenations.
     Gather(Value, usize, Vec<u64>),
     DynamicGather(Value, Value, GatherDimensions),
+    ScatterAdd {
+        updates: Value,
+        columns: Vec<Value>,
+        selected: Vec<usize>,
+        window: Vec<usize>,
+        batch: usize,
+    },
     // Physical contraction axes and the existing shared batch prefix.
     Dot(Value, Value, usize, usize, usize),
     Concat(Vec<Value>, usize),
@@ -63,6 +72,8 @@ impl Pointwise {
             | Self::Reshape(a)
             | Self::Slice(a, ..)
             | Self::Transpose(a, _)
+            | Self::Reverse(a, _)
+            | Self::PadZeros(a, ..)
             | Self::Gather(a, ..)
             | Self::Reduce(a, ..)
             | Self::Cholesky(a) => vec![a],
@@ -76,6 +87,9 @@ impl Pointwise {
                 vec![a, b]
             }
             Self::Select(c, a, b) => vec![c, a, b],
+            Self::ScatterAdd {
+                updates, columns, ..
+            } => std::iter::once(updates).chain(columns).collect(),
             Self::Concat(values, _) => values.iter().collect(),
         }
     }
@@ -102,8 +116,11 @@ impl Pointwise {
             | Self::Reshape(_)
             | Self::Slice(..)
             | Self::Transpose(..)
+            | Self::Reverse(..)
+            | Self::PadZeros(..)
             | Self::Gather(..)
             | Self::DynamicGather(..)
+            | Self::ScatterAdd { .. }
             | Self::Dot(..)
             | Self::Concat(..)
             | Self::Cholesky(_)
@@ -153,6 +170,160 @@ impl Inverse {
 }
 
 impl Emitter<'_> {
+    /// Follow scalar broadcasts through views. A nonuniform operand
+    /// keeps its original shape.
+    pub(super) fn scalar_source(&self, x: &Value) -> Value {
+        let mut source = x.clone();
+        while source.ty != MlirTy::Scalar {
+            match self.pointwise.get(&source.ssa).map(|p| &p.op) {
+                Some(Pointwise::Broadcast(a, _) | Pointwise::Reshape(a)) => source = a.clone(),
+                _ => return x.clone(),
+            }
+        }
+        source
+    }
+
+    /// A joint value and gradient can repeat the same sine or cosine in
+    /// several CPU loops. Keep one array in that case. Single scores and
+    /// pointwise uses within one loop usually benefit from fusion.
+    pub(super) fn shared_cpu_maps<'a>(
+        &'a self,
+        body: &'a str,
+        results: &[&'a Value],
+    ) -> HashMap<&'a str, &'a Value> {
+        let mut shared = HashMap::new();
+        if self.target != crate::Target::Cpu
+            || self.restrict_enzyme_compatible
+            || results.iter().filter(|v| v.elem == ElemKind::Real).count() < 2
+            || !self.pointwise.values().any(|p| {
+                matches!(&p.op, Pointwise::Unary(name, _)
+                    if matches!(name.as_str(), "stablehlo.sine" | "stablehlo.cosine"))
+            })
+        {
+            return shared;
+        }
+
+        // Each entry records the sole direct user and the sole downstream
+        // loop, if unique. A shared consumer needs just one input.
+        let mut uses = HashMap::new();
+        for r in results {
+            let name = r.ssa.as_str();
+            uses.insert(name, (Some(name), Some(name)));
+        }
+        for line in body.lines().rev() {
+            let Some((ssa, rhs)) = line.split_once(" = ") else {
+                continue;
+            };
+            let (user, mut sink) = uses.remove(ssa).unwrap_or((None, Some(ssa)));
+            if sink.is_none()
+                && (rhs.starts_with("stablehlo.sine ") || rhs.starts_with("stablehlo.cosine "))
+                // In f64, a shared exponential can still inline its input into
+                // both the normalizer and the source pullback.
+                && user.is_none_or(|name| {
+                    self.source_derivative && matches!(self.dtype, Dtype::F64)
+                        && matches!(self.pointwise.get(name).map(|p| &p.op),
+                            Some(Pointwise::Unary(op, _)) if op == "stablehlo.exponential")
+                })
+                && let Some(Producer { value, .. }) = self.pointwise.get(ssa)
+                && value.elem == ElemKind::Real
+                && matches!(constants::element_count(&value.ty), Some(64..))
+            {
+                shared.insert(ssa, value);
+                sink = Some(ssa);
+            }
+            if rhs.starts_with("stablehlo.reduce(") || rhs.starts_with("stablehlo.dot_general ") {
+                sink = Some(ssa);
+            }
+            // Each lane of a packed sum has a separate input expression.
+            let packed = rhs.starts_with("\"stablehlo.reduce\"");
+            for (_, input) in packing::ssa_uses(rhs) {
+                let loop_id = if packed { Some(input) } else { sink };
+                let (direct, root) = uses.entry(input).or_insert((Some(ssa), loop_id));
+                if *direct != Some(ssa) {
+                    *direct = None;
+                }
+                if *root != loop_id {
+                    *root = None;
+                }
+            }
+        }
+        shared
+    }
+
+    /// Two compatible operands will broadcast together. If the second
+    /// already has more cells, the first must repeat along some axis.
+    pub(crate) fn repeats_over(&self, input: &Value, cells: &Value) -> bool {
+        matches!((constants::element_count(&input.ty), constants::element_count(&cells.ty)),
+            (Some(inputs), Some(outputs)) if inputs < outputs)
+    }
+
+    /// A sibling output may have materialized a softmax before its score.
+    /// Reuse the shifted logits and their sum from that exact SSA expression.
+    pub(crate) fn log_of_softmax(&mut self, p: &Value) -> Option<Value> {
+        let producer = |v: &Value| self.pointwise.get(&v.ssa).map(|p| &p.op);
+        // Entering and leaving a broadcast changes the axis layout.
+        if let Pointwise::Reshape(source) = producer(p)? {
+            let logs = self.log_of_softmax(&source.clone())?;
+            return Some(self.reshape_axes(&logs, p.ty.clone(), self.axes_of(p)));
+        }
+        let Pointwise::Binary(div, weights, divisor) = producer(p)? else {
+            return None;
+        };
+        let Pointwise::Unary(exp, shifted) = producer(weights)? else {
+            return None;
+        };
+        let Pointwise::Broadcast(sum, dims) = producer(divisor)? else {
+            return None;
+        };
+        let Pointwise::Reduce(input, axis, add, _) = producer(sum)? else {
+            return None;
+        };
+        if div != "stablehlo.divide"
+            || exp != "stablehlo.exponential"
+            || add != "stablehlo.add"
+            || input.ssa != weights.ssa
+            || *axis + 1 != shape(&weights.ty).len()
+            || !dims.iter().copied().eq(0..*axis as u64)
+        {
+            return None;
+        }
+        let (shifted, sum) = (shifted.clone(), sum.clone());
+        let scale = self.log(&sum);
+        let scale = self.broadcast_pair(&scale, &shifted).0;
+        Some(self.sub(&shifted, &scale))
+    }
+
+    /// Reuse the smaller probability or its odds from the binary log score.
+    /// Recover only the larger tail by subtraction to preserve small gradients.
+    pub(super) fn shared_logistic(&mut self, x: &Value) -> Option<Value> {
+        let negates = |a: &Value, b: &Value| {
+            matches!(self.pointwise.get(&a.ssa).map(|p| &p.op),
+                Some(Pointwise::Unary(op, v)) if op == "stablehlo.negate" && v.ssa == b.ssa)
+        };
+        let z = match self.pointwise.get(&x.ssa).map(|p| &p.op) {
+            Some(Pointwise::Select(_, a, b)) if negates(a, b) => b,
+            Some(Pointwise::Select(_, a, b)) if negates(b, a) => a,
+            Some(Pointwise::Unary(op, a)) if op == "stablehlo.negate" => a,
+            _ => x,
+        };
+        let magnitude = self.cached_unary("stablehlo.abs", z)?;
+        let decay = self.cached_unary("stablehlo.negate", &magnitude)?;
+        let zero = self.scalar(0.0);
+        let one = self.scalar(1.0);
+        let positive = self.compare("GE", x, &zero);
+        if let Some(small) = self.cached_unary("stablehlo.logistic", &decay) {
+            let large = self.sub(&one, &small);
+            return Some(self.select(&positive, &large, &small));
+        }
+        let t = self.cached_unary("stablehlo.exponential", &decay)?;
+        let sum = self.add(&one, &t);
+        let den = self
+            .cached_unary("stablehlo.optimization_barrier", &sum)
+            .unwrap_or(sum);
+        let num = self.select(&positive, &one, &t);
+        Some(self.div(&num, &den))
+    }
+
     /// Recover a logit through layout operations that only copy its probability.
     /// Group summaries may select the exact stand-in probability 0.5 (logit 0).
     pub(crate) fn invlogit_operand(&mut self, p: &Value) -> Option<Value> {
@@ -302,6 +473,9 @@ impl Emitter<'_> {
             || target.len() <= source.len()
             || target[..source.len()] != *source
             || !dims.iter().copied().eq(0..source.len() as u64)
+            // Broadcast fixed values as views. Replaying a known result such as
+            // one-based indices from its operands can lose the constant data.
+            || self.constants.contains_key(&value.ssa)
         {
             return None;
         }
@@ -356,8 +530,11 @@ impl Emitter<'_> {
             | Pointwise::Reshape(_)
             | Pointwise::Slice(..)
             | Pointwise::Transpose(..)
+            | Pointwise::Reverse(..)
+            | Pointwise::PadZeros(..)
             | Pointwise::Gather(..)
             | Pointwise::DynamicGather(..)
+            | Pointwise::ScatterAdd { .. }
             | Pointwise::Dot(..)
             | Pointwise::Concat(..)
             | Pointwise::Reduce(..)

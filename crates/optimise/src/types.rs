@@ -44,7 +44,7 @@ pub(super) fn dimensions(dims: impl DoubleEndedIterator<Item = i64>) -> FactArg 
         })
 }
 
-fn static_dims(shape: &[Dim]) -> Option<Vec<i64>> {
+pub(super) fn static_dims(shape: &[Dim]) -> Option<Vec<i64>> {
     (shape.len() <= 16).then_some(())?;
     shape
         .iter()

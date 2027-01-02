@@ -229,6 +229,40 @@ fn packed_vectors_lower_as_their_literal_vectors() {
     }
 }
 
+#[test]
+fn packed_design_matrices_group_the_same_rows_in_both_storage_orders() {
+    let rows = ["[1.0,2.0]", "[1.0,3.0]", "[1.0,2.0]"].repeat(4).join(",");
+    let flat = rows.replace(['[', ']'], "");
+    let first = ["1.0"; 12].join(",");
+    let second = ["2.0", "3.0", "2.0"].repeat(4).join(",");
+    for matrix in [
+        format!("rowstack([{rows}])"),
+        format!("colstack([[{first}],[{second}]])"),
+        format!("array([{flat}],[12,2],[1,2])"),
+        format!("array([{first},{second}],[12,2],[2,1])"),
+    ] {
+        let query =
+            format!("X={matrix}\nb=elementof(cartpow(reals,2))\ninputs=b\noutputs=sum(exp.(X*b))");
+        let mut packed = lower(infer(&query, true));
+        assert_eq!(
+            flatppl_determinizer::sufficient_statistics(&mut packed),
+            1,
+            "{matrix}"
+        );
+        assert_eq!(
+            canonical(&emit(&packed)),
+            reduced(&query, false),
+            "{matrix}"
+        );
+        let mut live = lower(infer(&query.replace("inputs=b", "inputs=(b,X)"), true));
+        assert_eq!(
+            flatppl_determinizer::sufficient_statistics(&mut live),
+            0,
+            "{matrix}"
+        );
+    }
+}
+
 /// A literal index into a fixed vector resolves to its element in either
 /// spelling, 1-based `get` through a name included: an interval bound read
 /// from fixed data is then a written number, as a chart needs it.

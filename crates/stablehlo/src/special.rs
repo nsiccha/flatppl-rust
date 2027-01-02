@@ -61,13 +61,47 @@ fn compactable_rows(value: &Value) -> Option<(usize, &[Option<u64>], usize)> {
 }
 
 impl Emitter<'_> {
-    /// A static tape bound with a safe, runtime-budgeted prefix. Final
-    /// convergence checks reject workspaces too small for the requested rule.
+    /// Skip a fixed series if no lane uses it. The loop takes the maximum
+    /// over the whole batch, so mixed batches retain every term.
+    fn selected_terms(&mut self, terms: u64, active: &Value) -> Value {
+        let budget = self.scalar(terms as f64);
+        if self.refuse_for_enzyme() {
+            return budget;
+        }
+        let zero = self.scalar(0.0);
+        self.select(active, &budget, &zero)
+    }
+
+    /// Some series still carry shape derivatives after a term vanishes.
+    /// Complete their full requested budget.
     fn special_loop(
         &mut self,
         maximum: u64,
         limit: &Value,
         initial: &[Value],
+        step: impl FnMut(&mut Self, &Value, &[Value]) -> Vec<Value>,
+    ) -> Vec<Value> {
+        self.budget_loop(maximum, limit, initial, false, step)
+    }
+
+    /// The last state entry must be a flag that stays set once the lane's
+    /// result freezes. Stop only when every lane has finished.
+    fn convergent_loop(
+        &mut self,
+        maximum: u64,
+        limit: &Value,
+        initial: &[Value],
+        step: impl FnMut(&mut Self, &Value, &[Value]) -> Vec<Value>,
+    ) -> Vec<Value> {
+        self.budget_loop(maximum, limit, initial, true, step)
+    }
+
+    fn budget_loop(
+        &mut self,
+        maximum: u64,
+        limit: &Value,
+        initial: &[Value],
+        convergent: bool,
         mut step: impl FnMut(&mut Self, &Value, &[Value]) -> Vec<Value>,
     ) -> Vec<Value> {
         let requested = self.ceil(limit);
@@ -81,18 +115,20 @@ impl Emitter<'_> {
         );
         let requested = self.reduce_max(&requested);
         let count = self.convert(&requested, ElemKind::Int);
+        let fixed = self.constant_int(&count);
         let one = self.int_value_const(1);
         let last = self.sub(&count, &one);
-        // Trips past a fixed budget only select the unchanged state.
-        let trips = self
-            .constant_int(&count)
-            .map_or(maximum, |n| n.clamp(0, maximum as i64) as u64);
-        let output = self.matrix_loop(trips, 0, initial, |e, index, state| {
+        // Enzyme needs a static tape bound. Source derivatives run directly.
+        let dynamic = !self.refuse_for_enzyme() && (convergent || fixed.is_none());
+        let mut advance = |e: &mut Self, index: &Value, state: &[Value]| {
             let state: Vec<_> = state
                 .iter()
                 .zip(initial)
                 .map(|(value, initial)| e.axes_view(value, e.axes_of(initial)))
                 .collect();
+            if dynamic {
+                return step(e, index, &state);
+            }
             let active = e.compare("LT", index, &count);
             let safe_index = e.min(index, &last);
             let next = step(e, &safe_index, &state);
@@ -103,7 +139,56 @@ impl Emitter<'_> {
                     e.axes_view(&next, e.axes_of(old))
                 })
                 .collect()
-        });
+        };
+        let output = if dynamic {
+            let cap = self.int_value_const(maximum as i64);
+            let stop = self.min(&count, &cap);
+            let mut inits = vec![self.int_value_const(0)];
+            inits.extend_from_slice(initial);
+            let types: Vec<_> = inits
+                .iter()
+                .map(|v| v.ty.render(self.dtype, v.elem))
+                .collect();
+            // Amortize the GPU loop predicate. Mask the last partial group
+            // so that no series uses more than its requested budget.
+            let width = if self.target == crate::Target::Gpu {
+                4
+            } else {
+                1
+            };
+            let result = self.while_loop(
+                &inits,
+                &types,
+                |e, args| {
+                    let active = e.compare("LT", &args[0], &stop);
+                    if !convergent {
+                        return active;
+                    }
+                    let flags = e.reduce_min(&args[initial.len()]);
+                    let zero = e.scalar(0.0);
+                    let pending = e.compare("EQ", &flags, &zero);
+                    e.and(&active, &pending)
+                },
+                |e, args| {
+                    let mut index = args[0].clone();
+                    let mut state = advance(e, &index, &args[1..]);
+                    for _ in 1..width {
+                        index = e.add(&index, &one);
+                        let active = e.compare("LT", &index, &stop);
+                        let next = advance(e, &index, &state);
+                        for (v, next) in state.iter_mut().zip(next) {
+                            *v = e.select(&active, &next, v);
+                        }
+                    }
+                    state.insert(0, e.add(&index, &one));
+                    state
+                },
+            );
+            result.into_iter().skip(1).collect()
+        } else {
+            let trips = fixed.map_or(maximum, |n| n.clamp(0, maximum as i64) as u64);
+            self.matrix_loop(trips, 0, initial, advance)
+        };
         let bound = self.scalar(maximum as f64);
         let fits = self.compare("LE", &requested, &bound);
         output

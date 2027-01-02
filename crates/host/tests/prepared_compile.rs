@@ -1,6 +1,21 @@
 use flatppl_host::{BatchSpec, Context, Dtype, EmitOptions, Export, Schema, Target};
 
 #[test]
+fn fixed_count_vectors_keep_their_constant_density_terms() -> Result<(), Box<dyn std::error::Error>>
+{
+    let query = Context::default().parse(
+        "p=elementof(cartpow(posreals,2))\ninputs=p\n\
+         y=[sum([1,2,3]),sum([4,5,6])]\noutputs=logdensityof(Poisson.(p),y)",
+        None,
+        None,
+    )?;
+    let score = query.compile_prepared(&EmitOptions::default())?;
+    assert!(score.preparation.is_none());
+    assert!(!score.stablehlo.contains("chlo.lgamma"));
+    Ok(())
+}
+
+#[test]
 fn grouped_normal_scale_follows_the_scoring_target_in_inline_and_prepared_queries()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut context = Context::default();
@@ -70,6 +85,27 @@ fn authored_qr_prepares_only_the_projections_used_by_the_score()
         assert_eq!(summary_count(setup), 3);
         assert_eq!(main_arguments(&score.stablehlo), 4);
         assert!(!score.stablehlo.contains("tensor<6x"));
+    }
+    Ok(())
+}
+
+#[test]
+fn only_unconditional_fixed_reductions_cross_the_score_boundary()
+-> Result<(), Box<dyn std::error::Error>> {
+    let options = EmitOptions::default();
+    for (signature, fixed) in [
+        ("inputs=a\noutputs=a+maximum(x)", true),
+        ("inputs=(a,x)\noutputs=a+maximum(x)", false),
+        ("inputs=a\noutputs=ifelse(a>0.0,sum(log.(x)),a)", false),
+        ("inputs=a\noutputs=(a,sum(log.(x)))[1]", false),
+    ] {
+        let query = Context::default().parse(
+            &format!("x=[-1.0,2.0,3.0]\na=elementof(reals)\n{signature}"),
+            None,
+            None,
+        )?;
+        let score = query.compile_prepared(&options)?;
+        assert_eq!(score.preparation.is_some(), fixed, "{signature}");
     }
     Ok(())
 }

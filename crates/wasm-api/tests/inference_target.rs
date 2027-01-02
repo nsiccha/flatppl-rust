@@ -339,6 +339,89 @@ P=bayesupdate(likelihoodof(kernelof(y,x),[1,2]),lawof((x=x)))";
 }
 
 #[test]
+fn fisher_accepts_normalized_mixtures_with_a_common_weight_scale() {
+    let source = "x ~ Normal(0,1)
+p = invlogit(x)
+M = normalize(superpose(weighted(2*p,Binomial(1,0.5)),weighted(2*(1-p),Dirac(0))))
+y ~ iid(M,3)
+P = bayesupdate(likelihoodof(kernelof(y,x),[0,1,1]),lawof((x=x)))";
+    let target = prepare_request(json!({"source":source,"target":"P","fisher":true}));
+    assert_eq!(target["dimension"], 1);
+}
+
+#[test]
+fn fisher_sums_the_atom_and_count_probability_after_logit_lowering() {
+    for weight in ["invlogit(x)", "0.5"] {
+        let source = format!(
+            "x~Normal(0,1)
+p={weight}
+M=normalize(superpose(weighted(p,Binomial(2,invlogit(x))),weighted(1-p,Dirac(0))))
+y~iid(M,3)
+P=bayesupdate(likelihoodof(kernelof(y,x),[0,1,1]),lawof((x=x)))"
+        );
+        let target = prepare_request(json!({"source":source,"target":"P","fisher":true}));
+        assert_eq!(target["dimension"], 1);
+    }
+}
+
+#[test]
+fn fisher_accepts_exponential_mixture_weights() {
+    for components in [
+        "weighted(exp(x),Binomial(1,0.5)),weighted(1.0,Dirac(0))",
+        "weighted(1.0,Binomial(1,0.5)),weighted(exp(x),Dirac(0))",
+        "weighted(exp(x),Binomial(1,0.5)),weighted(exp(-x),Dirac(0))",
+        "weighted(exp(x),Binomial(2,0.4)),weighted(1.5,Dirac(0)),weighted(0.5,Binomial(1,0.2))",
+    ] {
+        let source = format!(
+            "x~Normal(0,1)
+M=normalize(superpose({components}))
+y~iid(M,3)
+P=bayesupdate(likelihoodof(kernelof(y,x),[0,1,1]),lawof((x=x)))"
+        );
+        let target = prepare_request(json!({"source":source,"target":"P","fisher":true}));
+        assert!(target["fisher"].is_object());
+    }
+}
+
+#[test]
+fn fisher_resolves_weights_computed_inside_an_iid_mixture() {
+    let source = "x~Normal(0,1)
+p=invlogit(x)
+M=normalize(ksuperpose(Normal,[p,1-p],table(mu=[-1.0,1.0],sigma=[1.0,1.0])))
+y~iid(M,2)
+P=bayesupdate(likelihoodof(kernelof(y,x),[-2.0,1.0]),lawof((x=x)))";
+    let target = prepare_request(json!({"source":source,"target":"P","fisher":true}));
+    assert!(target["fisher"].is_object());
+}
+
+#[test]
+fn fisher_names_unsupported_iid_mixtures() {
+    for (first, second, data) in [
+        ("Poisson(1.0)", "Poisson(3.0)", "[0,1,1]"),
+        ("Poisson(1.0)", "Dirac(0)", "[0,1,1]"),
+        ("Normal(0,1)", "Normal(3,1)", "[0.0,1.0,1.0]"),
+    ] {
+        let source = format!(
+            "x~Normal(0,1)
+p=invlogit(x)
+M=normalize(superpose(weighted(p,{first}),weighted(1-p,{second})))
+y~iid(M,3)
+P=bayesupdate(likelihoodof(kernelof(y,x),{data}),lawof((x=x)))"
+        );
+        assert_eq!(prepare(&source, "P")["dimension"], 1);
+        let response = prepare_inference_target_str(
+            &json!({"source":source,"target":"P","fisher":true}).to_string(),
+        )
+        .unwrap();
+        let response: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(
+            response["error"]["message"],
+            "Fisher information is unavailable for this mixture likelihood."
+        );
+    }
+}
+
+#[test]
 fn fisher_counts_a_shared_dispersion_once_per_observation() {
     for (shape, count) in [("x", 3), ("2.0", 0)] {
         let source = format!(
@@ -458,6 +541,21 @@ fn positive_target_includes_the_forward_chart_volume() {
 }
 
 #[test]
+fn flat_vector_coordinates_need_no_gather_or_scatter() {
+    let target = prepare("posterior=iid(Normal(0,1),3)", "posterior");
+    let source = target["source"].as_str().unwrap();
+    assert!(
+        !source.contains("scatter(") && !source.contains("q["),
+        "{source}"
+    );
+    assert_true(
+        &target,
+        "[1.0,-2.0,3.0]",
+        "abs(m.outputs.grad[2]-2.0)<1e-12",
+    );
+}
+
+#[test]
 fn coupled_record_charts_flatten_and_roundtrip_in_domain_order() {
     let target = prepare(
         "posterior=Lebesgue(cartprod(cuts=ordered(2),effects=zerosum(3),weights=stdsimplex(3),scale=posreals))",
@@ -542,6 +640,24 @@ P = bayesupdate(likelihoodof(kernelof(y,p),[1,2,3]), lawof((p=p)))";
 }
 
 #[test]
+fn binomial_logit_vectors_keep_the_coefficient_in_both_tails() {
+    let source = "x ~ Normal(0, 100)
+y ~ Binomial.([2,3,5],invlogit.(x .+ [0.0,0.0,0.0]))
+P = bayesupdate(likelihoodof(kernelof(y,x),[2,0,4]), lawof((x=x)))";
+    let target = prepare_request(json!({"source":source,"target":"P","fit":"mle"}));
+    let score = target["source"].as_str().unwrap();
+    assert!(!score.contains("Binomial"), "{score}");
+    // Six successes, four failures, and C(5,4) ways to get the last count.
+    for (point, loss) in [("[-800.0]", 4800), ("[800.0]", 3200)] {
+        assert_true(
+            &target,
+            point,
+            &format!("abs(m.outputs.value-log(5.0)+{loss})<1e-10"),
+        );
+    }
+}
+
+#[test]
 fn fixed_bernoulli_trials_and_geometric_waits_keep_their_scores() {
     // Both data sets give three successes. The waiting times count failures.
     for (law, data, failures) in [
@@ -563,6 +679,71 @@ P = bayesupdate(likelihoodof(kernelof(y,p),{data}), lawof((p=p)))"
             ),
         );
     }
+}
+
+#[test]
+fn matrix_logit_scores_keep_finite_tails() {
+    let source = "x ~ iid(Normal(0, 100), 4)
+z = array(x, [2, 2], [1, 2])
+y ~ Bernoulli.(invlogit.(z))
+P = bayesupdate(likelihoodof(kernelof(y,x), array([1,0,1,0],[2,2],[1,2])), lawof((x=x)))";
+    let target = prepare_request(json!({"source":source,"target":"P","fit":"mle"}));
+    let score = target["source"].as_str().unwrap();
+    assert!(!score.contains("Bernoulli"), "{score}");
+    assert_true(
+        &target,
+        "[-800.0,0.0,log(3.0),800.0]",
+        "abs(m.outputs.value+1600.0-log(3.0/8.0))<1e-10",
+    );
+}
+
+#[test]
+fn matrix_poisson_scores_keep_finite_log_rates() {
+    let source = "x ~ iid(Normal(0, 100), 4)
+z = array(x, [2, 2], [1, 2])
+y ~ Poisson.(exp.(z))
+P = bayesupdate(likelihoodof(kernelof(y,x), array([1,0,1,0],[2,2],[1,2])), lawof((x=x)))";
+    let target = prepare_request(json!({"source":source,"target":"P","fit":"mle"}));
+    assert_true(
+        &target,
+        "[-800.0,0.0,log(3.0),log(2.0)]",
+        "abs(m.outputs.value+806.0-log(3.0)) + sum(abs.(m.outputs.grad .- [1.0,-1.0,-2.0,-2.0]))<1e-10",
+    );
+}
+
+#[test]
+fn opposite_binary_outcomes_share_the_logistic_tail() {
+    for (law, data) in [
+        ("Bernoulli.(invlogit.(x))", "[1,0,1]"),
+        ("Binomial.(5,invlogit.(x))", "[1,2,4]"),
+    ] {
+        let target = prepare(
+            &format!(
+                "x ~ iid(Normal(0.0,1.0),3)
+y ~ {law}
+P = bayesupdate(likelihoodof(kernelof(y,x),{data}), lawof((x=x)))"
+            ),
+            "P",
+        );
+        let source = target["source"].as_str().unwrap();
+        // The Binomial coefficient has a separate log1p(n).
+        assert_eq!(source.matches("log1p.(exp.").count(), 1, "{source}");
+    }
+}
+
+#[test]
+fn binary_mixture_score_reuses_the_shifted_sum_from_the_gradient() {
+    let target = prepare(
+        "p ~ Uniform(unitinterval)
+m = normalize(superpose(weighted(p, Normal(0.0, 1.0)), weighted(1.0-p, Normal(1.0, 1.0))))
+y ~ iid(m, 3)
+posterior = bayesupdate(likelihoodof(kernelof(y, p), [0.0, 0.5, 1.0]), lawof(record(p = p)))",
+        "posterior",
+    );
+    let source = target["source"].as_str().unwrap();
+    // A second logsumexp in the value would traverse every observation again.
+    assert!(!source.contains("logsumexp("), "{source}");
+    assert_eq!(source.matches("log1p.(").count(), 1, "{source}");
 }
 
 #[test]

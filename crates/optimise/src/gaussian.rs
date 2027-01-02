@@ -294,7 +294,7 @@ fn fixed_native_result(head: &str, dtype: Dtype, bits: [i64; 3]) -> Option<f64> 
     }
 }
 
-fn literal(m: &Module, id: NodeId) -> Option<f64> {
+pub(super) fn literal(m: &Module, id: NodeId) -> Option<f64> {
     if let Some(value) = direct_literal(m, id) {
         return Some(value);
     }

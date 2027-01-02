@@ -28,8 +28,8 @@ fn reparses(text: &str) {
 #[test]
 fn the_pullback_gathers_with_the_same_selectors() {
     for (head, gather, selectors) in [
-        ("scatter", "_ad_bar_2[", "[2, 4, 2]"),
-        ("scatter0", "get0(_ad_bar_2, ", "[1, 3, 1]"),
+        ("scatter", "_ad_bar[", "[2, 4, 2]"),
+        ("scatter0", "get0(_ad_bar, ", "[1, 3, 1]"),
     ] {
         let module = lower(&format!(
             "x = elementof(cartpow(reals, 3))\nw = [1.0, 2.0, 3.0, 4.0]\n\

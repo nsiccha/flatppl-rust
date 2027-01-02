@@ -422,10 +422,8 @@ fn op_rule(
         Some(BuiltinId::Qr) => qr_type(inf, id, args),
         Some(BuiltinId::Cross) => cross_type(inf, id, args),
         Some(BuiltinId::Pow) => promote2(arg_ty(args, 0), arg_ty(args, 1)),
-        Some(BuiltinId::Neg) => args.first().map_or(Type::Deferred, |(_, t, _)| t.clone()),
-        Some(BuiltinId::Min | BuiltinId::Max | BuiltinId::Atan2) => {
-            promote2(arg_ty(args, 0), arg_ty(args, 1))
-        }
+        Some(BuiltinId::Neg) => arg_ty(args, 0).map_or(Type::Deferred, neg_type),
+        Some(BuiltinId::Min | BuiltinId::Max) => promote2(arg_ty(args, 0), arg_ty(args, 1)),
         // `divide(a, b) = a / b` over real OR complex scalars (spec §07):
         // complex if either operand is complex, else real (true division —
         // integer operands still divide to real). NOT a constant Scalar(Real):
@@ -928,7 +926,32 @@ fn op_rule(
         //   `locscale(M, …)`   — affine pushforward x → scale·x + shift
         // These no longer defer: even before the engine evaluates their mass,
         // the value domain is known, so the type slot carries `(%measure …)`.
-        Some(BuiltinId::Locscale) => fresh_measure(arg_ty(args, 0)),
+        Some(BuiltinId::Locscale) => {
+            if matches!(arg_ty(args, 0), Some(Type::Measure { domain, .. }) if matches!(**domain, Type::Scalar(_)))
+            {
+                for (i, name) in [(1, "shift"), (2, "scale")] {
+                    if let Some(
+                        t @ (Type::Array { .. }
+                        | Type::TVector { .. }
+                        | Type::Table { .. }
+                        | Type::Record(_)),
+                    ) = arg_ty(args, i)
+                    {
+                        let shape = match t {
+                            Type::Array { shape, .. } if shape.len() == 1 => "a vector".to_owned(),
+                            _ => nonscalar_shape_phrase(t),
+                        };
+                        let message = format!(
+                            "locscale over a scalar variate requires a scalar {name}, got {shape} (spec §06)"
+                        );
+                        inf.diags
+                            .push(crate::Diagnostic::error_at(id, message.clone()));
+                        return Ready((Type::Failed(message.into()), joined));
+                    }
+                }
+            }
+            fresh_measure(arg_ty(args, 0))
+        }
         Some(BuiltinId::Restrict) => restrict_type(arg_ty(args, 0), arg_ty(args, 1)),
         // EVERY `superpose` argument must itself be a measure (spec §06: measure
         // addition) — `fresh_measure` otherwise passes a non-measure argument
@@ -2362,6 +2385,20 @@ fn promote2(a: Option<&Type>, b: Option<&Type>) -> Type {
         },
         _ => Type::Deferred,
     }
+}
+
+// §03 permits Boolean arithmetic. Negating true gives the integer -1,
+// including when the operand is an array or a broadcast cell.
+fn neg_type(input: &Type) -> Type {
+    let mut result = input.clone();
+    let mut leaf = &mut result;
+    while let Type::Array { elem, .. } | Type::TVector { elem, .. } = leaf {
+        leaf = elem;
+    }
+    if *leaf == Type::Scalar(ScalarType::Boolean) {
+        *leaf = Type::Scalar(ScalarType::Integer);
+    }
+    result
 }
 
 /// `divide(a, b) = a / b` (spec §07): true division over scalars that are real
@@ -7959,6 +7996,72 @@ fn refuse_aggregate_operand<'a>(
     None
 }
 
+/// A placeholder can still introduce collection axes. Sets and built-in
+/// callables (including kernel tags in lowered densities) also have type
+/// Any, but §04 holds them constant across the broadcast.
+fn unresolved_broadcast_axes(
+    inf: &mut Inferencer<'_, '_>,
+    args: &[ArgInfo],
+    named: &[NamedInfo],
+) -> bool {
+    args.iter()
+        .map(|(id, ty, _)| (*id, ty))
+        .chain(named.iter().map(|(_, id, ty, _)| (*id, ty)))
+        .any(|(id, ty)| match ty {
+            Type::Any => {
+                let operand = resolve_binding_refs(inf, id);
+                !matches!(inf.module.node(operand), Node::Const(_))
+                    && inf.module_catalogue_ref(operand).is_none()
+                    && matches!(
+                        set_expr_valueset(inf, Some(operand)),
+                        ValueSet::Unknown | ValueSet::Deferred
+                    )
+            }
+            Type::Deferred | Type::Var(_) | Type::TVector { .. } => true,
+            _ => false,
+        })
+}
+
+fn broadcast_cell(t: &Type) -> Type {
+    match t {
+        Type::Array { elem, .. } => elem.as_ref().clone(),
+        Type::Table { columns, .. } => Type::Record(columns.clone()),
+        other => other.clone(),
+    }
+}
+
+fn broadcast_args(args: &[ArgInfo], named: &[NamedInfo]) -> (Vec<ArgInfo>, Vec<NamedInfo>) {
+    let cell_args: Vec<ArgInfo> = args
+        .iter()
+        .map(|(n, t, p)| (*n, broadcast_cell(t), *p))
+        .collect();
+    let cell_named: Vec<NamedInfo> = named
+        .iter()
+        .map(|(s, n, t, p)| (*s, *n, broadcast_cell(t), *p))
+        .collect();
+    (cell_args, cell_named)
+}
+
+fn catalogue_cells(
+    inf: &Inferencer<'_, '_>,
+    head: NodeId,
+    args: Vec<ArgInfo>,
+    named: &[NamedInfo],
+) -> Vec<ArgInfo> {
+    crate::callable::interface(inf, head)
+        .and_then(|interface| {
+            normalize_arguments(
+                inf.module,
+                &interface.names,
+                &args,
+                named,
+                interface.takes_one(),
+                interface.ordered,
+            )
+        })
+        .unwrap_or(args)
+}
+
 /// `broadcast(f_or_K, args…)` (spec §04 broadcasting): a deterministic head
 /// maps elementwise over same-shape arrays (scalars ride along) into an
 /// array; a kernel / distribution-constructor head yields a **measure over
@@ -7973,7 +8076,8 @@ fn broadcast_type(
     let Some((head_node, head_ty, _)) = args.first() else {
         return Ready(Type::Deferred);
     };
-    let (head_node, head_ty) = (*head_node, head_ty.clone());
+    let head_node = resolve_binding_refs(inf, *head_node);
+    let head_ty = head_ty.clone();
 
     // §04 "Broadcasting", "Disallowed inputs": records and tuples are not allowed as
     // operands, neither iterated nor held constant, because broadcasting over them stays
@@ -8028,6 +8132,18 @@ fn broadcast_type(
             other => elems.push(other.clone()),
         }
     }
+    // A caller can expand a singleton axis, but cannot change a known
+    // non-singleton extent. Keep that distinction in a reified body.
+    if let Some(axes) = &mut shape
+        && axes.contains(&Dim::Static(1))
+        && unresolved_broadcast_axes(inf, &args[1..], named)
+    {
+        for axis in axes.iter_mut() {
+            if *axis == Dim::Static(1) {
+                *axis = Dim::Dynamic;
+            }
+        }
+    }
     if let Some(ConstRef::Builtin(op @ (BuiltinId::Div | BuiltinId::Mod))) =
         inf.module.const_ref(head_node)
     {
@@ -8053,16 +8169,7 @@ fn broadcast_type(
         // call-site substitution then refines the concrete shape. Unknown inputs
         // may still carry collection axes, even when the ordinary scalar call
         // has a known result type.
-        let unknown_shape = args[1..]
-            .iter()
-            .map(|(_, ty, _)| ty)
-            .chain(named.iter().map(|(_, _, ty, _)| ty))
-            .any(|ty| {
-                matches!(
-                    ty,
-                    Type::Any | Type::Deferred | Type::Var(_) | Type::TVector { .. }
-                )
-            });
+        let unknown_shape = unresolved_broadcast_axes(inf, &args[1..], named);
         let cell = |ty: &Type| match ty {
             Type::TVector { elem, .. } => elem.as_ref().clone(),
             ty => ty.clone(),
@@ -8088,22 +8195,21 @@ fn broadcast_type(
         };
         return ordinary_call_type(inf, head_node, &cell_args, &cell_named).map(
             inf,
-            move |_, ty| {
-                if !unknown_shape {
-                    return ty;
-                }
-                match ty {
-                    Type::Measure { mass, .. } => Type::Measure {
-                        domain: Box::new(Type::Deferred),
-                        mass: if distribution_head && mass == Mass::Deferred {
-                            Mass::Normalized
-                        } else {
-                            mass
-                        },
+            move |_, ty| match ty {
+                Type::Measure { domain, mass } => Type::Measure {
+                    domain: if unknown_shape {
+                        Box::new(Type::Deferred)
+                    } else {
+                        domain
                     },
-                    Type::Failed(_) => ty,
-                    _ => Type::Deferred,
-                }
+                    mass: if distribution_head && mass == Mass::Deferred {
+                        Mass::Normalized
+                    } else {
+                        mass
+                    },
+                },
+                _ if !unknown_shape || matches!(ty, Type::Failed(_)) => ty,
+                _ => Type::Deferred,
             },
         );
     };
@@ -8113,21 +8219,9 @@ fn broadcast_type(
     // contributes its element type, a scalar rides along — exactly the §09
     // standard-module head treatment below, and the substituted analogue of a
     // direct call.
-    let cell_arg = |t: &Type| match t {
-        Type::Array { elem, .. } => elem.as_ref().clone(),
-        Type::Table { columns, .. } => Type::Record(columns.clone()),
-        other => other.clone(),
-    };
+    let (cell_args, cell_named) = broadcast_args(&args[1..], named);
     match &head_ty {
         Type::Function { .. } => {
-            let cell_args: Vec<ArgInfo> = args[1..]
-                .iter()
-                .map(|(n, t, p)| (*n, cell_arg(t), *p))
-                .collect();
-            let cell_named: Vec<NamedInfo> = named
-                .iter()
-                .map(|(s, n, t, p)| (*s, *n, cell_arg(t), *p))
-                .collect();
             return ordinary_call_type(inf, head_node, &cell_args, &cell_named).map(
                 inf,
                 move |inf, cell| {
@@ -8153,14 +8247,6 @@ fn broadcast_type(
         }
         Type::Kernel { mass, .. } => {
             let mass = *mass;
-            let cell_args: Vec<ArgInfo> = args[1..]
-                .iter()
-                .map(|(n, t, p)| (*n, cell_arg(t), *p))
-                .collect();
-            let cell_named: Vec<NamedInfo> = named
-                .iter()
-                .map(|(s, n, t, p)| (*s, *n, cell_arg(t), *p))
-                .collect();
             return ordinary_call_type(inf, head_node, &cell_args, &cell_named).map(
                 inf,
                 move |_, cell| {
@@ -8189,32 +8275,13 @@ fn broadcast_type(
     // type, a scalar rides along unchanged (every current §09 sig has a fixed
     // cell type, but lowering against the cell args keeps a future
     // `RealOrComplexOfArg` / `DomainMap` row correct).
-    let head_node = resolve_binding_refs(inf, head_node);
     if inf.module_catalogue_ref(head_node).is_some() {
         // A cell is an ordinary call (§04): a table contributes its row record, keyword
         // cells bind by name, and a sole record cell auto-splats.
-        let cell_args: Vec<ArgInfo> = args[1..]
-            .iter()
-            .map(|(n, t, p)| (*n, cell_arg(t), *p))
-            .collect();
-        let cell_named: Vec<NamedInfo> = named
-            .iter()
-            .map(|(s, n, t, p)| (*s, *n, cell_arg(t), *p))
-            .collect();
         if let Some(ty) = user_arity_check(inf, id, head_node, &cell_args, &cell_named) {
             return Ready(ty);
         }
-        let bound = crate::callable::interface(inf, head_node).and_then(|interface| {
-            normalize_arguments(
-                inf.module,
-                &interface.names,
-                &cell_args,
-                &cell_named,
-                interface.takes_one(),
-                interface.ordered,
-            )
-        });
-        let cells = bound.unwrap_or(cell_args);
+        let cells = catalogue_cells(inf, head_node, cell_args, &cell_named);
         return Ready(match catalogue_call_type(inf, head_node, &cells, true) {
             // Distribution head: an independent product over the array. Its cell
             // domain and mass come from the catalogue sig, so a non-probability
@@ -8263,11 +8330,7 @@ fn broadcast_type(
     };
     if matches!(op_name.as_str(), "get" | "get0") && named.is_empty() {
         // Select from each collection cell, using the per-cell selector types.
-        let cells: Vec<ArgInfo> = args[1..]
-            .iter()
-            .map(|(node, ty, phase)| (*node, cell_arg(ty), *phase))
-            .collect();
-        let cell = get_type(inf, &cells, i64::from(op_id == Some(BuiltinId::Get)));
+        let cell = get_type(inf, &cell_args, i64::from(op_id == Some(BuiltinId::Get)));
         return Ready(Type::Array {
             shape,
             elem: Box::new(cell),
@@ -8282,21 +8345,18 @@ fn broadcast_type(
             return Ready(Type::Failed("multi-axis record broadcast".into()));
         }
         return Ready(Type::Table {
-            columns: named.iter().map(|(n, _, t, _)| (*n, cell_arg(t))).collect(),
+            columns: named
+                .iter()
+                .map(|(n, _, t, _)| (*n, broadcast_cell(t)))
+                .collect(),
             nrows: shape[0],
         });
     }
-    if let Some(cell_domain) = op_id.and_then(|op| distribution_domain(inf, op, &[], &[])) {
+    if let Some(cell_domain) =
+        op_id.and_then(|op| distribution_domain(inf, op, &cell_args, &cell_named))
+    {
         // Each element is an argument to the constructor, so a matrix parameter's
         // element must be a matrix too.
-        let cell_args: Vec<ArgInfo> = args[1..]
-            .iter()
-            .map(|(n, t, p)| (*n, cell_arg(t), *p))
-            .collect();
-        let cell_named: Vec<NamedInfo> = named
-            .iter()
-            .map(|(s, n, t, p)| (*s, *n, cell_arg(t), *p))
-            .collect();
         let cells = op_id
             .and_then(|op| normalize_keyword_args(inf.module, op, &cell_args, &cell_named))
             .unwrap_or(cell_args);
@@ -8317,16 +8377,11 @@ fn broadcast_type(
 
     // `logdensityof.(M, grid)` holds the measure fixed (§04) and evaluates its density at
     // each grid element (§06), so each element must be a variate of `M`.
-    if matches!(op_name.as_str(), "densityof" | "logdensityof") {
-        let cells: Vec<ArgInfo> = args[1..]
-            .iter()
-            .map(|(n, t, p)| (*n, cell_arg(t), *p))
-            .collect();
-        if let Some(ty) =
-            op_id.and_then(|op| crate::boundary::refuse_point_outside_variate(inf, op, &cells))
-        {
-            return Ready(ty);
-        }
+    if matches!(op_name.as_str(), "densityof" | "logdensityof")
+        && let Some(ty) =
+            op_id.and_then(|op| crate::boundary::refuse_point_outside_variate(inf, op, &cell_args))
+    {
+        return Ready(ty);
     }
 
     // A §07 collection-domain head (`sum`, `lany`, `l2norm`, `cumsum`, …). §04 applies
@@ -8371,19 +8426,11 @@ fn broadcast_type(
                     | "polynomial"
             )
         {
-            let cells: Vec<ArgInfo> = args[1..]
-                .iter()
-                .map(|(node, ty, phase)| (*node, cell_arg(ty), *phase))
-                .collect();
-            let cell_named: Vec<NamedInfo> = named
-                .iter()
-                .map(|(name, node, ty, phase)| (*name, *node, cell_arg(ty), *phase))
-                .collect();
-            if let Some(ty) = arity_check(inf, id, op, &cells, &cell_named) {
+            if let Some(ty) = arity_check(inf, id, op, &cell_args, &cell_named) {
                 return Ready(ty);
             }
-            let cells =
-                normalize_keyword_args(inf.module, op, &cells, &cell_named).unwrap_or(cells);
+            let cells = normalize_keyword_args(inf.module, op, &cell_args, &cell_named)
+                .unwrap_or(cell_args);
             if let Some(ty) =
                 op_id.and_then(|op| refuse_argument_outside_declared_shape(inf, op, &cells, true))
             {
@@ -8445,14 +8492,6 @@ fn broadcast_type(
 
     // Each cell is an ordinary call of the head, so its arguments obey the row's
     // declared shapes: `sqrt.(N)` over a vector of vectors passes `sqrt` a vector.
-    let cell_args: Vec<ArgInfo> = args[1..]
-        .iter()
-        .map(|(n, t, p)| (*n, cell_arg(t), *p))
-        .collect();
-    let cell_named: Vec<NamedInfo> = named
-        .iter()
-        .map(|(s, n, t, p)| (*s, *n, cell_arg(t), *p))
-        .collect();
     let cells = op_id
         .and_then(|op| normalize_keyword_args(inf.module, op, &cell_args, &cell_named))
         .unwrap_or(cell_args);
@@ -8468,17 +8507,7 @@ fn broadcast_type(
         ("add" | "sub" | "mul" | "pow" | "min" | "max", [a, b]) => promote2(Some(a), Some(b)),
         // §07 `divide` is `a / b`: integers divide as reals, cell by cell too.
         ("divide", [a, b]) => divide_type(Some(a), Some(b)),
-        ("neg", [a]) => a.clone(),
-        (
-            "complex" | "cis" | "real" | "imag" | "conj" | "abs" | "abs2" | "exp" | "log" | "sqrt"
-            | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "asinh"
-            | "acosh" | "atanh" | "invlogit" | "invprobit" | "logit" | "log1p" | "expm1"
-            | "log1mexp" | "softplus" | "logaddexp" | "loggamma" | "boolean" | "integer" | "floor"
-            | "ceil" | "round",
-            _,
-        ) => op_id
-            .and_then(|op| function_result(inf, op, &cells))
-            .unwrap_or(Type::Deferred),
+        ("neg", [a]) => neg_type(a),
         // The comparisons and the logical connectives, whose per-cell result is a
         // boolean whatever the cell kinds were (their catalogue rows all declare
         // `result: Scalar(Boolean)`). This is the ONLY route §07 gives an
@@ -8497,7 +8526,12 @@ fn broadcast_type(
         // The cell is the common type of the branches, as for a direct call.
         ("ifelse", [Type::Scalar(ScalarType::Boolean), a, b]) if a == b => a.clone(),
         ("ifelse", [Type::Scalar(ScalarType::Boolean), a, b]) => promote2(Some(a), Some(b)),
-        _ => return Ready(Type::Deferred),
+        // A deferred cell type does not discard the collection axes.
+        _ => match op_id.and_then(|op| function_result(inf, op, &cells)) {
+            Some(failed @ Type::Failed(_)) => return Ready(failed),
+            Some(cell) => cell,
+            None => return Ready(Type::Deferred),
+        },
     };
     Ready(Type::Array {
         shape,
@@ -8506,8 +8540,8 @@ fn broadcast_type(
 }
 
 /// Join the equal-rank collection shapes accepted by §04 broadcasting.
-/// A singleton extent contributes no size constraint, while a dynamic extent
-/// keeps the joined extent dynamic.  Two distinct fixed non-singleton extents,
+/// A singleton or unknown extent cannot override a fixed non-singleton extent.
+/// Two distinct fixed non-singleton extents,
 /// or different ranks, have no common broadcast shape.
 fn broadcast_shape_join(left: &[Dim], right: &[Dim]) -> Option<Box<[Dim]>> {
     if left.len() != right.len() {
@@ -8518,7 +8552,7 @@ fn broadcast_shape_join(left: &[Dim], right: &[Dim]) -> Option<Box<[Dim]>> {
         .map(|(&a, &b)| match (a, b) {
             (x, y) if x == y => Some(x),
             (Dim::Static(1), x) | (x, Dim::Static(1)) => Some(x),
-            (Dim::Dynamic, _) | (_, Dim::Dynamic) => Some(Dim::Dynamic),
+            (Dim::Dynamic, x) | (x, Dim::Dynamic) => Some(x),
             (Dim::Static(_), Dim::Static(_)) => None,
         })
         .collect::<Option<Vec<_>>>()
@@ -11472,7 +11506,7 @@ fn distribution_domain(
     // (a shared reborrow of the `&mut`); it is dropped before `inf` is
     // used mutably again.
     let ctx = LowerCtx {
-        param_dim: &|kwarg| param_dim(inf, args, named, kwarg),
+        param_dim: &|kwarg| param_dim(inf, op, args, named, kwarg),
         arg_scalar: &|_| None,
         arg_dim: &|_| Dim::Dynamic,
         arg_type: &|i| arg_ty(args, i).cloned(),
@@ -11624,6 +11658,17 @@ fn kernel_variate(
         Node::Const(sym) => inf.module.resolve(*sym).to_string(),
         _ => return None,
     };
+    // Dirac is a fundamental measure, outside the distribution catalogue.
+    // Its event type is the whole atom, before any iid axes are prepended.
+    if name == "Dirac" {
+        let input = resolve_binding_refs(inf, kernel_input_node?);
+        let Type::Record(fields) = inf.lookup_type(input)? else {
+            return None;
+        };
+        return fields
+            .iter()
+            .find_map(|(name, ty)| (inf.module.resolve(*name) == "value").then(|| ty.clone()));
+    }
     let name = flatppl_core::RestrictedSample::from_tag(&name)
         .map_or(name.as_str(), |sample| sample.constructor());
     let sig = crate::catalogue::builtin().distribution(name)?;
@@ -11719,7 +11764,13 @@ fn support_is_structural(sig: &crate::catalogue::Sig) -> bool {
 
 /// The static dim of a distribution's length-defining parameter (`mu`,
 /// `alpha`, `p`): its inferred type's single array dim, at `Level::Shape`.
-fn param_dim(inf: &Inferencer<'_, '_>, args: &[ArgInfo], named: &[NamedInfo], kwarg: &str) -> Dim {
+fn param_dim(
+    inf: &Inferencer<'_, '_>,
+    op: BuiltinId,
+    args: &[ArgInfo],
+    named: &[NamedInfo],
+    kwarg: &str,
+) -> Dim {
     if inf.level < Level::Shape {
         return Dim::Dynamic;
     }
@@ -11727,7 +11778,10 @@ fn param_dim(inf: &Inferencer<'_, '_>, args: &[ArgInfo], named: &[NamedInfo], kw
         .iter()
         .find(|(n, _, _, _)| inf.module.resolve(*n) == kwarg)
         .map(|(_, _, t, _)| t)
-        .or_else(|| args.first().map(|(_, t, _)| t));
+        .or_else(|| {
+            let names = crate::catalogue::builtin().base_param_names_of(op)?;
+            arg_ty(args, names.iter().position(|name| name == kwarg)?)
+        });
     match ty {
         Some(Type::Array { shape, .. }) if shape.len() == 1 => shape[0],
         _ => Dim::Dynamic,
@@ -11767,6 +11821,20 @@ pub(crate) fn call_valueset(
     // standard-module reference has no reified body — its support/result set
     // is lowered from the catalogue sig with the call args.
     if let Some((callee_node, _)) = callee {
+        let resolved = resolve_binding_refs(inf, *callee_node);
+        if let Some(ConstRef::Builtin(op)) = inf.module.const_ref(resolved) {
+            let direct = Call {
+                head: CallHead::Builtin(op),
+                ..call.clone()
+            };
+            return call_valueset(inf, &direct, None, args, named, ty, targets);
+        }
+        if let Node::Call(wrapper) = inf.module.node(resolved)
+            && matches!(wrapper.head, CallHead::Builtin(BuiltinId::Broadcasted))
+            && let [head] = wrapper.args.as_ref()
+        {
+            return broadcast_valueset(inf, *head, args, named, ty, targets);
+        }
         if inf.module_catalogue_ref(*callee_node).is_some() {
             return Ready(catalogue_call_valueset(inf, *callee_node, args));
         }
@@ -11821,55 +11889,11 @@ pub(crate) fn call_valueset(
             .first()
             .map(|(head, ..)| kernel_support(inf, *head))
             .unwrap_or(ValueSet::Unknown),
-        // `broadcast(head, data…)`: the set of one cell, lifted into a `CartPow`
-        // over the result array. Over a user callable the cell value-set is the
-        // substituted body's set (per-cell arg sets bound to the head's
-        // parameters), so `broadcast(f, v)` with `f(x) = sqrt(x)` is
-        // `cartpow(nonnegreals, n)`. Over a bare distribution constructor it is
-        // the constructor's support, so `Exponential.(v)` has the support of
-        // `broadcast(r -> Exponential(r), v)`. Deterministic built-in and §09
-        // heads fall back to the natural set.
         BuiltinId::Broadcast => {
-            let Some((head_node, _, _)) = args.first() else {
+            let Some(((head, ..), data)) = args.split_first() else {
                 return Ready(ValueSet::Unknown);
             };
-            let head_node = *head_node;
-            let cell = |t: &Type| match t {
-                Type::Array { elem, .. } => elem.as_ref().clone(),
-                // A table's cells are its rows (§04 "Broadcasting").
-                Type::Table { columns, .. } => Type::Record(columns.clone()),
-                other => other.clone(),
-            };
-            let cell_args: Vec<ArgInfo> = args[1..]
-                .iter()
-                .map(|(n, t, p)| (*n, cell(t), *p))
-                .collect();
-            let cell_named: Vec<NamedInfo> = named
-                .iter()
-                .map(|(s, n, t, p)| (*s, *n, cell(t), *p))
-                .collect();
-            let dim = result_array_dim(ty);
-            let lift = move |cell_vs: ValueSet| match dim {
-                Some(dim) if cell_vs != ValueSet::Unknown => {
-                    ValueSet::CartPow(Box::new(cell_vs), dim)
-                }
-                _ => ValueSet::Unknown,
-            };
-            if matches!(ty, Type::Measure { .. })
-                && let Some(constructor) = ksuperpose_constructor(inf, head_node)
-            {
-                return Ready(lift(match constructor {
-                    CatalogueId::Base(op) => distribution_support(inf, op, &cell_args, &cell_named),
-                    CatalogueId::Member(_) => {
-                        let head_node = resolve_binding_refs(inf, head_node);
-                        catalogue_call_valueset(inf, head_node, &cell_args)
-                    }
-                }));
-            }
-            let step = substituted_result(inf, head_node, &cell_args, &cell_named, targets, false);
-            return step.map(inf, move |_, sub| {
-                sub.map_or(ValueSet::Unknown, |(_, cell_vs)| lift(cell_vs))
-            });
+            return broadcast_valueset(inf, *head, data, named, ty, targets);
         }
         // `load_data`'s value lies in the declared `valueset` itself (spec §07:
         // "`valueset` fully determines the result's shape") — no extra row axis.
@@ -12037,7 +12061,6 @@ pub(crate) fn call_valueset(
             }
         }
         // Normalization functions (spec §07).
-        BuiltinId::Softmax => ValueSet::StdSimplex(vector_dim(arg_ty(args, 0))),
         BuiltinId::L1unit => {
             let arg_set = args
                 .first()
@@ -12125,14 +12148,77 @@ pub(crate) fn call_valueset(
         {
             ValueSet::Unknown
         }
+        _ => builtin_result_set(inf, op, args, named),
+    })
+}
+
+/// §04: only collection operands supply batch axes. Without one the entire
+/// result is a single cell, even when its value or its variate is an array.
+fn broadcast_valueset(
+    inf: &mut Inferencer<'_, '_>,
+    head: NodeId,
+    args: &[ArgInfo],
+    named: &[NamedInfo],
+    ty: &Type,
+    targets: Option<&LocalTargets>,
+) -> RuleStep<ValueSet> {
+    if unresolved_broadcast_axes(inf, args, named) {
+        return Ready(ValueSet::Unknown);
+    }
+    let domain = match ty {
+        Type::Measure { domain, .. } => domain.as_ref(),
+        other => other,
+    };
+    let batched = args
+        .iter()
+        .map(|a| &a.1)
+        .chain(named.iter().map(|a| &a.2))
+        .any(|t| matches!(t, Type::Array { .. } | Type::Table { .. }));
+    let shape: Box<[Dim]> = match domain {
+        Type::Array { shape, .. } if batched => shape.clone(),
+        Type::Table { nrows, .. } if batched => Box::new([*nrows]),
+        _ if !batched => Box::default(),
+        _ => return Ready(ValueSet::Unknown),
+    };
+    let (cells, keywords) = broadcast_args(args, named);
+    let head = resolve_binding_refs(inf, head);
+    let step = if let Some(ConstRef::Builtin(op)) = inf.module.const_ref(head) {
+        Ready(builtin_result_set(inf, op, &cells, &keywords))
+    } else if inf.module_catalogue_ref(head).is_some() {
+        let bound = catalogue_cells(inf, head, cells, &keywords);
+        Ready(catalogue_call_valueset(inf, head, &bound))
+    } else {
+        substituted_result(inf, head, &cells, &keywords, targets, false)
+            .map(inf, |_, sub| sub.map_or(ValueSet::Unknown, |(_, vs)| vs))
+    };
+    let natural = ValueSet::natural_of(domain);
+    step.map(inf, move |_, set| match set {
+        ValueSet::Unknown | ValueSet::Deferred => set,
         _ => {
-            if let Some(vs) = function_valueset(&mut *inf.module, op, args) {
-                vs
+            let image = flatppl_core::ty::cartpow_over(set, &shape);
+            // The type can resolve dimensions left dynamic by the catalogue.
+            if natural.subset_of(&image) {
+                natural
             } else {
-                distribution_support(inf, op, args, named)
+                image
             }
         }
     })
+}
+
+fn builtin_result_set(
+    inf: &mut Inferencer<'_, '_>,
+    op: BuiltinId,
+    args: &[ArgInfo],
+    named: &[NamedInfo],
+) -> ValueSet {
+    let ordered = normalize_keyword_args(inf.module, op, args, named);
+    let cells = ordered.as_deref().unwrap_or(args);
+    if op == BuiltinId::Softmax {
+        return ValueSet::StdSimplex(vector_dim(arg_ty(cells, 0)));
+    }
+    function_valueset(inf.module, op, cells)
+        .unwrap_or_else(|| distribution_support(inf, op, args, named))
 }
 
 /// A node's value set, or for a measure its support, falling back to the
@@ -12276,17 +12362,6 @@ fn intersect_intervals(a: &ValueSet, b: &ValueSet) -> Option<ValueSet> {
             let (lo, hi) = (a_lo.max(b_lo), a_hi.min(b_hi));
             (lo <= hi).then_some(Interval(lo, hi))
         }
-    }
-}
-
-/// The leading dim of a rank-1 array result, drilling through a measure wrapper
-/// (a broadcast deterministic head gives an array; a kernel head gives a measure
-/// over an array). `None` for any other shape.
-fn result_array_dim(ty: &Type) -> Option<Dim> {
-    match ty {
-        Type::Array { shape, .. } if shape.len() == 1 => Some(shape[0]),
-        Type::Measure { domain, .. } => result_array_dim(domain),
-        _ => None,
     }
 }
 
@@ -12496,7 +12571,7 @@ fn distribution_support(
     let declared = normalize_keyword_args(inf.module, op, args, named);
     let declared = declared.as_deref().unwrap_or(args);
     let ctx = LowerCtx {
-        param_dim: &|kwarg| param_dim(inf, args, named, kwarg),
+        param_dim: &|kwarg| param_dim(inf, op, args, named, kwarg),
         arg_scalar: &|_| None,
         arg_dim: &|_| Dim::Dynamic,
         arg_type: &|i| arg_ty(declared, i).cloned(),

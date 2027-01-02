@@ -1163,6 +1163,26 @@ fn lebesgue_counting_boundedness_arms() {
 }
 
 #[test]
+fn inference_follows_a_replacement_binding_across_detached_nodes() {
+    use flatppl_core::{Node, Phase, Scalar, ScalarType, Type, ValueSet};
+
+    let mut module = flatppl_syntax::parse("result = [1,2,3,4,5]").unwrap();
+    let (binding, original) = module.bindings().next().unwrap();
+    let old = original.rhs;
+    let new = module.alloc(Node::Lit(Scalar::Int(7)));
+    module.set_binding_rhs(binding, new);
+
+    assert!(infer(&mut module).is_empty());
+    assert_eq!(
+        module.type_of(new),
+        Some(&Type::Scalar(ScalarType::Integer))
+    );
+    assert_eq!(module.phase_of(new), Some(Phase::Fixed));
+    assert_eq!(module.valueset_of(new), Some(&ValueSet::PosIntegers));
+    assert_eq!(module.type_of(old), None);
+}
+
+#[test]
 fn reference_cycle_writes_failed_into_the_type_slot() {
     // §11 "Type categories": a reference cycle yields `(%failed "<reason>")` in
     // the TYPE slot of the offending binding (not merely somewhere in the IR),

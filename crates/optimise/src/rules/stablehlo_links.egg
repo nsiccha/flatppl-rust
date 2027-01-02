@@ -4,6 +4,7 @@
 ; compiler-only link-density tags (flatppl_core::LinkDensity). Marking each law
 ; linked makes extraction keep the stable form, whatever else shares the link.
 (relation linked-law (Expr))
+(relation discrete-counts (Expr))
 
 (rule ((= law (B "broadcast.density.Bernoulli" params y)) (= params (U "broadcast.record.fp" p))
        (= p (U "broadcast.invlogit" eta)))
@@ -23,11 +24,13 @@
       :ruleset stablehlo-links :name "stablehlo-links.binomial-logit-cells-k")
 (rule ((= law (B "broadcast.density.Poisson" params y)) (= params (U "broadcast.record.frate" p))
        (= p (U "broadcast.exp" eta)))
-      ((union law (B "broadcast.density.%density_poisson_log" (U "broadcast.record.feta" eta) y)) (linked-law law))
+      ((union law (T "joint.broadcast.density.%density_poisson_log" (U "broadcast.record.feta" eta) y
+          (U "broadcast.exp" (T "broadcast.ifelse" (B "broadcast.ge" y (Integer 0)) eta (Real 0))))) (linked-law law))
       :ruleset stablehlo-links :name "stablehlo-links.poisson-log-cells-f")
 (rule ((= law (B "broadcast.density.Poisson" params y)) (= params (U "broadcast.record.krate" p))
        (= p (U "broadcast.exp" eta)))
-      ((union law (B "broadcast.density.%density_poisson_log" (U "broadcast.record.keta" eta) y)) (linked-law law))
+      ((union law (T "joint.broadcast.density.%density_poisson_log" (U "broadcast.record.keta" eta) y
+          (U "broadcast.exp" (T "broadcast.ifelse" (B "broadcast.ge" y (Integer 0)) eta (Real 0))))) (linked-law law))
       :ruleset stablehlo-links :name "stablehlo-links.poisson-log-cells-k")
 (rule ((= law (B "broadcast.density.ContinuedPoisson" params y)) (= params (U "broadcast.record.frate" p))
        (= p (U "broadcast.exp" eta)))
@@ -56,11 +59,13 @@
       :ruleset stablehlo-links :name "stablehlo-links.binomial-logit-scalar-k")
 (rule ((= law (B "density.Poisson" params y)) (= params (U "record.frate" p))
        (= p (U "exp" eta)))
-      ((union law (B "density.%density_poisson_log" (U "record.feta" eta) y)) (linked-law law))
+      ((union law (T "joint.density.%density_poisson_log" (U "record.feta" eta) y
+          (U "exp" (T "ifelse" (B "broadcast.ge" y (Integer 0)) eta (Real 0))))) (linked-law law))
       :ruleset stablehlo-links :name "stablehlo-links.poisson-log-scalar-f")
 (rule ((= law (B "density.Poisson" params y)) (= params (U "record.krate" p))
        (= p (U "exp" eta)))
-      ((union law (B "density.%density_poisson_log" (U "record.keta" eta) y)) (linked-law law))
+      ((union law (T "joint.density.%density_poisson_log" (U "record.keta" eta) y
+          (U "exp" (T "ifelse" (B "broadcast.ge" y (Integer 0)) eta (Real 0))))) (linked-law law))
       :ruleset stablehlo-links :name "stablehlo-links.poisson-log-scalar-k")
 (rule ((= law (B "density.ContinuedPoisson" params y)) (= params (U "record.frate" p))
        (= p (U "exp" eta)))
@@ -127,7 +132,50 @@
 (rule ((= e (U "log" (T "ifelse" c (Real 4607182418800017408) y))))
       ((union e (T "ifelse" c (Real 0) (U "log" y))))
       :ruleset stablehlo-links :name "stablehlo-links.guarded-log-scalar")
+; Retain the log probability when the sigmoid rounds to zero or one.
+(rule ((= e (U "log" (U "invlogit" x))))
+      ((union e (U "neg" (U "softplus" (U "neg" x)))) (linked-law e))
+      :ruleset stablehlo-links :name "stablehlo-links.log-invlogit-scalar")
+(rule ((= e (U "broadcast.log" (U "broadcast.invlogit" x))))
+      ((union e (U "broadcast.neg" (U "broadcast.softplus" (U "broadcast.neg" x)))) (linked-law e))
+      :ruleset stablehlo-links :name "stablehlo-links.log-invlogit-cells")
+; Use the logit itself for log(1 - invlogit(x)).
+(relation complement-one (Expr))
+(rule ((= a (Integer 1))) ((complement-one a)) :ruleset stablehlo-links :name "stablehlo-links.integer-one")
+(rule ((= a (Real 4607182418800017408))) ((complement-one a)) :ruleset stablehlo-links :name "stablehlo-links.real-one")
+(rule ((= e (U "log" (B "sub" one (U "invlogit" x)))) (complement-one one))
+      ((union e (U "neg" (U "softplus" x))) (linked-law e))
+      :ruleset stablehlo-links :name "stablehlo-links.log-complement-invlogit-scalar")
+(rule ((= e (U "broadcast.log" (B "broadcast.sub" one (U "broadcast.invlogit" x)))) (complement-one one))
+      ((union e (U "broadcast.neg" (U "broadcast.softplus" x))) (linked-law e))
+      :ruleset stablehlo-links :name "stablehlo-links.log-complement-invlogit-cells")
 (rule ((= e (U "broadcast.log" (U "softmax" x))))
       ((union e (U "logsoftmax" x)))
       :ruleset stablehlo-links :name "stablehlo-links.log-softmax")
 
+; The third operand of a linked Poisson score accounts for its internal
+; guarded rate. Reuse it only inside the same support mask. The unguarded
+; rate is cheaper in a standalone product or when another root needs it.
+(rule ((= score (T "joint.density.%density_poisson_log" params y guarded))
+       (discrete-counts score)
+       (= params (U field eta))
+       (= mask (B "broadcast.ge" y (Integer 0)))
+       (= slope (T "ifelse" mask (B "mul" bar (B "sub" y (U "exp" eta))) (Real 0))))
+      ((union slope (T "ifelse" mask (B "mul" bar (B "sub" y guarded)) (Real 0))))
+      :ruleset stablehlo-links :name "stablehlo-links.poisson-slope-scalar")
+(rule ((= score (T "joint.broadcast.density.%density_poisson_log" params y guarded))
+       (discrete-counts score)
+       (= params (U field eta))
+       (= mask (B "broadcast.ge" y (Integer 0)))
+       (= slope (T "broadcast.ifelse" mask
+          (B "broadcast.mul" bar (B "broadcast.sub" y (U "broadcast.exp" eta))) (Real 0))))
+      ((union slope (T "broadcast.ifelse" mask
+          (B "broadcast.mul" bar (B "broadcast.sub" y guarded)) (Real 0))))
+      :ruleset stablehlo-links :name "stablehlo-links.poisson-slope-cells")
+; After simplification a gradient of a sum has no multiplier.
+(rule ((= score (T "joint.broadcast.density.%density_poisson_log" (U field eta) y guarded))
+       (discrete-counts score)
+       (= mask (B "broadcast.ge" y (Integer 0)))
+       (= slope (T "broadcast.ifelse" mask (B "broadcast.sub" y (U "broadcast.exp" eta)) (Real 0))))
+      ((union slope (T "broadcast.ifelse" mask (B "broadcast.sub" y guarded) (Real 0))))
+      :ruleset stablehlo-links :name "stablehlo-links.poisson-residual-cells")

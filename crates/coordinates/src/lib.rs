@@ -2,7 +2,7 @@
 
 mod domain;
 pub use domain::{Bound, Domain, DomainField};
-use flatppl_core::{Module, Type};
+use flatppl_core::Type;
 
 pub struct Chart {
     pub domain: String,
@@ -56,80 +56,20 @@ fn fresh_row(point: &str) -> String {
     format!("row{}", deepest + 1)
 }
 
-// Inspection metadata flattens nested Cartesian powers, so charts read the
-// nesting back from the value's type (`nest`) rather than rebuilding those as
-// matrices: their broadcast semantics differ even when the ABI agrees.
+// Arrays of arrays share the scalar tensor ABI. Preserve their cell boundaries
+// with Domain::of_value so the chart broadcasts over the correct axes.
 pub fn supported_container(ty: &Type) -> bool {
     match ty {
         Type::Scalar(_) => true,
-        Type::Array { elem, .. } => match elem.as_ref() {
-            Type::Scalar(_) => true,
-            inner @ Type::Array { .. } => supported_container(inner),
-            _ => false,
-        },
+        Type::Array { elem, .. } => {
+            matches!(elem.as_ref(), Type::Scalar(_) | Type::Array { .. })
+                && supported_container(elem)
+        }
         Type::Record(fields)
         | Type::Table {
             columns: fields, ..
         } => fields.iter().all(|(_, ty)| supported_container(ty)),
         _ => false,
-    }
-}
-
-/// `domain` with the nesting of `ty` restored. [`Domain::of`] writes
-/// `cartpow(cartpow(reals, 4), 3)` and `cartpow(reals, [3, 4])` as one
-/// flattened power; the type tells the array of vectors from the matrix.
-/// Records and table rows are restored field by field.
-pub fn nest(domain: &Domain, ty: &Type, module: &Module) -> Result<Domain, String> {
-    match (ty, domain) {
-        (Type::Array { shape, elem }, Domain::CartPow { of, shape: flat })
-            if !matches!(elem.as_ref(), Type::Scalar(_)) =>
-        {
-            let outer = shape.len();
-            let inner = match flat.len() {
-                n if n == outer => of.as_ref().clone(),
-                n if n > outer => Domain::CartPow {
-                    of: of.clone(),
-                    shape: flat[outer..].to_vec(),
-                },
-                _ => return Err("the input's domain has fewer axes than its type".into()),
-            };
-            Ok(Domain::CartPow {
-                of: Box::new(nest(&inner, elem, module)?),
-                shape: flat[..outer].to_vec(),
-            })
-        }
-        (Type::Table { columns, .. }, Domain::CartPow { of, shape }) => Ok(Domain::CartPow {
-            of: Box::new(nest(of, &Type::Record(columns.clone()), module)?),
-            shape: shape.clone(),
-        }),
-        (Type::Record(types), _) => {
-            let Some(original) = record_fields(domain) else {
-                return Ok(domain.clone());
-            };
-            let fields = original
-                .iter()
-                .cloned()
-                .map(|field| {
-                    let ty = types
-                        .iter()
-                        .find(|(name, _)| module.resolve(*name) == field.name);
-                    Ok(DomainField {
-                        set: match ty {
-                            Some((_, ty)) => nest(&field.set, ty, module)?,
-                            None => field.set,
-                        },
-                        name: field.name,
-                    })
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            // Keep the written form (a product of record sets stays one) unless
-            // a field's nesting changed.
-            if fields == original {
-                return Ok(domain.clone());
-            }
-            Ok(Domain::Record { fields })
-        }
-        _ => Ok(domain.clone()),
     }
 }
 
@@ -480,38 +420,6 @@ impl Domain {
                     .map(u32::to_string)
                     .collect::<Vec<_>>()
                     .join(", ");
-                // A power of arrays (a nested array, vectors of a §03 vector
-                // set, correlation factors): each cell takes the element's
-                // chart. The free value is the power of the element's free
-                // set, so it stays nested in the same way, and the log volumes
-                // of the cells add.
-                if of.is_array_set() {
-                    let var = fresh_row(point);
-                    let cell = of.chart(&var)?;
-                    let map = |expr: &str| {
-                        if expr == var {
-                            point.to_string()
-                        } else {
-                            format!("broadcast({var} -> {expr}, {point})")
-                        }
-                    };
-                    return Ok(Chart {
-                        domain: format!("cartpow({}, [{dims}])", cell.domain),
-                        free: format!("cartpow({}, [{dims}])", cell.free),
-                        constrain: map(&cell.constrain),
-                        unconstrain: map(&cell.unconstrain),
-                        log_det: if cell.log_det == "0.0" {
-                            "0.0".into()
-                        } else {
-                            format!("sum({})", map(&cell.log_det))
-                        },
-                        valid_image: format!("lall({})", map(&cell.valid_image)),
-                        // Nested cells do not flatten into a positional product.
-                        size: 0,
-                        free_size: 0,
-                        scalar: false,
-                    });
-                }
                 if matches!(of.as_ref(), Self::Complexes) {
                     let rank = shape.len();
                     let axes = ":, ".repeat(rank);
@@ -532,41 +440,22 @@ impl Domain {
                         scalar: false,
                     });
                 }
-                let cell = of.chart("coordinate")?;
-                if !cell.scalar {
-                    let lift = |expression: &str| {
-                        format!("broadcast(coordinate -> {expression}, {point})")
-                    };
-                    return Ok(Chart {
-                        domain: format!("cartpow({}, [{dims}])", cell.domain),
-                        free: format!("cartpow({}, [{dims}])", cell.free),
-                        constrain: lift(&cell.constrain),
-                        unconstrain: lift(&cell.unconstrain),
-                        valid_image: format!("lall({})", lift(&cell.valid_image)),
-                        log_det: if cell.log_det == "0.0" {
-                            "0.0".into()
-                        } else {
-                            format!("sum({})", lift(&cell.log_det))
-                        },
-                        size: size
-                            .checked_mul(cell.size)
-                            .ok_or("coordinate size overflows")?,
-                        free_size: size
-                            .checked_mul(cell.free_size)
-                            .ok_or("coordinate size overflows")?,
-                        scalar: false,
-                    });
+                // Nested broadcasts need distinct bindings for each cell.
+                let mut name = String::from("coordinate");
+                while point.contains(&name) {
+                    name.push('_');
                 }
+                let cell = of.chart(&name)?;
                 let lift = |expression: &str| {
-                    if expression == "coordinate" {
+                    if expression == name {
                         point.into()
                     } else {
-                        format!("broadcast(coordinate -> {expression}, {point})")
+                        format!("broadcast({name} -> {expression}, {point})")
                     }
                 };
                 Ok(Chart {
                     domain: format!("cartpow({}, [{dims}])", cell.domain),
-                    free: format!("cartpow(reals, [{dims}])"),
+                    free: format!("cartpow({}, [{dims}])", cell.free),
                     constrain: lift(&cell.constrain),
                     unconstrain: lift(&cell.unconstrain),
                     valid_image: format!("lall({})", lift(&cell.valid_image)),
@@ -575,8 +464,12 @@ impl Domain {
                     } else {
                         format!("sum({})", lift(&cell.log_det))
                     },
-                    size,
-                    free_size: size,
+                    size: size
+                        .checked_mul(cell.size)
+                        .ok_or("coordinate size overflows")?,
+                    free_size: size
+                        .checked_mul(cell.free_size)
+                        .ok_or("coordinate size overflows")?,
                     scalar: false,
                 })
             }

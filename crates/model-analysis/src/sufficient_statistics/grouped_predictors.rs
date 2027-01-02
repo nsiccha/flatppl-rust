@@ -370,9 +370,7 @@ pub(super) fn reduce(r: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Node
                 &mut reducer,
                 &mut candidate,
                 f.observed,
-                partition.indices,
-                partition.origin,
-                partition.groups,
+                &partition,
             );
             let end = op("mul", [Expr::Local, Expr::Integer(2)]);
             held_cells(
@@ -423,10 +421,7 @@ pub(super) fn reduce(r: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Node
                 [counts],
             )
         }
-        _ => {
-            let checked = partition.checked(&mut candidate);
-            partition.counts(&mut reducer, &mut candidate, checked)
-        }
+        _ => partition.counts(&mut reducer, &mut candidate),
     };
     let active = setup(&mut candidate, map("gt", [occupancy, Expr::Integer(0)]));
     let mut cache = vec![None; predictor.plans.len()];
@@ -453,7 +448,7 @@ pub(super) fn reduce(r: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Node
             );
             let node = materialize(&mut candidate, values.clone());
             let rhs = resolve(&candidate, node, &reducer.boundary);
-            let shape = Dim::Static(partition.groups);
+            let shape = Dim::Static(partition.labels.groups);
             candidate.set_type(
                 node,
                 Type::Array {
@@ -470,13 +465,7 @@ pub(super) fn reduce(r: &mut Reducer, m: &mut Module, id: NodeId) -> Option<Node
                 candidate.set_valueset(rhs, set);
             }
         }
-        let value = materialize(
-            &mut candidate,
-            op(
-                if partition.origin == 0 { "get0" } else { "get" },
-                [values, Expr::Node(partition.indices)],
-            ),
-        );
+        let value = materialize(&mut candidate, partition.labels.rows(values));
         candidate.set_type(value, m.type_of(old)?.clone());
         parameters.push((name, value));
     }

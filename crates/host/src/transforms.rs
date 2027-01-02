@@ -1,7 +1,7 @@
 //! Canonical coordinates for continuous native queries.
 
 use crate::LoadedModule;
-pub(crate) use flatppl_coordinates::{nest, supported_container};
+pub(crate) use flatppl_coordinates::supported_container;
 use std::sync::Arc;
 
 /// Three query modules accompanying an unchanged constrained query.

@@ -1,8 +1,9 @@
-//! Masked sufficient statistics for runtime positive-family partitions.
+//! Scattered sufficient statistics for runtime positive-family partitions.
 
 use super::grouped::factor;
-use super::multivariate::{held_cells, shared, vector};
-use super::regression::{bounds, setup};
+use super::multivariate::{shared, vector};
+use super::regression::bounds;
+use super::runtime_partition::{anchors, column};
 use super::{Expr, Reducer, complement_relative_log, map, materialize, num, op, relative_log};
 use flatppl_core::{Module, NodeId, ScalarType};
 
@@ -67,146 +68,116 @@ pub(super) fn reduce_factor(r: &mut Reducer, m: &mut Module, f: &super::Factor) 
         return None;
     }
     let keys = partition.keys(m, f.observed);
-    let axes = partition.axes();
-    let checked = partition.checked(m);
-    let counts = partition.counts(r, m, checked.clone());
-    let mask = map("equal", [Expr::Held(1), Expr::Local]);
-    let count = op("get", [Expr::Held(2), Expr::Local]);
-    let denominator = op("max", [count.clone(), Expr::Integer(1)]);
-    let fallback = num(if family == "Beta" { 0.5 } else { 1.0 });
-    let center = if family == "Exponential" {
-        num(0.0)
+    let groups = &partition.labels;
+    let counts = partition.counts(r, m);
+    let values = Expr::Node(f.observed);
+    let stats = if family == "Exponential" {
+        let total = partition.sum(values);
+        r.summary_for(m, &keys, "runtime_exponential_statistics", total)
     } else {
-        op(
-            "ifelse",
-            [
-                op("iszero", [count.clone()]),
-                fallback.clone(),
-                op(
-                    "sum",
-                    [map(
-                        "divide",
-                        [
-                            map("ifelse", [mask.clone(), Expr::Held(0), num(0.0)]),
-                            denominator,
-                        ],
-                    )],
-                ),
-            ],
-        )
-    };
-    let center = if family == "Exponential" {
-        center
-    } else {
-        op("max", [num(lo), op("min", [num(hi), center])])
-    };
-    let centers = setup(
-        m,
-        held_cells(
-            center,
-            axes.clone(),
-            [Expr::Node(f.observed), checked.clone(), counts.clone()],
-        ),
-    );
-    let center = op("get", [Expr::Held(3), Expr::Local]);
-    // Substitute before logs and subtraction. An absent row contributes exact
-    // zero and cannot poison another group's summary or derivative.
-    let values = map("ifelse", [mask.clone(), Expr::Held(0), center.clone()]);
-    let first = if family == "Exponential" {
-        op(
-            "sum",
-            [map("ifelse", [mask.clone(), Expr::Held(0), num(0.0)])],
-        )
-    } else {
-        op("sum", [relative_log(values.clone(), center.clone())])
-    };
-    let second = if family == "Gamma" {
-        op("sum", [map("sub", [values, center.clone()])])
-    } else if family == "Beta" {
-        op("sum", [complement_relative_log(values, center.clone())])
-    } else {
-        num(0.0)
-    };
-    let stats = r.summary_for(
-        m,
-        &keys,
-        match family.as_str() {
-            "Gamma" => "runtime_gamma_statistics",
-            "Beta" => "runtime_beta_statistics",
-            _ => "runtime_exponential_statistics",
-        },
-        op(
-            "rowstack",
-            [held_cells(
-                vector([center, first, second]),
-                axes.clone(),
-                [Expr::Node(f.observed), checked, counts.clone(), centers],
-            )],
-        ),
-    );
-    let count_slot = parameters.len();
-    let stats_slot = count_slot + 1;
-    let count = op("get", [Expr::Held(count_slot), Expr::Local]);
-    let empty = op("iszero", [count.clone()]);
-    let mut selected = Vec::new();
-    for (i, &(name, _, gathered)) in parameters.iter().enumerate() {
-        let value = if gathered {
-            op("get", [Expr::Held(i), Expr::Local])
-        } else {
-            Expr::Held(i)
+        // Clamp the refined mean to the proved interior interval, including
+        // empty groups. Only actual observations enter either logarithm.
+        let (mean, _) = groups.mean(m, values.clone(), counts.clone(), n);
+        let centers = shared(m, map("max", [num(lo), map("min", [num(hi), mean])]));
+        let center = shared(m, groups.rows(centers.clone()));
+        let logs = |body| {
+            Expr::Cells(
+                Box::new(body),
+                Box::new(values.clone()),
+                vec![center.clone()],
+            )
         };
-        let value = shared(m, op("ifelse", [empty.clone(), num(1.0), value]));
-        selected.push((name, materialize(m, value)));
-    }
-    let at = |column| {
-        op(
-            "get",
-            [Expr::Held(stats_slot), Expr::Local, Expr::Integer(column)],
+        let first = partition.sum(logs(relative_log(Expr::Local, Expr::Held(0))));
+        let (name, second) = if family == "Gamma" {
+            (
+                "runtime_gamma_statistics",
+                partition.sum(map("sub", [values, center])),
+            )
+        } else {
+            (
+                "runtime_beta_statistics",
+                partition.sum(logs(complement_relative_log(Expr::Local, Expr::Held(0)))),
+            )
+        };
+        r.summary_for(
+            m,
+            &keys,
+            name,
+            op("colstack", [vector([centers, first, second])]),
         )
     };
-    let anchor = r.anchor(m, f, &selected, at(1));
+    let empty = map("iszero", [counts.clone()]);
+    let selected = parameters
+        .iter()
+        .map(|&(name, value, _)| {
+            let safe = shared(
+                m,
+                map("ifelse", [empty.clone(), num(1.), Expr::Node(value)]),
+            );
+            (name, safe)
+        })
+        .collect::<Vec<_>>();
+    let point = if family == "Exponential" {
+        num(0.)
+    } else {
+        column(&stats, 1)
+    };
+    let anchor = anchors(r, m, f, &selected, point);
     let parameter = |name: &str| {
         selected
             .iter()
             .find(|(key, _)| m.resolve(*key) == name)
-            .map(|(_, id)| Expr::Node(*id))
+            .map(|(_, x)| x.clone())
     };
-    let result = op("mul", [count, anchor]);
+    let result = map("mul", [counts, anchor]);
     let result = match family.as_str() {
-        "Gamma" => op(
+        "Gamma" => map(
             "sub",
             [
-                op(
+                map(
                     "add",
                     [
                         result,
-                        op("mul", [op("sub", [parameter("shape")?, num(1.0)]), at(2)]),
+                        map(
+                            "mul",
+                            [
+                                map("sub", [parameter("shape")?, num(1.0)]),
+                                column(&stats, 2),
+                            ],
+                        ),
                     ],
                 ),
-                op("mul", [parameter("rate")?, at(3)]),
+                map("mul", [parameter("rate")?, column(&stats, 3)]),
             ],
         ),
-        "Beta" => op(
+        "Beta" => map(
             "add",
             [
                 result,
-                op(
+                map(
                     "add",
                     [
-                        op("mul", [op("sub", [parameter("alpha")?, num(1.0)]), at(2)]),
-                        op("mul", [op("sub", [parameter("beta")?, num(1.0)]), at(3)]),
+                        map(
+                            "mul",
+                            [
+                                map("sub", [parameter("alpha")?, num(1.0)]),
+                                column(&stats, 2),
+                            ],
+                        ),
+                        map(
+                            "mul",
+                            [
+                                map("sub", [parameter("beta")?, num(1.0)]),
+                                column(&stats, 3),
+                            ],
+                        ),
                     ],
                 ),
             ],
         ),
-        _ => op("sub", [result, op("mul", [parameter("rate")?, at(2)])]),
+        _ => map("sub", [result, map("mul", [parameter("rate")?, stats])]),
     };
-    let mut held = parameters
-        .iter()
-        .map(|(_, id, _)| Expr::Node(*id))
-        .collect::<Vec<_>>();
-    held.extend([counts, stats]);
-    let result = op("sum", [held_cells(result, axes, held)]);
+    let result = op("sum", [result]);
     r.count += 1;
     r.rule = Some(("runtime grouped positive-family statistics", None));
     Some(materialize(m, result))

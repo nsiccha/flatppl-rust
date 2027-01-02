@@ -8,6 +8,68 @@ use crate::{
     Node, NodeId, Ref, RefNs, StdModule, Symbol,
 };
 
+/// Arguments of a scalar log density mapped over explicitly bound inputs.
+pub struct DensityOperands {
+    pub tag: NodeId,
+    pub fields: Vec<(Symbol, NodeId)>,
+    pub observation: NodeId,
+}
+
+/// Match a scalar density body which uses only its explicit input leaves.
+/// Fields and the observation are given as the actual outer broadcast operands.
+pub fn mapped_density(module: &Module, call: &Call) -> Option<DensityOperands> {
+    if call.head != CallHead::Builtin(BuiltinId::Broadcast) || !call.named.is_empty() {
+        return None;
+    }
+    let (&head, args) = call.args.split_first()?;
+    let function = expect_call(module, head, BuiltinId::Functionof)?;
+    let Some(crate::Inputs::Spec(entries)) = function.inputs.as_ref() else {
+        return None;
+    };
+    if args.len() != entries.len() {
+        return None;
+    }
+    let [body] = *function.args else {
+        return None;
+    };
+    let density = expect_call(module, body, BuiltinId::BuiltinLogdensityof)?;
+    let [tag, params, observation] = *density.args else {
+        return None;
+    };
+    let record = expect_call(module, params, BuiltinId::Record)?;
+    if !density.named.is_empty()
+        || !record.args.is_empty()
+        || record
+            .named
+            .iter()
+            .any(|field| field.kind != NamedKind::Field)
+    {
+        return None;
+    }
+    let operand = |target| {
+        let Node::Ref(reference) = module.node(target) else {
+            return None;
+        };
+        if reference.ns != RefNs::Local {
+            return None;
+        }
+        entries
+            .iter()
+            .zip(args)
+            .find_map(|((_, boundary), &arg)| (boundary == reference).then_some(arg))
+    };
+    let fields = record
+        .named
+        .iter()
+        .map(|field| Some((field.name, operand(field.value)?)))
+        .collect::<Option<_>>()?;
+    Some(DensityOperands {
+        tag,
+        fields,
+        observation: operand(observation)?,
+    })
+}
+
 /// Follow `(%ref self x)` indirection through every bare-name alias: return the
 /// first right-hand side that is not itself a self-ref, with the binding that
 /// holds it, or `(id, None)` when `id` is not a self-ref.
@@ -505,6 +567,9 @@ pub fn rebuild_with_children(m: &mut Module, id: NodeId, new_children: &[NodeId]
     }
     if m.is_guarded_likelihood(id) {
         m.mark_guarded_likelihood(rebuilt);
+    }
+    if m.is_measure_guard(id) {
+        m.mark_measure_guard(rebuilt);
     }
     if m.is_volume_subtraction(id) {
         m.mark_volume_subtraction(rebuilt);

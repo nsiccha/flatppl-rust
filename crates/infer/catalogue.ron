@@ -105,8 +105,7 @@ Catalogue(
         Builtin(name: "neg",    sig: Structural(params: [Any], names: ["x"])),
         Builtin(name: "pow",    sig: Structural(params: [Any, Any], names: ["base", "exponent"])),
 
-        // §07 "Elementary functions": `atan2 | y, x`, `min | a, b`, `max | a, b`.
-        Builtin(name: "atan2", sig: Structural(params: [Scalar(Real), Scalar(Real)], names: ["y", "x"])),
+        // §07 "Elementary functions": `min | a, b`, `max | a, b`.
         Builtin(name: "min",   sig: Structural(params: [Scalar(Real), Scalar(Real)], names: ["a", "b"])),
         Builtin(name: "max",   sig: Structural(params: [Scalar(Real), Scalar(Real)], names: ["a", "b"])),
 
@@ -219,6 +218,7 @@ Catalogue(
         Builtin(name: "lengthof", sig: Function(params: [Any], names: ["x"], result: Scalar(Integer), result_set: NonNegIntegers)),
 
         // -- scalar-real output --
+        Builtin(name: "atan2", sig: Function(params: [Scalar(Real), Scalar(Real)], names: ["y", "x"], result: Scalar(Real))),
         // NOTE: divide and mean are intentionally NOT here. Their result types
         // are structural, not constant:
         //   - divide(a, b) promotes its two operands (complex if either is) —

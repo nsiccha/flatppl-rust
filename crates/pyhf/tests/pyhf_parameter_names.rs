@@ -74,11 +74,27 @@ fn parameter_names_preserve_shared_effects_config_and_poi() {
 #[test]
 fn metadata_name_does_not_shadow_a_parameter() {
     let source = workspace(["pi", "2 rate", "pyhf_parameter_names"]);
-    let canonical = workspace(["pi_2", "_2_rate", "pyhf_parameter_names"]);
+    let canonical = workspace(["pi_2", "par_2_rate", "pyhf_parameter_names"]);
     let text = convert(&source);
     let expected = convert(&canonical);
     assert_eq!(without_settings(&text), without_settings(&expected));
-    assert!(text.contains("pyhf_parameter_names_2 = record(_2_rate = \"2 rate\", pi_2 = \"pi\")"));
+    assert!(
+        text.contains("pyhf_parameter_names_2 = record(par_2_rate = \"2 rate\", pi_2 = \"pi\")")
+    );
+}
+
+#[test]
+fn private_parameter_names_remain_accessible_to_queries() {
+    let source = workspace(["_shared", "#mu", "par_mu"]);
+    let canonical = workspace(["par_shared", "par_mu_2", "par_mu"]);
+    let text = convert(&source);
+    assert_eq!(
+        without_settings(&text),
+        without_settings(&convert(&canonical))
+    );
+    assert!(text.contains("poi = \"par_mu_2\""));
+    assert!(text.contains("par_mu_2 = record(pyhf = \"#mu\","));
+    assert!(text.contains("par_shared = record(pyhf = \"_shared\","));
 }
 
 #[test]
@@ -97,7 +113,7 @@ fn helper_alias_does_not_capture_parameters() {
 #[test]
 fn empty_poi_stays_unset_when_an_empty_parameter_name_is_mapped() {
     let mut source = workspace(["", "_x_", "µ_rate"]);
-    let mut canonical = workspace(["__2", "_x__2", "__rate"]);
+    let mut canonical = workspace(["par_", "par_x_", "par__rate"]);
     source["measurements"][0]["config"]["poi"] = json!("");
     canonical["measurements"][0]["config"]["poi"] = json!("");
     let text = convert(&source);

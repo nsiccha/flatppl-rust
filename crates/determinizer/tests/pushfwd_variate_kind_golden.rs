@@ -78,6 +78,13 @@ fn vector_law_scored_at_a_scalar_refuses() {
 }
 
 #[test]
+fn vector_to_scalar_map_refuses_on_the_unsupported_map() {
+    let reason =
+        refusal("x = draw(iid(Normal(0.0, 1.0), 2))\nlp = logdensityof(lawof(x[1] + x[2]), 0.3)");
+    assert!(reason.contains("unsupported forward map"), "{reason}");
+}
+
+#[test]
 fn matching_variate_kinds_still_lower() {
     // The regression half: the guard fires on a DEFINITE kind mismatch only.
     for (src, expect) in [

@@ -80,44 +80,20 @@ fn normalized_ordered_restriction_without_equal_orderings_refuses() {
 // `keyword_joint_missing_value_field_refuses`,
 // `mixed_positional_keyword_joint_refuses`).
 
-// A positional `joint` whose component is NON-SCALAR (here `iid(Normal, 2)`,
-// measure domain array[2]) cannot use the `get0(v, i)` one-slot-per-component
-// destructuring: it needs `cat`-slice routing, which is not built. The
-// determiniser must REFUSE up front — the OLD code silently mislowered
-// (destructured positionally as if scalar, dropping the extra slots), because
-// the downstream `build_density_term` domain check compares against
-// `get0(v, i)` (which infers to `%deferred`/`%unknown`) and so is skipped. The
-// gate here reads each component's OWN measure domain kind, which IS known
-// (refuse up front on a non-scalar joint component's measure domain).
 #[test]
-fn joint_nonscalar_component_refuses() {
-    let src = "\
-d = joint(iid(Normal(mu = 0.0, sigma = 1.0), 2), Normal(mu = 0.0, sigma = 1.0))
-lp = logdensityof(d, [0.5, -0.3, 1.2])";
-    let m = parse_infer(src);
-    let err = determinize(&m).expect_err("non-scalar joint component must refuse, not mislower");
-    assert!(
-        err.reason.contains("non-scalar"),
-        "refusal explains the non-scalar component: {err:?}"
-    );
-    assert!(
-        err.reason.contains("unsupported positional joint"),
-        "refusal points at the unsupported positional joint: {err:?}"
-    );
+fn joint_vector_component_requires_its_full_slice() {
+    let src = "d = joint(iid(Normal(0.0, 1.0), 2), iid(Normal(0.0, 1.0), 1))";
+    let mut good =
+        flatppl_syntax::parse(&format!("{src}\nlp = logdensityof(d, [0.5, -0.3, 1.2])")).unwrap();
+    let diagnostics = flatppl_infer::infer(&mut good);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    determinize(&good).expect("concatenated vectors of lengths two and one");
+    for point in ["[0.5, -0.3]", "[0.5, -0.3, 1.2, 0.9]"] {
+        let bad = parse_infer(&format!("{src}\nlp = logdensityof(d, {point})"));
+        determinize(&bad).expect_err("wrong total length");
+    }
 }
 
-// A positional `joint` component whose measure-domain kind is UNKNOWN /
-// `%deferred` — not confirmed non-scalar, just never resolved — must ALSO
-// refuse (fail-closed), not lower via `get0(v, i)` on the strength of "no
-// confirmed mismatch". `flatppl_infer::infer` is best-effort: an unrecognized
-// builtin distribution name is left `%deferred` (a diagnostic is emitted, but
-// inference does not hard-error), so `b`'s inferred type here is
-// `Type::Deferred`, and `component_kind` in `lower_joint` is `None` for it.
-// Before this fail-closed tightening, only a CONFIRMED non-scalar domain
-// refused; an unresolved domain fell through unchecked and was lowered via
-// `get0(v, i)` regardless of `b`'s true (unknown) arity — a mislowering hazard
-// if `b` ever turned out to be non-scalar. Per refuse-don't-mislower, "unknown"
-// must refuse exactly like "confirmed non-scalar".
 #[test]
 fn joint_deferred_domain_component_refuses() {
     let src = "\
@@ -482,24 +458,22 @@ draws = rand(lawof(record(d = d)), s)";
     );
 }
 
-// `lawof(c)` where `c` is a plain constant, not a draw: `lawof`'s OWN phase is
-// deterministic (spec §04 "Phase of the reified law" — it absorbs the
-// argument's stochasticity rather than propagating it), so the phase that must
-// be checked is the ARGUMENT's. `c`'s phase is `Fixed`, not `Stochastic`: there
-// is no generative `draw` subgraph for `rand` to re-run, so `rand` must refuse
-// rather than echo the constant back out as a "sample".
+// A constant has a point law (§04). Drawing it consumes no random bits.
 #[test]
-fn sample_lawof_of_nonstochastic_refuses() {
+fn sample_lawof_of_constant_returns_the_point() {
     let src = "\
 s = rnginit(0)
 c = 3.0
 draws = rand(lawof(c), s)";
     let m = parse_infer(src);
-    let err = determinize(&m).expect_err("lawof of a non-stochastic value must refuse");
+    let result = determinize(&m).expect("a fixed value has a point law");
+    let pir = flatppl_flatpir::write(&result);
+    assert!(!pir.contains("builtin_sample"), "{pir}");
     assert!(
-        err.reason.contains("stochastic"),
-        "refusal names the non-stochastic arg: {err:?}"
+        pir.contains("(%ref self c)") || pir.contains("3.0"),
+        "{pir}"
     );
+    assert!(flatppl_determinizer::is_flatpdl(&result).is_ok(), "{pir}");
 }
 
 // `d = draw(truncate(MvNormal(...), S))`: the base is CONFIRMED multivariate

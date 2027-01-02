@@ -110,6 +110,200 @@ fn integer_values_have_no_derivative_coordinate() {
 }
 
 #[test]
+fn a_single_categorical_observation_differentiates_the_selected_log_probability() {
+    // d log(p[2]) / dp[2] = 1 / 0.5. The other entries do not enter the score.
+    for law in ["Categorical.([p])", "iid(Categorical(p), 1)"] {
+        let source = format!(
+            "p = [0.25, 0.5, 0.25]\nscore = logdensityof({law}, [2])\noutputs = gradient(score, p).p\n"
+        );
+        close(&folded(&source), &[0.0, 2.0, 0.0], law);
+    }
+}
+
+#[test]
+fn logit_derivatives_do_not_divide_by_rounded_tail_probabilities() {
+    // Both observations have category two. Its probability rounds to zero
+    // in f64, but the score gradient is still counts - 2 * softmax(x).
+    for (law, y) in [
+        ("iid(Categorical0(softmax(x)), 2)", "[1, 1]"),
+        ("Categorical.([softmax(x), softmax(x)])", "[2, 2]"),
+        ("Multinomial(2, softmax(x))", "[0, 2, 0]"),
+    ] {
+        let score = format!("x = [0.0, -1000.0, 0.0]\nscore = logdensityof({law}, {y})\n");
+        let reverse = format!("{score}outputs = gradient(score, x).x\n");
+        let forward = format!("{score}outputs = jvp(score, tangent((x = [1.0, 2.0, -1.0])), x)\n");
+        close(&folded(&reverse), &[-1.0, 2.0, -1.0], law);
+        close(&folded(&forward), &[4.0], law);
+    }
+}
+
+#[test]
+fn vector_rates_keep_the_log_link_until_the_derivative_boundary() {
+    let score = "x = -1000.0\np = exp(x)\nscore = logdensityof(Poisson.([p,p,p]),[1,2,0])\n";
+    close(
+        &folded(&format!("{score}outputs = gradient(score,x).x")),
+        &[3.0],
+        "log rate",
+    );
+    let rate = "x = 0.0\np = exp(x)\nscore = logdensityof(Poisson.([p,p,p]),[1,3,0])\n";
+    close(
+        &folded(&format!("{rate}outputs = gradient(score,p).p")),
+        &[1.0],
+        "rate",
+    );
+    close(
+        &folded(&format!(
+            "{rate}alias = p\noutputs = gradient(score,alias).alias"
+        )),
+        &[1.0],
+        "rate alias",
+    );
+}
+
+#[test]
+fn off_support_multinomial_counts_have_zero_derivatives() {
+    for (p, counts) in [
+        ("softmax(x)", "[0, 0]"),
+        ("x", "[2, -1]"),
+        ("softmax(x)", "[0.5, 0.5]"),
+    ] {
+        let score =
+            format!("x = [0.0, 1.0]\nscore = logdensityof(Multinomial(1, {p}), {counts})\n");
+        let reverse = format!("{score}outputs = sum(abs2.(gradient(score, x).x))\n");
+        let forward = format!("{score}outputs = jvp(score, tangent((x = [1.0, 3.0])), x)\n");
+        close(&folded(&reverse), &[0.0], counts);
+        close(&folded(&forward), &[0.0], counts);
+    }
+}
+
+#[test]
+fn off_support_categories_have_zero_derivatives() {
+    // At equal logits each valid observation of class two contributes
+    // [-1/2, 1/2]. With direct probabilities the contribution is [0, 2].
+    for (law, y, gradient, jvp) in [
+        ("Categorical(softmax(x))", "0", [0.0, 0.0], 0.0),
+        (
+            "iid(Categorical0(softmax(x)), 3)",
+            "[-1, 1, 2]",
+            [-0.5, 0.5],
+            1.0,
+        ),
+        (
+            "Categorical.(softmax.([x, x]))",
+            "[1.5, 2.0]",
+            [-0.5, 0.5],
+            1.0,
+        ),
+        ("Categorical0(x)", "0.5", [0.0, 0.0], 0.0),
+        ("iid(Categorical(x), 2)", "[0, 2]", [0.0, 2.0], 6.0),
+        ("Categorical0.([x, x])", "[0.5, 1.0]", [0.0, 2.0], 6.0),
+    ] {
+        let score = format!("x = [0.5, 0.5]\nscore = logdensityof({law}, {y})\n");
+        let reverse = format!("{score}outputs = gradient(score, x).x\n");
+        let forward = format!("{score}outputs = jvp(score, tangent((x = [1.0, 3.0])), x)\n");
+        close(&folded(&reverse), &gradient, law);
+        close(&folded(&forward), &[jvp], law);
+    }
+}
+
+#[test]
+fn binomial_callback_masks_only_the_impossible_observation() {
+    // At p = 1/2, successes and failures contribute +2 and -2.
+    // Excluding k = 2 for n = 1 leaves seven successes and thirteen failures.
+    let score = "x = 0.5\nscore(n,p) = logdensityof(iid(Binomial(n,p),3),[0,2,1])\n\
+                 s = sum(score.([1,2,4],x))\n";
+    let reverse = format!("{score}outputs = gradient(s,x).x");
+    let forward = format!("{score}outputs = jvp(s,tangent((x=1.0)),x)");
+    close(&folded(&reverse), &[-12.0], score);
+    close(&folded(&forward), &[-12.0], score);
+}
+
+#[test]
+fn binomial_scores_differentiate_only_supported_counts() {
+    for (law, y, want) in [
+        ("iid(Binomial(2, x), 4)", "[-1.0, 0.5, 3.0, 0.0]", -4.0),
+        ("Binomial(2, invlogit(x))", "3", 0.0),
+        ("iid(Binomial(2, invlogit(x)), 2)", "[-1.0, 0.5]", 0.0),
+        ("iid(Bernoulli(x), 2)", "[2, 1]", 2.0),
+        ("Bernoulli(x)", "0.25", 0.0),
+        ("Bernoulli(invlogit(x))", "2", 0.0),
+        ("Bernoulli(x)", "false", -2.0),
+    ] {
+        let score = format!("x = 0.5\nscore = logdensityof({law}, {y})\n");
+        let reverse = format!("{score}outputs = gradient(score, x).x\n");
+        let forward = format!("{score}outputs = jvp(score, tangent((x = 1.0)), x)\n");
+        close(&folded(&reverse), &[want], &score);
+        close(&folded(&forward), &[want], &score);
+    }
+}
+
+#[test]
+fn continued_poisson_differentiates_nonnegative_real_counts() {
+    // At log rate -1000 the rate rounds to zero but the log-rate slope is still y.
+    for (score, want) in [
+        ("logdensityof(hep.ContinuedPoisson(-x), -1)", 0.0),
+        ("logdensityof(hep.ContinuedPoisson(exp(x)), 0.5)", 0.5),
+        (
+            "logdensityof(iid(hep.ContinuedPoisson(exp(x)), 3), [-1.0, 0.5, 1.5])",
+            2.0,
+        ),
+        ("logdensityof(hep.ContinuedPoisson(exp(-1000.0)), x)", 0.0),
+        (
+            "sum(builtin_logdensityof.(ContinuedPoisson, record.(rate = exp.([x, x])), [-1.0]))",
+            0.0,
+        ),
+    ] {
+        let score = format!(
+            "hep = standard_module(\"particle-physics\", \"0.1\")\nx = -1000.0\nscore = {score}\n"
+        );
+        let reverse = format!("{score}outputs = gradient(score, x).x\n");
+        let forward = format!("{score}outputs = jvp(score, tangent((x = 1.0)), x)\n");
+        close(&folded(&reverse), &[want], &score);
+        close(&folded(&forward), &[want], &score);
+    }
+}
+
+#[test]
+fn poisson_exposure_preserves_a_small_count_residual() {
+    let score = "x = 1.0\nscore = logdensityof(Poisson(1000000000.0 * x), 1000000001)\n";
+    for expr in ["gradient(score, x).x", "jvp(score, tangent((x = 1.0)), x)"] {
+        close(&folded(&format!("{score}outputs = {expr}")), &[1.0], expr);
+    }
+}
+
+#[test]
+fn off_support_poisson_counts_have_zero_derivatives() {
+    for y in ["-1", "0.5"] {
+        let score = format!("x = 1000.0\nscore = logdensityof(Poisson(exp(x)), {y})\n");
+        let reverse = format!("{score}outputs = gradient(score, x).x\n");
+        let forward = format!("{score}outputs = jvp(score, tangent((x = 1.0)), x)\n");
+        close(&folded(&reverse), &[0.0], y);
+        close(&folded(&forward), &[0.0], y);
+    }
+}
+
+#[test]
+fn masked_score_ignores_invalid_categories() {
+    let source = "
+        x = [0.0, 1.0]
+        scores = builtin_logdensityof.(Categorical, record.(p = [x]), [0, 2])
+        score = sum(ifelse.([false, true], scores, 0.0))
+        outputs = gradient(score, x).x
+    ";
+    close(&folded(source), &[0.0, 1.0], source);
+}
+
+#[test]
+fn poisson_batch_sums_only_supported_count_derivatives() {
+    for (law, x, grad) in [("Poisson(x)", "2.0", -0.5), ("Poisson(exp(x))", "0.0", 1.0)] {
+        let source = format!(
+            "x = {x}\nscore = logdensityof(iid({law}, 4), [-1.0, 0.5, 0.0, 3.0])\noutputs = gradient(score, x).x\n"
+        );
+        close(&folded(&source), &[grad], &source);
+    }
+}
+
+#[test]
 fn nested_products_give_the_derivatives_of_a_cube() {
     // y = x^3 at x = 2: y' = 12, y'' = 12, y''' = 6.
     let cube = "x = 2.0\ny = x * x * x\n";

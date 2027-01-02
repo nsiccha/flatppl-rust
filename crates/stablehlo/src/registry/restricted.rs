@@ -7,8 +7,13 @@ pub(super) fn sample(
     params: &Params,
     law: RestrictedSample,
 ) -> Result<Value, EmitError> {
-    if matches!(law, RestrictedSample::NormalInterval) {
-        return normal(e, params);
+    match law {
+        RestrictedSample::NormalInterval => return normal(e, params),
+        RestrictedSample::CauchyHalfLine
+        | RestrictedSample::LaplaceHalfLine
+        | RestrictedSample::LogisticHalfLine
+        | RestrictedSample::StudentTHalfLine => return half_line(e, params, law),
+        _ => {}
     }
 
     let ty = sample_lane_type(e);
@@ -68,7 +73,7 @@ pub(super) fn sample(
             let beta = e.select(&active, &beta, &one);
             (positive_negative_binomial(e, &alpha, &beta, &active), valid)
         }
-        RestrictedSample::NormalInterval => unreachable!(),
+        _ => unreachable!(),
     };
 
     let draw = e.select(&active, &draw, &zero);
@@ -86,6 +91,137 @@ pub(super) fn sample(
     e.record_parameter_validity(&valid);
     let invalid = e.scalar(-1.0);
     Ok(e.select(&valid, &draw, &invalid))
+}
+
+/// Reflect an upper cut into a lower cut. For a lower cut a, sample the
+/// survival probability uniformly between zero and S(a), then invert it.
+fn half_line(e: &mut Emitter, p: &Params, law: RestrictedSample) -> Result<Value, EmitError> {
+    let ty = sample_lane_type(e);
+    let param = |e: &mut Emitter, name| sample_param(e, p, name, ElemKind::Real, &ty);
+    let lo = param(e, "lower")?;
+    let hi = param(e, "upper")?;
+    let zero = e.constant(0., ty.clone());
+    let one = e.constant(1., ty.clone());
+    let infinity = e.scalar(f64::INFINITY);
+    let left = e.compare("LT", &hi, &infinity);
+    let bound = e.select(&left, &hi, &lo);
+    let valid = e.compare("LT", &lo, &hi);
+    let (mu, scale) = match law {
+        RestrictedSample::StudentTHalfLine => (zero.clone(), one.clone()),
+        RestrictedSample::LogisticHalfLine => (param(e, "mu")?, param(e, "s")?),
+        _ => (param(e, "location")?, param(e, "scale")?),
+    };
+    let negative = e.neg(&scale);
+    let signed = e.select(&left, &negative, &scale);
+    let offset = e.sub(&bound, &mu);
+    let a = e.div(&offset, &signed);
+    let positive = e.compare("GT", &scale, &zero);
+    let finite = e.compare("LT", &scale, &infinity);
+    let valid = e.and(&valid, &positive);
+    let valid = e.and(&valid, &finite);
+    let magnitude = e.abs(&mu);
+    let finite = e.compare("LT", &magnitude, &infinity);
+    let valid = e.and(&valid, &finite);
+    let (x, valid) = if law == RestrictedSample::StudentTHalfLine {
+        let nu = param(e, "nu")?;
+        let finite = e.compare("LT", &nu, &infinity);
+        let positive = e.compare("GT", &nu, &zero);
+        let valid = e.and(&valid, &positive);
+        let valid = e.and(&valid, &finite);
+        (student_tail(e, &nu, &a, &valid), valid)
+    } else {
+        let u = e.rng("UNIFORM", &ty);
+        let u = e.sub(&one, &u);
+        let x = match law {
+            RestrictedSample::CauchyHalfLine => {
+                let angle = e.binary("stablehlo.atan2", &one, &a);
+                let angle = e.mul(&u, &angle);
+                let sin = e.sin(&angle);
+                let cos = e.cos(&angle);
+                e.div(&cos, &sin)
+            }
+            RestrictedSample::LogisticHalfLine => {
+                let log_u = e.log(&u);
+                let hazard = e.softplus(&a);
+                let log_s = e.sub(&log_u, &hazard);
+                let log_f = e.log1mexp(&log_s);
+                e.sub(&log_f, &log_s)
+            }
+            RestrictedSample::LaplaceHalfLine => {
+                let log_two = e.scalar(std::f64::consts::LN_2);
+                let nonnegative = e.compare("GE", &a, &zero);
+                let right = e.add(&a, &log_two);
+                let right = e.neg(&right);
+                let lower = e.min(&a, &zero);
+                let lower = e.sub(&lower, &log_two);
+                let upper = e.log1mexp(&lower);
+                let log_s = e.select(&nonnegative, &right, &upper);
+                let log_u = e.log(&u);
+                let log_s = e.add(&log_u, &log_s);
+                let log_f = e.log1mexp(&log_s);
+                let lower = e.add(&log_f, &log_two);
+                let upper = e.add(&log_s, &log_two);
+                let upper = e.neg(&upper);
+                let negative = e.compare("LT", &log_f, &log_s);
+                e.select(&negative, &lower, &upper)
+            }
+            _ => unreachable!(),
+        };
+        (x, valid)
+    };
+    e.record_parameter_validity(&valid);
+    let delta = e.mul(&x, &signed);
+    let draw = e.add(&mu, &delta);
+    let draw = e.max(&draw, &lo);
+    let draw = e.min(&draw, &hi);
+    let nan = e.scalar(f64::NAN);
+    Ok(e.select(&valid, &draw, &nan))
+}
+
+/// For a > 0, let y = sqrt(1 + a²/nu) |T|. Under x = sqrt(a² + y²)
+/// its density is proportional to the desired t density times x/y.
+/// Accepting with probability y/x removes that Jacobian. For a <= 0
+/// direct rejection already accepts at least half the proposals.
+fn student_tail(e: &mut Emitter, nu: &Value, a: &Value, valid: &Value) -> Value {
+    let zero = e.constant_like(0., a);
+    let one = e.scalar(1.);
+    let half = e.scalar(0.5);
+    let positive = e.compare("GT", a, &zero);
+    let cut = e.max(a, &zero);
+    // Work in units of the cut for distant tails, avoiding a² overflow.
+    let unit = e.max(&one, &cut);
+    let cut = e.div(&cut, &unit);
+    let squared = e.mul(&cut, &cut);
+    let inverse = e.div(&one, &unit);
+    let inverse_sq = e.mul(&inverse, &inverse);
+    let ratio = e.div(&squared, nu);
+    let scale_sq = e.add(&inverse_sq, &ratio);
+    let done = e.not(valid);
+    rejection_draw(e, done, zero, |e, done| {
+        let nu = e.select(done, &one, nu);
+        let shape = e.mul(&half, &nu);
+        let chi = draw_gamma(e, &shape, &half);
+        let variance = e.div(&nu, &chi);
+        let sd = e.sqrt(&variance);
+        let normal = e.rng("NORMAL", &a.ty);
+        let t = e.mul(&normal, &sd);
+        let t_sq = e.mul(&t, &t);
+        let y_sq = e.mul(&scale_sq, &t_sq);
+        let x_sq = e.add(&squared, &y_sq);
+        let x = e.sqrt(&x_sq);
+        let x = e.mul(&unit, &x);
+        let u = e.rng("UNIFORM", &a.ty);
+        let u_sq = e.mul(&u, &u);
+        let threshold = e.mul(&u_sq, &x_sq);
+        let accept = e.compare("LE", &threshold, &y_sq);
+        let inside = e.compare("GE", &t, a);
+        let draw = e.select(&positive, &x, &t);
+        let accept = e.select(&positive, &accept, &inside);
+        // A nonrepresentable draw must not keep the rejection loop alive.
+        let failed = e.compare("NE", &draw, &draw);
+        let accept = e.or(&accept, &failed);
+        (draw, accept)
+    })
 }
 
 /// The quantile of an exponential of rate one, cut off at `end`.

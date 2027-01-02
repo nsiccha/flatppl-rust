@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use flatppl_core::{Idx, Inputs, Module, Node, NodeId, RefNs, Symbol};
+use flatppl_core::{Idx, Inputs, Module, Node, NodeId, Ref, RefNs, Symbol};
 
 use crate::builtins::BUILTINS;
 use crate::{Config, Diagnostic, RuleId, Severity, push};
@@ -92,6 +92,16 @@ pub(crate) fn native(module: &Module, cfg: &Config) -> Vec<Diagnostic> {
 /// so a node can be reached more than once) — no per-node hashing.
 fn referenced_self_names(module: &Module) -> HashSet<Symbol> {
     let mut refs = HashSet::with_capacity(module.binding_count());
+    // A qualified FlatPIR reference uses the alias in this module.
+    // Its member name belongs to the imported module.
+    let mut record = |r: &Ref| {
+        let name = match r.ns {
+            RefNs::SelfMod => r.name,
+            RefNs::Module(alias) => alias,
+            RefNs::Local => return,
+        };
+        refs.insert(name);
+    };
     let mut seen = vec![false; module.node_count()];
     let mut stack: Vec<NodeId> = module.bindings().map(|(_, b)| b.rhs).collect();
     while let Some(id) = stack.pop() {
@@ -101,23 +111,17 @@ fn referenced_self_names(module: &Module) -> HashSet<Symbol> {
         }
         seen[idx] = true;
         match module.node(id) {
-            Node::Ref(r) if matches!(r.ns, RefNs::SelfMod) => {
-                refs.insert(r.name);
-            }
+            Node::Ref(r) => record(r),
             Node::Call(call) => match &call.inputs {
                 Some(Inputs::Spec(entries)) => {
                     for (_, r) in entries.iter() {
-                        if matches!(r.ns, RefNs::SelfMod) {
-                            refs.insert(r.name);
-                        }
+                        record(r);
                     }
                 }
                 Some(Inputs::Auto) => {
                     if let Some(entries) = module.auto_inputs_of(id) {
                         for (_, r) in entries {
-                            if matches!(r.ns, RefNs::SelfMod) {
-                                refs.insert(r.name);
-                            }
+                            record(r);
                         }
                     }
                 }

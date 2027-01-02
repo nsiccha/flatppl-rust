@@ -28,13 +28,14 @@ pub use flatppl_coordinates::{Bound, Domain, DomainField};
 /// powers, while the matrix `cartpow(reals, [3, 4])` is one, although both are
 /// the same [`ValueSet`]. A measure is read at its variate type.
 pub(crate) fn typed_domain(module: &Module, set: &ValueSet, ty: Option<&Type>) -> Domain {
-    let domain = Domain::of(module, set);
     let ty = match ty {
         Some(Type::Measure { domain, .. }) => Some(domain.as_ref()),
         other => other,
     };
-    ty.and_then(|ty| crate::transforms::nest(&domain, ty, module).ok())
-        .unwrap_or(domain)
+    ty.map_or_else(
+        || Domain::of(module, set),
+        |ty| Domain::of_value(module, set, ty),
+    )
 }
 
 /// One input of a kernel or likelihood interface.

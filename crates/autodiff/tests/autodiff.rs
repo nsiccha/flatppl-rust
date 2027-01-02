@@ -17,6 +17,55 @@ fn assert_inferred(module: &mut Module) {
 }
 
 #[test]
+fn differentiate_stable_log_sums_before_exp_can_overflow() {
+    for (domain, expr) in [
+        ("reals", "log(1 + exp(x))"),
+        ("reals", "log(exp(x) + 1.0)"),
+        ("reals", "log1p(exp(x))"),
+        ("reals", "sin(log(1+exp(x)))"),
+        ("reals", "log.(1 .+ exp(x))"),
+        ("cartpow(reals, 3)", "sum(log.(1.0 .+ exp.(x)))"),
+        ("cartpow(reals, 3)", "sum(log.(exp.(x) .+ 1))"),
+    ] {
+        let m = lower(&format!(
+            "x = elementof({domain})\ninputs = x\noutputs = {expr}\n"
+        ));
+        let g = gradient(&m, &["x"]).unwrap();
+        let text = flatppl_syntax::print(&g);
+        assert!(
+            text.contains("softplus") && text.contains("invlogit"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn log_of_exp_cancels_in_the_primal_read_by_downstream_rules() {
+    // At p = 800 the first softmax factor is one. Evaluating exp(p)
+    // before shifting the logits would instead produce infinity - infinity.
+    for (domain, expr) in [
+        ("reals", "[log(exp(p)) + 1.0, 2.0]"),
+        ("cartpow(reals, 2)", "log.(exp.(p))"),
+    ] {
+        let m = lower(&format!(
+            "p = elementof({domain})\ninputs = p\noutputs = logsumexp({expr})"
+        ));
+        for transform in [gradient, flatppl_autodiff::jvp, flatppl_autodiff::vjp] {
+            let mut d = transform(&m, &["p"]).unwrap();
+            flatppl_autodiff::prepare_source(&mut d);
+            let text = flatppl_syntax::print(&d);
+            assert!(!text.contains("log(") && !text.contains("log.("), "{text}");
+        }
+    }
+    // An input supplies its own value even when its definition is exp(p).
+    let m = lower("p = elementof(reals)\nr = exp(p)\ninputs = r\noutputs = log(r)");
+    let mut d = gradient(&m, &["r"]).unwrap();
+    flatppl_autodiff::prepare_source(&mut d);
+    let text = flatppl_syntax::print(&d);
+    assert!(text.contains("log(r)"), "{text}");
+}
+
+#[test]
 fn spherical_volume_cancels_the_radial_and_angular_factors_before_ad() {
     // At (y,0,1/2), 0<y<1/2, the density is 4 atan(2y)/y.
     // Its log derivative is -8y/3 + O(y^3). Forming the two poles
@@ -222,7 +271,7 @@ outputs = sum(v .* v)
     let printed = flatppl_syntax::print(&result);
     assert!(printed.contains("_ad_value = [2, 2, 4]"), "{printed}");
     assert!(
-        printed.contains("d_x = scatter(_ad_bar_1, 4, _ad_value)"),
+        printed.contains("d_x = scatter(_ad_bar, 4, _ad_value)"),
         "{printed}"
     );
     let mut reparsed = flatppl_syntax::parse(&printed).unwrap();
@@ -434,6 +483,68 @@ outputs = lp
         assert_inferred(&mut reparsed);
         flatppl_determinizer::is_flatpdl(&reparsed).unwrap();
     }
+}
+
+#[test]
+fn weighted_logsumexp_cancels_the_weight_before_division() {
+    use flatppl_core::{BuiltinId, ConstRef, Idx, Node, NodeId, graph};
+    for model in [
+        "p=elementof(unitinterval)\noutputs=logdensityof(normalize(superpose(weighted(p,Poisson(2.0)),weighted(1.0-p,Dirac(0)))),0)",
+        "p=elementof(unitinterval)\nm=normalize(superpose(weighted(1.0-p,Dirac(0)),weighted(p,Binomial(3,0.4))))\noutputs=logdensityof(iid(m,3),[0,0,0])",
+        "p=elementof(nonnegreals)\noutputs=logdensityof(normalize(superpose(weighted(p,Normal(0.0,1.0)),weighted(1.0,Normal(1.0,1.0)))),0.0)",
+        "p=elementof(cartpow(nonnegreals,2))\noutputs=logdensityof(normalize(ksuperpose(Normal,p,[0.0,1.0],sigma=1.0)),0.0)",
+        "p=elementof(nonnegreals)\nm=normalize(superpose(weighted(p,Normal(0.0,1.0)),Normal(1.0,1.0)))\noutputs=logdensityof(iid(m,3),[0.0,0.5,1.0])",
+        "p=elementof(cartpow(reals,3))\nw=elementof(reals)\nm~normalize(superpose(weighted(w,Normal(0.0,1.0)),Normal(1.0,1.0)))\nK=kernelof(m,w=w)\noutputs=logdensityof(K.(p),[0.0,0.5,1.0])",
+    ] {
+        let module = lower(&format!("{model}\ninputs=p\n"));
+        for transform in [gradient, flatppl_autodiff::jvp, flatppl_autodiff::vjp] {
+            let d = transform(&module, &["p"]).unwrap();
+            let text = flatppl_syntax::print(&d);
+            let weight = d
+                .binding(d.binding_by_name(d.symbol("p").unwrap()).unwrap())
+                .rhs;
+            // At zero, the log numerator's partial is N0(x)/N1(x).
+            for i in 0..d.node_count() {
+                let Node::Call(call) = d.node(NodeId::from_usize(i)) else {
+                    continue;
+                };
+                let denominator = match (call.head.builtin(), call.args.as_ref()) {
+                    (Some(BuiltinId::Divide), [_, den]) => *den,
+                    (Some(BuiltinId::Broadcast), [f, _, den])
+                        if d.const_ref(*f) == Some(ConstRef::Builtin(BuiltinId::Divide)) =>
+                    {
+                        *den
+                    }
+                    _ => continue,
+                };
+                assert_ne!(graph::resolve_ref(&d, denominator).0, weight, "{text}");
+            }
+            let mut reparsed = flatppl_syntax::parse(&text).unwrap();
+            assert_inferred(&mut reparsed);
+            flatppl_determinizer::is_flatpdl(&reparsed).unwrap();
+        }
+    }
+}
+
+#[test]
+fn shared_weights_reduce_together_across_observations() {
+    use flatppl_core::{BuiltinId, graph};
+    let m = lower(
+        r#"
+p = elementof(cartpow(nonnegreals, 3))
+m = normalize(superpose(weighted(p[1], Normal(0.0, 1.0)), Normal(3.0, 1.0),
+    weighted(p[2], Normal(1.0, 1.0)), weighted(p[3], Normal(2.0, 1.0))))
+inputs = p
+outputs = logdensityof(iid(m, 2), [0.0, 1.0])
+"#,
+    );
+    let d = gradient(&m, &["p"]).unwrap();
+    let text = flatppl_syntax::print(&d);
+    let sums = d
+        .bindings()
+        .filter(|(_, b)| graph::expect_call(&d, b.rhs, BuiltinId::Aggregate).is_some());
+    assert_eq!(sums.count(), 1, "{text}");
+    assert_inferred(&mut flatppl_syntax::parse(&text).unwrap());
 }
 
 #[test]

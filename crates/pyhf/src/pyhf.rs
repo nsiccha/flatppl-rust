@@ -618,6 +618,8 @@ pub struct Terms {
     histosys_shifts: Vec<crate::histosys::Pending>,
     /// pyhf's qualified helpers; native HS3 keeps its chosen interpolation codes.
     pyhf_helpers: Option<String>,
+    /// ROOT's PiecewiseInterpolation floors each shifted template before scaling.
+    pub clip_shapes: bool,
     /// The staterror constraint form to use when the modifier does not name one.
     ///
     /// pyhf's staterror paramset is always `constrained_by_normal` and its
@@ -1017,7 +1019,7 @@ pub fn assemble_channel(
         nominal_names.push(nom_name);
         histosys.push(shifted);
     }
-    let shifted = crate::histosys::shifted_nominals(
+    let mut shifted = crate::histosys::shifted_nominals(
         b,
         channel_name,
         &nominal_names,
@@ -1025,6 +1027,16 @@ pub fn assemble_channel(
         terms.pyhf_helpers.as_deref(),
         &mut terms.histosys_shifts,
     );
+    if terms.clip_shapes {
+        for (sample, shifts) in shifted.iter_mut().zip(&histosys) {
+            if !shifts.is_empty() {
+                let max = b.call_head("max");
+                let zero = b.lit_real(0.0);
+                sample.template = b.call("broadcast", &[max, sample.template, zero]);
+                sample.delta = None;
+            }
+        }
+    }
     let mut multipliers = Vec::new();
     for ((_, nominal, modifiers), nom_name) in samples.iter().zip(&nominal_names) {
         let mut factors = Vec::new();

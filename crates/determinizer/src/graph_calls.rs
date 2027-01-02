@@ -132,7 +132,11 @@ fn application(
     Some(value)
 }
 
-fn clone_body(module: &mut Module, node: NodeId, memo: &mut HashMap<NodeId, NodeId>) -> NodeId {
+pub(crate) fn clone_body(
+    module: &mut Module,
+    node: NodeId,
+    memo: &mut HashMap<NodeId, NodeId>,
+) -> NodeId {
     if let Some(&value) = memo.get(&node) {
         return value;
     }

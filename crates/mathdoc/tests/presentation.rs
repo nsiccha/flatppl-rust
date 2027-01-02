@@ -210,6 +210,29 @@ fn singleton_broadcasts_and_indirect_gathers_use_their_own_indices() {
 }
 
 #[test]
+fn unresolved_arguments_can_expand_singletons() {
+    let doc = read(
+        "U = [0.7]\nf(t) = U .* t\nx = f([1.0, 2.0, 3.0])",
+        json!({"mode":"compact"}),
+    );
+    let tex = row(&doc, "f")["tex"].as_str().unwrap();
+    assert!(tex.contains("U_{1}"), "{tex}");
+    assert!(!tex.contains("i = 1}^{1}"), "{tex}");
+}
+
+#[test]
+fn nested_broadcast_indexes_each_operand_on_its_own_axes() {
+    let src = "A = addaxes([1.0,2.0],0,1)
+               B = rowstack([[1.0,2.0],[3.0,4.0]])
+               f(t) = (A ./ t) .* exp.(B ./ (t .* t))";
+    let doc = read(src, json!({"mode":"compact"}));
+    let tex = row(&doc, "f")["tex"].as_str().unwrap();
+    assert!(tex.contains("A_{i , 1}"), "{tex}");
+    assert!(tex.contains("B_{i , j}"), "{tex}");
+    assert!(tex.contains("j = 1}^{2}"), "{tex}");
+}
+
+#[test]
 fn expansion_keeps_inline_function_parameters_bound() {
     let source = "x ~ Normal(0,1)\nu = x + 3\nz = pushfwd(functionof(u*u,u),Normal(0,1))";
     let expanded = read(source, json!({"mode":"expanded"}));

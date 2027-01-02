@@ -87,6 +87,9 @@ pub struct Module {
     /// Optimizer-generated likelihood choices whose compact arms rely on
     /// their runtime predicates. Kept out of serialized IR.
     guarded_likelihoods: HashSet<NodeId>,
+    /// Generated ifelse nodes whose predicate checks that a measure is defined.
+    /// The portable expression retains its NaN branch without this annotation.
+    measure_guards: HashSet<NodeId>,
     /// Continuous changes of variables. The right operand of each marked
     /// subtraction is a forward log-volume. Never serialized.
     volume_subtractions: HashSet<NodeId>,
@@ -299,6 +302,14 @@ impl Module {
     /// Whether a generated likelihood branch requires lazy evaluation.
     pub fn is_guarded_likelihood(&self, id: NodeId) -> bool {
         self.guarded_likelihoods.contains(&id)
+    }
+
+    pub fn mark_measure_guard(&mut self, id: NodeId) {
+        self.measure_guards.insert(id);
+    }
+
+    pub fn is_measure_guard(&self, id: NodeId) -> bool {
+        self.measure_guards.contains(&id)
     }
 
     pub fn mark_volume_subtraction(&mut self, id: NodeId) {
@@ -881,9 +892,6 @@ impl Module {
         use crate::node::Inputs;
         let mut pending = vec![root];
         while let Some(id) = pending.pop() {
-            if !visited.insert(id) {
-                continue;
-            }
             match self.node(id) {
                 Node::Ref(Ref {
                     ns: RefNs::SelfMod,
@@ -897,7 +905,8 @@ impl Module {
                 }) => {
                     out.insert(*alias);
                 }
-                Node::Call(c) => {
+                // Only calls have children. The output set already deduplicates references.
+                Node::Call(c) if visited.insert(id) => {
                     let entries = match &c.inputs {
                         Some(Inputs::Spec(entries)) => Some(entries.as_ref()),
                         Some(Inputs::Auto) => self.auto_inputs_of(id),
@@ -914,10 +923,10 @@ impl Module {
                             RefNs::Local => {}
                         }
                     }
+                    self.for_each_child(id, |c| pending.push(c));
                 }
                 _ => {}
             }
-            self.for_each_child(id, |c| pending.push(c));
         }
     }
 }

@@ -227,6 +227,67 @@ fn batched_gathers_do_not_loop_over_rows() -> Result<(), Box<dyn std::error::Err
 }
 
 #[test]
+fn batched_scatter_keeps_windows_and_indices_in_each_cell() -> Result<(), Box<dyn std::error::Error>>
+{
+    for (selector, op) in [
+        ("[2, 3, 4]", "stablehlo.pad"),
+        ("[3, 1, 3]", "stablehlo.scatter"),
+        ("i", "stablehlo.scatter"),
+    ] {
+        let query = Context::default().parse(
+            &format!(
+                "x = elementof(cartpow(reals, [3, 2]))\ni = external(cartpow(integers, 3))\n\
+                 inputs = (x, i)\noutputs = scatter(x, [4, 2], {selector}, all)"
+            ),
+            None,
+            None,
+        )?;
+        for (updates, indices) in [(Some(0), None), (None, Some(0)), (Some(0), Some(0))] {
+            let export = query.compile_batched(
+                &EmitOptions {
+                    target: flatppl_host::Target::Gpu,
+                    ..Default::default()
+                },
+                &BatchSpec {
+                    shape: vec![3],
+                    input_axes: vec![vec![updates], vec![indices]],
+                },
+            )?;
+            let ir = export.stablehlo;
+            assert!(ir.contains(op), "{selector}: {ir}");
+            assert!(!ir.contains("stablehlo.while"), "{selector}: {ir}");
+            assert!(ir.contains("tensor<3x4x2xf32>"), "{selector}: {ir}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn gpu_prefixes_shift_the_time_axis_inside_a_host_batch() -> Result<(), Box<dyn std::error::Error>>
+{
+    let query = Context::default().parse(
+        "x = elementof(cartpow(reals, 7))\ninputs = x\noutputs = (cumsum(x), cumprod(x))",
+        None,
+        None,
+    )?;
+    let export = query.compile_batched(
+        &EmitOptions {
+            target: flatppl_host::Target::Gpu,
+            restrict_enzyme_compatible: false,
+            ..Default::default()
+        },
+        &BatchSpec {
+            shape: vec![2, 3],
+            input_axes: vec![vec![Some(0), Some(1)]],
+        },
+    )?;
+    let ir = export.stablehlo;
+    assert!(!ir.contains("stablehlo.while"), "{ir}");
+    assert!(ir.contains("dim = 2"), "{ir}");
+    Ok(())
+}
+
+#[test]
 fn batched_matrix_products_do_not_loop_over_points() -> Result<(), Box<dyn std::error::Error>> {
     let query = Context::default().parse(
         "a = external(cartpow(reals, [2, 3]))\nb = external(cartpow(reals, [3, 4]))\nx = external(cartpow(reals, 4))\nr = (a*b)*x\ninputs = (a, b, x)\noutputs = (r, transpose(r)*r)",
@@ -312,6 +373,66 @@ fn batched_boolean_guards_do_not_loop_over_rows() -> Result<(), Box<dyn std::err
         "{}",
         exported.stablehlo
     );
+    Ok(())
+}
+
+#[test]
+fn gpu_affine_scans_batch_the_solved_offset() -> Result<(), Box<dyn std::error::Error>> {
+    let query = Context::default().parse(
+        "xs = external(cartpow(reals, 128))\na = elementof(reals)\n\
+         step(s, x, r) = r*s + x\ninputs = (a, xs)\noutputs = scan(step, 0.3, reverse(xs), a)",
+        None,
+        None,
+    )?;
+    let export = query.compile_batched(
+        &EmitOptions {
+            target: flatppl_host::Target::Gpu,
+            restrict_enzyme_compatible: false,
+            ..Default::default()
+        },
+        &BatchSpec {
+            shape: vec![3],
+            input_axes: vec![vec![Some(0)], vec![None]],
+        },
+    )?;
+    assert!(!export.stablehlo.contains("stablehlo.while"));
+    assert!(export.stablehlo.contains("tensor<3x128xf32>"));
+    Ok(())
+}
+
+#[test]
+fn gpu_scans_check_vector_support_per_point() -> Result<(), Box<dyn std::error::Error>> {
+    let query = Context::default().parse(
+        r#"
+        sf = standard_module("special-functions", "0.1")
+        p = external(cartpow(reals, 2))
+        xs = external(cartpow(reals, 67))
+        step(s, x, rates) = tanh(s * rates[1] + x * rates[2])
+        states = scan(step, 0.1, reverse(xs), p)
+        inputs = (p, xs)
+        score = ifelse(lall(p .< 1.0), sf.digamma(1 + abs(sum(states))), -inf)
+        outputs = (p in cartpow(posreals, 2), p in ordered(2), score)
+        "#,
+        None,
+        None,
+    )?;
+    let export = query.compile_batched(
+        &EmitOptions {
+            target: flatppl_host::Target::Gpu,
+            restrict_enzyme_compatible: false,
+            ..Default::default()
+        },
+        &BatchSpec {
+            shape: vec![3, 5],
+            input_axes: vec![vec![Some(0), Some(2)], vec![None, Some(0)]],
+        },
+    )?;
+    let ir = export.stablehlo;
+    assert_eq!(ir.matches("stablehlo.while").count(), 1, "{ir}");
+    assert!(ir.contains("tensor<3x5x67xf32>"), "{ir}");
+    assert!(ir.contains("tensor<3x5x3xf32>"), "{ir}");
+    assert!(ir.contains("tensor<3x5xi1>"), "{ir}");
+    assert!(ir.contains("chlo.digamma"), "{ir}");
     Ok(())
 }
 

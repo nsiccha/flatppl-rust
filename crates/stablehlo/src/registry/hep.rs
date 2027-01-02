@@ -285,7 +285,7 @@ pub(super) fn voigtian_logpdf(e: &mut Emitter, p: &Params, x: &Value) -> Result<
     Ok(e.select(&lorentzian, &cauchy, &regular))
 }
 
-fn expm1_minus_x(e: &mut Emitter, x: &Value) -> Value {
+pub(super) fn expm1_minus_x(e: &mut Emitter, x: &Value) -> Value {
     let magnitude = e.abs(x);
     let threshold = e.scalar(0.125);
     let small = e.compare("LT", &magnitude, &threshold);

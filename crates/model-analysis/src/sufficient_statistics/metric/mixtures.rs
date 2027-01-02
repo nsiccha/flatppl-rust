@@ -1,40 +1,81 @@
 use super::*;
 
-// A mixture score belongs to the marginal outcome. Sum the component
-// masses before differentiation, including coincident atoms.
-pub(super) fn probabilities(m: &mut Module, term: NodeId) -> Option<(Expr, f64)> {
+pub(super) enum Components {
+    Terms(NodeId),
+    Atom { point: NodeId, count: NodeId },
+}
+
+// Recognize the mixture separately from the available ways to integrate it.
+pub(super) fn components(m: &Module, term: NodeId) -> Option<(Iid, Components)> {
     let rows = Iid::new(m, term)?;
-    let score = call(m, rows.body, "sub").map_or(rows.body, |c| c.args[0]);
+    // Inspect the valid arm to identify the components. The probability
+    // expression below still evaluates the guarded broadcast at each outcome.
+    let mut body = rows.body;
+    while m.is_measure_guard(body) {
+        body = call(m, body, "ifelse")?.args[1];
+    }
+    // A complementary point mass is scored as a separate case at its
+    // atom. Everywhere else the score is the weighted count law alone.
+    if let Some(choice) = call(m, body, "ifelse") {
+        let [hit, _, single] = *choice.args else {
+            return None;
+        };
+        let [delta] = *call(m, hit, "iszero")?.args else {
+            return None;
+        };
+        let [y, point] = *call(m, delta, "sub")?.args else {
+            return None;
+        };
+        if !rows.data(m, y) {
+            return None;
+        }
+        let count = call(m, single, "add")?.args[1];
+        return Some((rows, Components::Atom { point, count }));
+    }
+    let score = call(m, body, "sub").map_or(body, |c| c.args[0]);
     let [values] = *call(m, score, "logsumexp")?.args else {
         return None;
     };
-    if let Some(repeated) = call(m, values, "broadcast") {
-        return fixed_normals(m, &rows, repeated);
-    }
-    let entries = &call(m, values, "vector")?.args;
-    let mut max = 0;
-    for &entry in entries.iter() {
-        let [log_w, k] = *call(m, entry, "add")?.args else {
+    Some((rows, Components::Terms(values)))
+}
+
+// A mixture score belongs to the marginal outcome. Sum the component
+// masses before differentiation, including coincident atoms.
+pub(super) fn probabilities(m: &mut Module, term: NodeId) -> Option<(Expr, f64)> {
+    let (rows, components) = components(m, term)?;
+    let fixed = |id| {
+        let Node::Lit(Scalar::Int(n)) = m.node(rows.value(m, id)?) else {
             return None;
         };
-        call(m, log_w, "log")?;
+        (*n >= 0).then_some(*n)
+    };
+    let upper = |k| {
         let f = factor(m, k)?;
         if !rows.data(m, f.observed) {
             return None;
         }
-        let upper = match m.resolve(f.constructor) {
-            "Binomial" => parameter(m, &f, "n")?,
-            "Dirac" => parameter(m, &f, "value")?,
-            _ => return None,
-        };
-        let Node::Lit(Scalar::Int(n)) = m.node(rows.value(m, upper)?) else {
-            return None;
-        };
-        if *n < 0 {
-            return None;
+        match m.resolve(f.constructor) {
+            "Binomial" => fixed(parameter(m, &f, "n")?),
+            "Dirac" => fixed(parameter(m, &f, "value")?),
+            _ => None,
         }
-        max = max.max(*n);
-    }
+    };
+    let max = match components {
+        Components::Atom { point, count } => fixed(point)?.max(upper(count)?),
+        Components::Terms(values) => {
+            let Some(entries) = call(m, values, "vector") else {
+                return fixed_normals(m, &rows, values);
+            };
+            let mut max = 0;
+            for &entry in entries.args.iter() {
+                let [_, k] = *call(m, entry, "add")?.args else {
+                    return None;
+                };
+                max = max.max(upper(k)?);
+            }
+            max
+        }
+    };
     let label = rows.observed?;
     let count = rows.count;
     let cells = call(
@@ -59,7 +100,8 @@ pub(super) fn probabilities(m: &mut Module, term: NodeId) -> Option<(Expr, f64)>
 
 // For known Normal kernels, integrate the information in the mixture weights
 // on a common grid. The likelihood still uses the original observations.
-fn fixed_normals(m: &Module, rows: &Iid, cells: &flatppl_core::Call) -> Option<(Expr, f64)> {
+fn fixed_normals(m: &mut Module, rows: &Iid, values: NodeId) -> Option<(Expr, f64)> {
+    let cells = call(m, values, "broadcast")?;
     let (head, args) = cells.args.split_first()?;
     let lambda = call(m, *head, "functionof")?;
     let Some(Inputs::Spec(inputs)) = &lambda.inputs else {
@@ -70,7 +112,7 @@ fn fixed_normals(m: &Module, rows: &Iid, cells: &flatppl_core::Call) -> Option<(
             return None;
         };
         let j = inputs.iter().position(|(_, input)| input == r)?;
-        rows.value(m, *args.get(j)?)
+        args.get(j).copied()
     };
     let [log_w, k] = *call(m, lambda.args[0], "add")?.args else {
         return None;
@@ -80,14 +122,14 @@ fn fixed_normals(m: &Module, rows: &Iid, cells: &flatppl_core::Call) -> Option<(
     if m.resolve(f.constructor) != "Normal" {
         return None;
     }
-    let [label] = *call(m, operand(f.observed)?, "vector")?.args else {
+    let [label] = *call(m, rows.value(m, operand(f.observed)?)?, "vector")?.args else {
         return None;
     };
     if !rows.data(m, label) {
         return None;
     }
     let column = |name| {
-        let id = operand(parameter(m, &f, name)?)?;
+        let id = rows.value(m, operand(parameter(m, &f, name)?)?)?;
         call(m, graph::resolve_ref(m, id).0, "vector")?
             .args
             .iter()
@@ -103,6 +145,8 @@ fn fixed_normals(m: &Module, rows: &Iid, cells: &flatppl_core::Call) -> Option<(
     };
     let means = column("mu")?;
     let scales = column("sigma")?;
+    // The iid broadcast can capture individual entries of the weight vector.
+    let weights = rows.parameter(m, weights)?;
     if means.len() != scales.len() || !scales.iter().all(|s| *s > 0.) {
         return None;
     }
