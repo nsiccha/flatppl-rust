@@ -483,7 +483,10 @@ impl<'m> Emitter<'m> {
 
     /// Drop the lowered values of `nodes`, so the next lowering recomputes them.
     pub(crate) fn forget_nodes(&mut self, nodes: &HashSet<NodeId>) {
-        self.memo.retain(|node, _| !nodes.contains(node));
+        // Record each removal so an enclosing region gets its values back.
+        for node in nodes {
+            self.memo.remove(node);
+        }
         self.columns.retain(|(node, _), _| !nodes.contains(node));
     }
 
@@ -7027,7 +7030,8 @@ mod tests {
         let inner = e.scalar(2.0);
         e.memo.insert(arg, outer.clone());
         e.memo.enter();
-        e.memo.remove(&arg);
+        e.forget_nodes(&HashSet::from([arg]));
+        assert!(!e.memo.contains_key(&arg));
         e.memo.insert(arg, inner.clone());
         e.memo.enter();
         e.memo.insert(arg, outer.clone());
