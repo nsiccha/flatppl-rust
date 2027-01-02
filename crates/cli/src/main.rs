@@ -1692,6 +1692,14 @@ fn determinize_cmd(
         disable_lowered_stage: preparation.is_some(),
         ..Default::default()
     };
+    let module = validate_checks(
+        &module,
+        &bundle,
+        roots,
+        flatppl_host::Dtype::F64,
+        &resolver,
+        (input, &source),
+    )?;
     let module = lower_expression_requests(&module, &bundle, roots, &lowering, rules)?;
     let mut report = flatppl_determinizer::ReductionReport::default();
     let lowered = if explain_reductions && preparation.is_none() {
@@ -1794,6 +1802,14 @@ fn autodiff_cmd(
     } else {
         Default::default()
     };
+    let surface = validate_checks(
+        &surface,
+        &bundle,
+        None,
+        flatppl_host::Dtype::F64,
+        &resolver,
+        (input, &source),
+    )?;
     let surface =
         lower_expression_requests(&surface, &bundle, None, &options, &RulePolicy::default())?;
     let mut lowered = flatppl_autodiff::determinize_query_with_options(&surface, &bundle, &options)
@@ -1949,6 +1965,14 @@ fn stablehlo_cmd(
             || preparation.is_some(),
         ..opts.lowering_options()
     };
+    let module = validate_checks(
+        &module,
+        &bundle,
+        roots.as_deref(),
+        opts.dtype,
+        &resolver,
+        (input, &source),
+    )?;
     let module = lower_expression_requests(&module, &bundle, roots.as_deref(), &lowering, rules)?;
     let mut report = flatppl_determinizer::ReductionReport::default();
     let lowered = if explain_reductions && preparation.is_none() {
@@ -2139,6 +2163,56 @@ fn stan_cmd(
     Ok(())
 }
 
+/// Read a `load_data` source through the resolver's cache and bundle policy.
+#[cfg(any(feature = "determinize", feature = "stablehlo", feature = "stan"))]
+fn read_data(resolver: &CliResolver, source: &str) -> Result<Vec<u8>, String> {
+    resolver
+        .read_bytes(&Location::parse(source))
+        .map_err(|error| match error {
+            Failure::Plain(message)
+            | Failure::Refuse(message)
+            | Failure::Usage(message)
+            | Failure::Diagnostic { message, .. } => message,
+        })
+}
+
+/// Validate the §07 assertions `roots` reach (every binding's when `None`) and
+/// return the query without them. A failed or unfixed condition is an error in
+/// the model, as inference reports it (exit 1); data it needs that cannot be
+/// loaded is a refusal, as in [`load_fixed_data`] (exit 3).
+#[cfg(any(feature = "determinize", feature = "stablehlo"))]
+fn validate_checks<'m>(
+    module: &'m flatppl_core::Module,
+    bundle: &flatppl_infer::ModuleBundle,
+    roots: Option<&[flatppl_core::Symbol]>,
+    dtype: flatppl_host::Dtype,
+    resolver: &CliResolver,
+    (input, source): (&Path, &str),
+) -> Result<std::borrow::Cow<'m, flatppl_core::Module>, Failure> {
+    let name = flatppl_cli::terminal_path(input);
+    flatppl_host::validate_checks(module, bundle, roots, dtype, (&name, source), |source| {
+        read_data(resolver, source)
+    })
+    .map_err(|error| {
+        let message = flatppl_cli::resolve::terminal_message(&error.message);
+        if error.stage == "infer" {
+            return Failure::Diagnostic {
+                path: input.to_path_buf(),
+                source: source.to_string(),
+                message,
+                line: 0,
+                span: error
+                    .span
+                    .map(|(start, end)| (start as usize, end as usize)),
+            };
+        }
+        let site = error.position.map_or_else(String::new, |at| {
+            format!(" ({name}:{}:{})", at.line, at.column)
+        });
+        Failure::Refuse(format!("{}: refuse{site}: {message}", error.stage))
+    })
+}
+
 /// Bake fixed `load_data` values into `module`. A refusal names the call's binding
 /// and position in `input` when the call is one of `surface`'s own nodes (lowering
 /// appends nodes and never renumbers them).
@@ -2152,31 +2226,22 @@ fn load_fixed_data(
     dtype: flatppl_host::Dtype,
 ) -> Result<(), Failure> {
     use flatppl_core::Idx;
-    flatppl_host::load_fixed_data_for_dtype(module, dtype, |source| {
-        resolver
-            .read_bytes(&Location::parse(source))
-            .map_err(|error| match error {
-                Failure::Plain(message)
-                | Failure::Refuse(message)
-                | Failure::Usage(message)
-                | Failure::Diagnostic { message, .. } => message,
-            })
-    })
-    .map_err(|error| {
-        let mut site = String::new();
-        if let Some(node) = error.node.filter(|id| id.index() < surface.node_count()) {
-            if let Some(name) = enclosing_binding(surface, node) {
-                site.push_str(&format!(" in `{name}`"));
+    flatppl_host::load_fixed_data_for_dtype(module, dtype, |source| read_data(resolver, source))
+        .map_err(|error| {
+            let mut site = String::new();
+            if let Some(node) = error.node.filter(|id| id.index() < surface.node_count()) {
+                if let Some(name) = enclosing_binding(surface, node) {
+                    site.push_str(&format!(" in `{name}`"));
+                }
+                if let Some(span) = surface.span_of(node) {
+                    let (line, col) = line_col(source, span.start as usize);
+                    site.push_str(&format!(
+                        " ({}:{line}:{col})",
+                        flatppl_cli::terminal_path(input)
+                    ));
+                }
             }
-            if let Some(span) = surface.span_of(node) {
-                let (line, col) = line_col(source, span.start as usize);
-                site.push_str(&format!(
-                    " ({}:{line}:{col})",
-                    flatppl_cli::terminal_path(input)
-                ));
-            }
-        }
-        let message = flatppl_cli::resolve::terminal_message(&error.to_string());
-        Failure::Refuse(format!("load_data: refuse{site}: {message}"))
-    })
+            let message = flatppl_cli::resolve::terminal_message(&error.to_string());
+            Failure::Refuse(format!("load_data: refuse{site}: {message}"))
+        })
 }
