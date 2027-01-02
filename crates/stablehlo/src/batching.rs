@@ -3,7 +3,6 @@
 //! array. Nesting survives independently of MLIR's flattened tensor shape.
 
 use super::*;
-use flatppl_core::Idx;
 use flatppl_core::member::members::SpecialFunctions;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
