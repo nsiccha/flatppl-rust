@@ -81,15 +81,25 @@ fn ordered_continuous_iid_tilt_adds_the_permutation_normalizer() {
 // Restriction adds log(3!) after the support check and may report an
 // undefined mass at runtime. Tilt adds it inside the support check.
 // Both need the strict comparison of adjacent elements and the same factor.
-fn assert_ordered_triple(ir: &str) {
+fn assert_ordered_triple(ir: &str, expected_constant: f32) {
     assert!(
         ir.lines().any(|line| {
             line.contains("stablehlo.compare GT") && line.contains("tensor<2xf32>")
         }),
         "{ir}"
     );
-    let log_six = 6.0_f32.ln().to_bits().swap_bytes();
-    assert!(ir.contains(&format!("dense<\"0x{log_six:08X}\">")), "{ir}");
+    // The emitter prints computed scalar constants as little-endian bytes.
+    let mut constants = ir.lines().filter_map(|line| {
+        let (_, literal) = line.split_once("stablehlo.constant dense<\"0x")?;
+        let hex = literal.strip_suffix("\"> : tensor<f32>")?;
+        Some(f32::from_bits(
+            u32::from_str_radix(hex, 16).ok()?.swap_bytes(),
+        ))
+    });
+    assert!(
+        constants.any(|c| (c - expected_constant).abs() <= 4.0 * f32::EPSILON),
+        "expected normalizer {expected_constant} in {ir}"
+    );
 }
 
 /// `normalize(truncate(iid(D, n), ordered(n)))` and
@@ -110,9 +120,9 @@ fn normalized_ordered_iid_restriction_is_the_ordered_tilt() {
         );
         let tilted = source.replace("normalize(restricted)", "tilt(source_law, Lebesgue(cone))");
         let ir = emit(&source);
-        assert_ordered_triple(&ir);
+        assert_ordered_triple(&ir, 6.0_f32.ln());
         assert!(ir.contains("flatppl.runtime_status = 1"), "{law}: {ir}");
-        assert_ordered_triple(&emit(&tilted));
+        assert_ordered_triple(&emit(&tilted), 6.0_f32.ln());
     }
     for law in ["Normal(0, p)", "Exponential(p)"] {
         let source = format!(
@@ -151,8 +161,16 @@ fn normalized_ordered_restriction_is_a_posterior_prior() {
             .replace("3), ordered(3))", "3), Lebesgue(ordered(3))");
         assert_ne!(source, tilted);
         let ir = emit(source);
-        assert_ordered_triple(&ir);
-        assert_ordered_triple(&emit(&tilted));
+        let correction = 6.0_f32.ln();
+        assert_ordered_triple(&ir, correction);
+        // For a fixed standard Normal the tilt folds log(3!) into the
+        // normalizing constant of the three independent densities.
+        let constant = if source == fixed {
+            correction - 1.5 * std::f32::consts::TAU.ln()
+        } else {
+            correction
+        };
+        assert_ordered_triple(&emit(&tilted), constant);
         if source == drawn {
             assert!(ir.contains("flatppl.runtime_status = 2"), "{ir}");
         }
