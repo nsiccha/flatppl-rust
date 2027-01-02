@@ -10,6 +10,7 @@
 pub use flatppl_autodiff::Mode as DerivativeMode;
 pub use flatppl_determinizer::InspectionTerm;
 mod analysis;
+mod checks;
 mod compiler;
 mod constants;
 mod data;
@@ -25,6 +26,7 @@ mod supports;
 mod transforms;
 
 pub use analysis::QueryAnalysis;
+pub use checks::validate_checks;
 pub use compiler::{
     BindingInfo, Context, Diagnostic, LoadedModule, MathFormat, MathRow, Position,
     PreparedLikelihood,

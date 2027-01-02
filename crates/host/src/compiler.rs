@@ -73,7 +73,7 @@ impl Diagnostic {
     }
 
     /// Locate the error at `node`, whose span indexes `text`.
-    fn at(self, module: &Module, node: Option<NodeId>, text: &str) -> Self {
+    pub(crate) fn at(self, module: &Module, node: Option<NodeId>, text: &str) -> Self {
         let span = node.and_then(|id| module.span_of(id));
         self.spanned(span.map(|s| (s.start, s.end)), text)
     }
@@ -602,53 +602,6 @@ impl LoadedModule {
         Ok(lowered)
     }
 
-    /// Validate assertions on the source query before differentiation, shape
-    /// specialization or a rewrite can drop the last use of a checked value.
-    fn checked_query(
-        &self,
-        roots: &[flatppl_core::Symbol],
-        dtype: Dtype,
-    ) -> Result<std::borrow::Cow<'_, Module>, Diagnostic> {
-        if !self.typed.has_checks() && !self.bundle.modules().any(Module::has_checks) {
-            return Ok(std::borrow::Cow::Borrowed(&self.typed));
-        }
-        let fail = |message: String| Diagnostic::new("infer", self.source_name(), message);
-        let mut query = self.typed.clone();
-        flatppl_core::graph::retain_reachable(&mut query, roots);
-        if self.bundle.modules().next().is_some() {
-            query = flatppl_determinizer::graft_imports(&query, &self.bundle)
-                .map_err(|e| fail(e.reason))?
-                .module;
-            // Imported load_data declarations need their domains in this graph.
-            let _ = flatppl_infer::infer(&mut query);
-        }
-        let mut conditions = flatppl_determinizer::extract_checks(&mut query)
-            .map_err(|e| fail(e.reason).at(&query, Some(e.node), self.source()))?;
-        if conditions.is_empty() {
-            return Ok(std::borrow::Cow::Borrowed(&self.typed));
-        }
-        crate::data::load_from(&mut query, Some(&mut conditions), dtype, |source| {
-            self.read_data(source)
-        })
-        .map_err(|e| {
-            Diagnostic::new("load_data", self.source_name(), e.to_string()).at(
-                &query,
-                e.node,
-                self.source(),
-            )
-        })?;
-        flatppl_infer::check_conditions(&mut query, &conditions)
-            .map_err(|e| fail(e.message).at(&query, e.node, self.source()))?;
-        flatppl_core::graph::retain_reachable(&mut query, roots);
-        if let Some(error) = flatppl_infer::infer(&mut query)
-            .into_iter()
-            .find(|e| e.severity == Severity::Error)
-        {
-            return Err(fail(error.message).at(&query, error.node, self.source()));
-        }
-        Ok(std::borrow::Cow::Owned(query))
-    }
-
     fn lower_expression_requests(
         &self,
         roots: &[flatppl_core::Symbol],
@@ -656,7 +609,14 @@ impl LoadedModule {
         rules: &RulePolicy,
         dtype: Dtype,
     ) -> Result<std::borrow::Cow<'_, Module>, Diagnostic> {
-        let query = self.checked_query(roots, dtype)?;
+        let query = crate::validate_checks(
+            &self.typed,
+            &self.bundle,
+            Some(roots),
+            dtype,
+            (self.source_name(), self.source()),
+            |source| self.read_data(source),
+        )?;
         let typed = query.as_ref();
         if !flatppl_autodiff::has_graph_requests(typed)
             && !self
