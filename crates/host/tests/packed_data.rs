@@ -231,6 +231,23 @@ fn packed_vectors_lower_as_their_literal_vectors() {
 
 #[test]
 fn packed_design_matrices_group_the_same_rows_in_both_storage_orders() {
+    // Measure the first reduction here. Ordinary lowering already groups
+    // repeated rows, so a second pass over that result would report zero.
+    let unreduced = |query: &str, pack| {
+        let mut m = infer(query, pack);
+        let roots = [m.intern("inputs"), m.intern("outputs")];
+        flatppl_determinizer::determinize_with_options(
+            &m,
+            &Default::default(),
+            Some(&roots),
+            &flatppl_determinizer::LoweringOptions {
+                disable_sufficient_statistics: true,
+                disable_lowered_stage: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
     let rows = ["[1.0,2.0]", "[1.0,3.0]", "[1.0,2.0]"].repeat(4).join(",");
     let flat = rows.replace(['[', ']'], "");
     let first = ["1.0"; 12].join(",");
@@ -243,18 +260,22 @@ fn packed_design_matrices_group_the_same_rows_in_both_storage_orders() {
     ] {
         let query =
             format!("X={matrix}\nb=elementof(cartpow(reals,2))\ninputs=b\noutputs=sum(exp.(X*b))");
-        let mut packed = lower(infer(&query, true));
+        let mut packed = unreduced(&query, true);
+        let mut written = unreduced(&query, false);
         assert_eq!(
             flatppl_determinizer::sufficient_statistics(&mut packed),
             1,
             "{matrix}"
         );
+        assert_eq!(flatppl_determinizer::sufficient_statistics(&mut written), 1);
+        assert!(flatppl_syntax::print(&packed).contains("[8.0, 4.0]"));
         assert_eq!(
             canonical(&emit(&packed)),
-            reduced(&query, false),
+            canonical(&emit(&written)),
             "{matrix}"
         );
-        let mut live = lower(infer(&query.replace("inputs=b", "inputs=(b,X)"), true));
+        assert_eq!(flatppl_determinizer::sufficient_statistics(&mut packed), 0);
+        let mut live = unreduced(&query.replace("inputs=b", "inputs=(b,X)"), true);
         assert_eq!(
             flatppl_determinizer::sufficient_statistics(&mut live),
             0,

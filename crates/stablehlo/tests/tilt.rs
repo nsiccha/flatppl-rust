@@ -78,6 +78,20 @@ fn ordered_continuous_iid_tilt_adds_the_permutation_normalizer() {
     }
 }
 
+// Restriction adds log(3!) after the support check and may report an
+// undefined mass at runtime. Tilt adds it inside the support check.
+// Both need the strict comparison of adjacent elements and the same factor.
+fn assert_ordered_triple(ir: &str) {
+    assert!(
+        ir.lines().any(|line| {
+            line.contains("stablehlo.compare GT") && line.contains("tensor<2xf32>")
+        }),
+        "{ir}"
+    );
+    let log_six = 6.0_f32.ln().to_bits().swap_bytes();
+    assert!(ir.contains(&format!("dense<\"0x{log_six:08X}\">")), "{ir}");
+}
+
 /// `normalize(truncate(iid(D, n), ordered(n)))` and
 /// `tilt(iid(D, n), Lebesgue(ordered(n)))` are the same law, in density and in
 /// sampling.
@@ -95,7 +109,10 @@ fn normalized_ordered_iid_restriction_is_the_ordered_tilt() {
              inputs = (p, x)\noutputs = logdensityof(q, x)"
         );
         let tilted = source.replace("normalize(restricted)", "tilt(source_law, Lebesgue(cone))");
-        assert_eq!(emit(&source), emit(&tilted), "{law}");
+        let ir = emit(&source);
+        assert_ordered_triple(&ir);
+        assert!(ir.contains("flatppl.runtime_status = 1"), "{law}: {ir}");
+        assert_ordered_triple(&emit(&tilted));
     }
     for law in ["Normal(0, p)", "Exponential(p)"] {
         let source = format!(
@@ -133,7 +150,12 @@ fn normalized_ordered_restriction_is_a_posterior_prior() {
             .replace("normalize(truncate(", "tilt(")
             .replace("3), ordered(3))", "3), Lebesgue(ordered(3))");
         assert_ne!(source, tilted);
-        assert_eq!(emit(source), emit(&tilted));
+        let ir = emit(source);
+        assert_ordered_triple(&ir);
+        assert_ordered_triple(&emit(&tilted));
+        if source == drawn {
+            assert!(ir.contains("flatppl.runtime_status = 2"), "{ir}");
+        }
     }
 }
 

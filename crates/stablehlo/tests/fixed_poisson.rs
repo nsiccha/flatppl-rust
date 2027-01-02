@@ -285,9 +285,8 @@ fn the_grouped_arm_reads_its_log_rates_through_the_guard() {
             .collect();
         assert_eq!(
             operands.len(),
-            3,
-            "one exp for the summaries, and the rate and the large-count rate of \
-             the native rows:\n{grouped}"
+            2,
+            "one exp for the summaries, one shared across both native count ranges:\n{grouped}"
         );
         for operand in operands {
             assert!(guarded(operand), "{operand} is not guarded:\n{grouped}");
